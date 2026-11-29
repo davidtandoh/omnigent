@@ -73,6 +73,7 @@ from omnigent.harness_plugins import (
 from omnigent.host.launch_audit import request_client_audit_attributes
 from omnigent.resources import examples as _examples_resources
 from omnigent.resources import proactive as _proactive_resources
+from omnigent.runner.session_init_protocol import NATIVE_STARTUP_REQUEST_TIMEOUT_S
 from omnigent.runtime import (
     get_terminal_registry,
     pending_elicitations,
@@ -5447,7 +5448,7 @@ def create_app(
                         response = await runner_session_initializer.initialize(
                             conv,
                             client,
-                            timeout=10.0,
+                            timeout=NATIVE_STARTUP_REQUEST_TIMEOUT_S,
                             generation=connection.generation,
                             store_slots=store_slots,
                             trigger="runner_connect",

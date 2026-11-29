@@ -39,6 +39,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import HostHelloFrame
 from omnigent.llms.context_window import ModelPricing
 from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
+from omnigent.runner.session_init_protocol import NATIVE_STARTUP_REQUEST_TIMEOUT_S
 from omnigent.runner.transports.ws_tunnel.frames import EventAckFrame, EventBatchFrame
 from omnigent.runtime import inflight_text
 from omnigent.runtime.tool_output import MAX_TOOL_OUTPUT_BYTES
@@ -5978,7 +5979,7 @@ async def test_patch_runner_rebind_clears_stale_failed_status(
     assert len(runner_client.posts) == 1
     init_post = runner_client.posts[0]
     assert init_post["url"] == "/v1/sessions"
-    assert init_post["timeout"] == 10.0
+    assert init_post["timeout"] == NATIVE_STARTUP_REQUEST_TIMEOUT_S
     assert init_post["json"]["session_id"] == sid
     assert init_post["json"]["agent_id"] == agent["id"]
     assert init_post["json"]["sub_agent_name"] is None

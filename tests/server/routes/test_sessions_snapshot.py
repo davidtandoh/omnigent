@@ -1306,9 +1306,9 @@ async def test_session_snapshot_status_probe_is_bounded_and_backed_off(
 ) -> None:
     """A runner that never answers costs one bounded probe, then none until the backoff ends.
 
-    The tunnel transport ignores httpx timeouts, so an unanswered probe used to
-    hold every snapshot of the session until the runner spoke or its tunnel
-    dropped, and nothing was cached, so the next snapshot waited again.
+    Without a bound, an unanswered probe would hold every snapshot of the session
+    until the runner spoke or its tunnel dropped, and nothing was cached, so the
+    next snapshot would wait again.
     """
     from omnigent.server.routes import sessions as _mod
     from omnigent.server.routes._sessions import orchestration

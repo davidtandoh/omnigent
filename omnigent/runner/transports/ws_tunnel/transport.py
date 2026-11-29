@@ -10,7 +10,8 @@ Wire flow per request:
 1. Allocate a fresh ``req_id`` (uuid4 hex).
 2. Open reassembly state in the registry.
 3. Send a :class:`RequestFrame` over the runner's WebSocket.
-4. Await the :class:`ResponseHeadFrame` for status + headers.
+4. Await the :class:`ResponseHeadFrame` for status + headers, bounded by
+   the caller's HTTPX read timeout.
 5. Stream :class:`ResponseBodyFrame` chunks until
    :class:`ResponseEndFrame` or session abort.
 6. Close the request in the registry.
@@ -22,6 +23,7 @@ abort propagates as a ``ConnectionError`` from the body iterator.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import uuid
 from collections.abc import AsyncIterator
@@ -32,6 +34,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     RequestCancelFrame,
     RequestFrame,
     ResponseBodyFrame,
+    ResponseHeadFrame,
     decode_body,
     encode_body,
     encode_frame,
@@ -41,6 +44,32 @@ from omnigent.runner.transports.ws_tunnel.registry import RequestState, TunnelRe
 # A session event sent to the runner: a user message, approval, or other input
 # that can start work there.
 _SESSION_EVENTS_PATH = re.compile(r"^/v1/sessions/[^/]+/events$")
+
+
+async def _await_response_head(request: httpx.Request, state: RequestState) -> ResponseHeadFrame:
+    """
+    Wait for the runner's response head within the caller's HTTPX read timeout.
+
+    Body-stream reads are not bounded here.
+
+    :param request: Outgoing request; its ``timeout`` extension carries the
+        caller's ``read`` value, e.g. ``10.0``, or ``None`` to wait without limit.
+    :param state: Registry state whose ``head_future`` the tunnel resolves or aborts.
+    :returns: The runner's response head.
+    :raises httpx.ReadTimeout: If no head arrives before the read timeout.
+    """
+    read_timeout = request.extensions.get("timeout", {}).get("read")
+    deadline = asyncio.timeout(read_timeout)
+    try:
+        async with deadline:
+            return await state.head_future
+    except TimeoutError as exc:
+        if not deadline.expired():
+            raise
+        raise httpx.ReadTimeout(
+            f"runner sent no response head within the {read_timeout}s read timeout",
+            request=request,
+        ) from exc
 
 
 class _TunneledByteStream(httpx.AsyncByteStream):
@@ -180,9 +209,7 @@ class WSTunnelTransport(httpx.AsyncBaseTransport):
             )
             if request.method == "POST" and _SESSION_EVENTS_PATH.match(request.url.path):
                 self._registry.note_work_dispatched(self._runner_id)
-            # Block until the response head arrives (or the tunnel
-            # aborts the request).
-            head = await state.head_future
+            head = await _await_response_head(request, state)
         except BaseException:
             # If we failed before getting head, clean up the slot so
             # we don't leak in_flight state.

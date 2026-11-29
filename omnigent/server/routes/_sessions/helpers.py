@@ -103,7 +103,10 @@ from omnigent.runner.identity import (
 )
 from omnigent.runner.launch_failure import classify_native_turn_error, diagnose_model_unavailable
 from omnigent.runner.routing import RunnerRouter
-from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+from omnigent.runner.session_init_protocol import (
+    NATIVE_STARTUP_REQUEST_TIMEOUT_S,
+    build_runner_session_init_payload,
+)
 from omnigent.runner.subagent_routing import ROUTING_DECISION_LABEL_KEY
 from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
 from omnigent.runtime import (
@@ -11881,7 +11884,9 @@ async def _notify_runner_of_bundled_child(
                 exc_info=True,
             )
     try:
-        await runner_client.post("/v1/sessions", json=body, timeout=10.0)
+        await runner_client.post(
+            "/v1/sessions", json=body, timeout=NATIVE_STARTUP_REQUEST_TIMEOUT_S
+        )
     except (httpx.HTTPError, ConnectionError):
         _logger.warning(
             "Failed to notify runner about bundled session %s",

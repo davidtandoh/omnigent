@@ -12,6 +12,10 @@ from omnigent.entities import Conversation
 SessionInitProtocolVersion: TypeAlias = Literal[2]
 SESSION_INIT_PROTOCOL_VERSION: SessionInitProtocolVersion = 2
 SESSION_INIT_PAYLOAD_KEY = "session_init"
+# Server wait for a runner request that starts a native terminal (session init,
+# native terminal ensure). Cold native startup has taken about 100 s; staying
+# below the native wrappers' 120 s client read timeout lets the server answer first.
+NATIVE_STARTUP_REQUEST_TIMEOUT_S = 110.0
 
 
 class RunnerSessionInitSnapshot(BaseModel):  # type: ignore[explicit-any]  # Pydantic uses Any

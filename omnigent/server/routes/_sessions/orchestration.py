@@ -105,7 +105,10 @@ from omnigent.runner.mcp_execution_registry import (
     RUNNER_MCP_EXECUTION_DETACHED_MESSAGE,
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id
-from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+from omnigent.runner.session_init_protocol import (
+    NATIVE_STARTUP_REQUEST_TIMEOUT_S,
+    build_runner_session_init_payload,
+)
 from omnigent.runner.subagent_routing import (
     ROUTING_DECISION_LABEL_KEY,
     auto_harness_session,
@@ -222,7 +225,6 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _PI_NATIVE_WRAPPER_LABEL_VALUE,
     _RUNNER_FORWARD_TIMEOUT,
     _RUNNER_RELAY_READY_TIMEOUT_S,
-    _RUNNER_SESSION_INIT_TIMEOUT_S,
     _SUBAGENT_FORWARD_RECONNECT_WAIT_S,
     _TERMINAL_RESPONSE_EVENT_TYPES,
     _TURN_ACTOR_LABEL,
@@ -6834,7 +6836,7 @@ async def _ensure_runner_session_initialized(
             resp = await initializer.initialize(
                 conv,
                 runner_client,
-                timeout=_RUNNER_SESSION_INIT_TIMEOUT_S,
+                timeout=NATIVE_STARTUP_REQUEST_TIMEOUT_S,
                 suppress_recovery_turn=suppress_recovery_turn,
                 trigger=trigger,
             )
@@ -6848,7 +6850,7 @@ async def _ensure_runner_session_initialized(
                     server_version=VERSION,
                     suppress_recovery_turn=suppress_recovery_turn,
                 ),
-                timeout=_RUNNER_SESSION_INIT_TIMEOUT_S,
+                timeout=NATIVE_STARTUP_REQUEST_TIMEOUT_S,
             )
         from omnigent.server.runner_session_init import (
             is_session_agent_removed,
@@ -7005,7 +7007,7 @@ async def _ensure_native_terminal_ready(
                 "ensure_native_terminal": True,
                 "persist_resource_event": persist_resource_event,
             },
-            timeout=10.0,
+            timeout=NATIVE_STARTUP_REQUEST_TIMEOUT_S,
         )
 
     def _is_tunnel_loss(exc: httpx.HTTPError | ConnectionError) -> bool:

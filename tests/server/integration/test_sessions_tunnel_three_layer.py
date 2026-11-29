@@ -906,8 +906,8 @@ async def test_on_runner_connect_restarts_relay_via_router(
     initial_task = initial_handle.task
 
     # Spies on the router resolver and ``_ensure_runner_relay``.
-    # The stub ``.post`` short-circuits because ``WSTunnelTransport``
-    # ignores httpx ``timeout=`` and would hang. The
+    # The stub ``.post`` short-circuits because no fake runner answers the
+    # tunneled init, which would wait for its full timeout. The
     # ensure spy does not chain through — the real helper would spawn
     # an SSE task that errors immediately against the stub client.
     router = ap_app.state.runner_router
