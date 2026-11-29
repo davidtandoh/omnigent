@@ -69,6 +69,23 @@ reattachment and maintenance contract. The same document defines the public
 `omnigent codex --reattach-binding FILE` attachment command. Consumers must keep
 that exact session binding and use it when reconnecting a retained owner.
 
+## Launch session identity
+
+A fresh `omnigent codex` launch writes one line to stderr as soon as the server
+creates the session:
+
+```text
+Launch session: <endpoint>/c/<session_id>
+```
+
+The URL has the same form as the later `Web UI:` line. The line is written
+before host, runner, binding or terminal startup can fail, so a launcher can
+still find and clean up a session whose startup failed. The line contains no
+credentials. A resumed launch does not write it, because the caller already
+knows the session. A successful launch also writes the `Web UI:` line later.
+Parse the prefix exactly. Do not treat this line as proof that the native
+terminal is ready.
+
 The isolated CLI test in `tests/e2e/test_launch_contract_e2e.py` verifies receipt
 availability during a synthetic trace outage. The separate custody end-to-end
 test is skipped until a harness is admitted. Neither test authorizes deployment

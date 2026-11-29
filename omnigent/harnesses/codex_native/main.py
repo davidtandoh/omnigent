@@ -1021,13 +1021,21 @@ async def _prepare_codex_terminal_via_daemon(
                 raise click.ClickException("Creating a Codex session requires a session bundle.")
             _update_startup_progress(startup_progress, "Creating Codex session...")
             set_startup_phase("session_create_and_host_wait")
-            session_id, _ = await asyncio.gather(
-                _create_codex_session(
+
+            async def _create_and_announce(bundle: bytes) -> str:
+                """Create the session and print its identity before any later step can fail."""
+                created_id = await _create_codex_session(
                     client,
-                    session_bundle,
+                    bundle,
                     bridge_id=None,
                     terminal_launch_args=persist_args or None,
-                ),
+                )
+                # Stable launcher contract: docs/runtime-launch-contract.md.
+                click.echo(f"Launch session: {conversation_url(base_url, created_id)}", err=True)
+                return created_id
+
+            session_id, _ = await asyncio.gather(
+                _create_and_announce(session_bundle),
                 wait_for_host_online(client, host_id, timeout_s=_DAEMON_HOST_ONLINE_TIMEOUT_S),
             )
         else:
