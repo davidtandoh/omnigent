@@ -400,3 +400,39 @@ async def test_record_for_another_scope_is_refused(
     assert (result.status, result.reason) == ("refused", "scope_mismatch")
     assert fake_runner.poll() is None
     assert read_runner_owner(data_root, _RUNNER_ID).receipt is None
+
+
+async def test_codex_owner_on_a_host_without_process_groups_is_refused(
+    host: HostProcess,
+    data_root: Path,
+    fake_runner: subprocess.Popen[bytes],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without POSIX process groups the app-server group cannot be verified.
+
+    The runner records no group, and the host answers with a refusal before
+    it signals anything instead of failing without an answer.
+    """
+    from omnigent.host import runner_owner
+
+    _record_owner(data_root, fake_runner.pid, harness="codex-native")
+    monkeypatch.setattr(runner_owner, "IS_POSIX", False)
+    app_server = subprocess.Popen(
+        ["sleep", "300"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        assert not record_owned_process_group(data_root, _RUNNER_ID, app_server.pid)
+        assert read_runner_owner(data_root, _RUNNER_ID).process_groups == []
+
+        result = await host._handle_stop_session_owner(_stop_frame())
+
+        assert (result.status, result.reason) == ("refused", "unsupported_harness")
+        assert fake_runner.poll() is None
+        assert app_server.poll() is None
+        assert read_runner_owner(data_root, _RUNNER_ID).receipt is None
+    finally:
+        app_server.kill()
+        app_server.wait(timeout=5)

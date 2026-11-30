@@ -281,10 +281,13 @@ def record_owned_process_group(base: Path, runner_id: str, pid: int) -> bool:
     :param runner_id: The calling runner's id.
     :param pid: The live group leader the runner just started.
     :returns: ``False`` when the host holds no open owner record for this
-        runner, for example a runner the host did not launch.
+        runner, for example a runner the host did not launch, or on a
+        platform without POSIX process groups.
     :raises ValueError: When the process identity cannot be captured.
     :raises filelock.Timeout: When the record stays locked.
     """
+    if not IS_POSIX:
+        return False
     try:
         directory = _records_dir(base)
     except (OSError, RunnerOwnerError):
@@ -646,7 +649,9 @@ def end_runner_owner(
     """
     if record.receipt is not None:
         return record.receipt
-    if record.harness not in OWNER_STOP_HARNESSES:
+    if record.harness not in OWNER_STOP_HARNESSES or (
+        not IS_POSIX and record.harness in PROCESS_GROUP_OWNED_HARNESSES
+    ):
         raise RunnerOwnerError("unsupported_harness")
     directory = _records_dir(base)
     try:

@@ -1017,6 +1017,9 @@ Fields:
     not return `unproven`. The operation supports `claude-native`,
     `kiro-native`, `antigravity-native` and `codex-native`; any other
     harness, OpenCode included, is refused with `unsupported_harness`.
+    A host without POSIX process groups, such as a Windows host, records
+    no app-server group and refuses `codex-native` with
+    `unsupported_harness` before it signals anything.
 
   reason (string or null)
     Refusal category when `result` is `"refused"`: `ownership_unknown`,

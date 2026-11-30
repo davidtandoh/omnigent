@@ -372,6 +372,10 @@ lead its own process group and has no registry entry. The operation refuses
 `opencode-native`, and every harness not named here, with
 `unsupported_harness`.
 
+A host without POSIX process groups, such as a Windows host, cannot verify an
+app-server group. The runner records no group there, and the host refuses
+`codex-native` with `unsupported_harness` before it signals anything.
+
 ### Procedure
 
 1. The API server refuses `ownership_unknown` when the session has no host and
