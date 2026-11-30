@@ -954,9 +954,11 @@ Stop a session whose runner is still connected with the `stop_session` event
 instead; this endpoint refuses it with `runner_connected`. A `codex-native`
 session is the exception, because its app-server, not a terminal, is the
 native owner. If its runner is connected and the runner lists no open terminal
-for the session, for example after `/exit` closed the last Codex TUI, this
-endpoint stops the runner and returns the receipt for the runner and its
-app-server. While a terminal is still open, it refuses `native_view_attached`.
+for the session, for example after `/exit` closed the last Codex TUI, the
+server sends the runner the `stop_session` event and then asks the host for
+the owner stop. The host stops the runner itself, proves the runner and its
+app-server gone, and returns `stopped`. While a terminal is still open, the
+endpoint refuses `native_view_attached`.
 
 ```json
 {

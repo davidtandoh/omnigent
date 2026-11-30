@@ -382,8 +382,10 @@ lead its own process group and has no registry entry. The operation refuses
    session's open terminals. If the runner lists one, such as a Codex TUI, the
    API server refuses `native_view_attached`. If the runner cannot answer, the
    API server refuses `runner_connected`. If the runner lists none, the API
-   server stops the runner through its host, as `stop_session` does, and
-   continues with step 3.
+   server sends the runner the `stop_session` event and marks the runner's
+   sessions as intentionally stopped, so the disconnect is not reported as a
+   crash. It then continues with step 3. The host stops the live runner in
+   step 5, so the receipt is `stopped`.
 3. The host reads the owner record for the exact runner ID. A missing or
    invalid record refuses `ownership_unknown`. A record for another session,
    host or endpoint refuses `scope_mismatch`.

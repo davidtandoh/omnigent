@@ -189,6 +189,7 @@ from omnigent.server.routes._sessions.helpers import (
     _forward_session_change_to_runner,
     _get_runner_client,
     _grant_default_public,
+    _HostRunnerStopAttempt,
     _is_codex_native_subagent,
     _live_settings_change,
     _LiveSettingsChange,
@@ -223,6 +224,7 @@ from omnigent.server.routes._sessions.helpers import (
     _session_status_from_cache,
     _set_read_state,
     _start_managed_launch_task,
+    _stop_session_via_runner,
     _surface_model_change_forward_failure,
     _title_content_from_item,
     _validate_terminal_launch_args,
@@ -293,7 +295,7 @@ from omnigent.server.session_orchestration import (
     require_named_source_private,
     require_orchestration_source,
 )
-from omnigent.server.session_owner_stop import stop_session_owner
+from omnigent.server.session_owner_stop import refused_owner_stop, stop_session_owner
 from omnigent.server.snapshot_reads import run_snapshot_read
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
@@ -5717,13 +5719,15 @@ def register_core_routes(
         host_registry = getattr(request.app.state, "host_registry", None)
         native = _native_coding_agent_for_session(conv)
 
-        async def stop_codex_runner_without_view() -> str | None:
+        async def stop_codex_runner_without_view(
+            owner_stop: Callable[[], Awaitable[SessionOwnerStopResponse]],
+        ) -> SessionOwnerStopResponse:
             # The Codex app-server owns the session; an open terminal is a view still on it.
             runner_client = await _get_runner_client(
                 session_id, runner_router, conversation=conv, for_control=True
             )
             if runner_client is None:
-                return "runner_connected"
+                return refused_owner_stop(conv, "runner_connected")
             try:
                 terminals = await runner_client.get(
                     f"/v1/sessions/{session_id}/resources/terminals",
@@ -5731,16 +5735,34 @@ def register_core_routes(
                     timeout=30.0,
                 )
             except httpx.HTTPError:
-                return "runner_connected"
+                return refused_owner_stop(conv, "runner_connected")
             if terminals.status_code != 200:
-                return "runner_connected"
+                return refused_owner_stop(conv, "runner_connected")
             if terminals.json().get("data"):
-                return "native_view_attached"
+                return refused_owner_stop(conv, "native_view_attached")
+            try:
+                await _stop_session_via_runner(session_id, runner_router)
+            except OmnigentError:
+                return refused_owner_stop(conv, "runner_connected")
+            results: list[SessionOwnerStopResponse] = []
+
+            async def stop_through_owner(attempt: _HostRunnerStopAttempt) -> bool:
+                attempt.dispatched = True
+                result = await owner_stop()
+                results.append(result)
+                attempt.rejected = result.result == "refused"
+                return result.result in ("stopped", "already_absent")
+
             assert conv.host_id is not None and conv.runner_id is not None
             await _stop_host_runner_intentionally(
-                session_id, conv.host_id, conv.runner_id, host_registry, conversation_store
+                session_id,
+                conv.host_id,
+                conv.runner_id,
+                host_registry,
+                conversation_store,
+                stop=stop_through_owner,
             )
-            return None
+            return results[0]
 
         result = await stop_session_owner(
             conv,

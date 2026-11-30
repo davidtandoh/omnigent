@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import json
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -399,8 +402,8 @@ def _connected_codex_runner(
 ) -> list[str]:
     """Mark *session_id* Codex with a connected runner that lists *terminals*.
 
-    ``None`` makes the runner unreachable. Returns the runner ids the host was
-    asked to stop through ``host.stop_runner``.
+    ``None`` makes the runner unreachable. Returns the events the runner
+    received; ``host.stop_runner`` must never be sent.
     """
     from omnigent.harness_plugins import CODEX_NATIVE_CODING_AGENT
     from omnigent.server.routes import sessions
@@ -408,10 +411,14 @@ def _connected_codex_runner(
     store = SqlAlchemyConversationStore(db_uri)
     store.set_labels(session_id, CODEX_NATIVE_CODING_AGENT.presentation_labels)
     store.touch_runner_liveness([_RUNNER_ID], int(time.time()))
+    received: list[str] = []
 
     def runner(request: httpx.Request) -> httpx.Response:
         if request.url.path == f"/v1/sessions/{session_id}/resources/terminals":
             return httpx.Response(200, json={"object": "list", "data": terminals})
+        if request.url.path == f"/v1/sessions/{session_id}/events":
+            received.append(json.loads(request.content)["type"])
+            return httpx.Response(204)
         return httpx.Response(404)
 
     async def runner_client(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient | None:
@@ -421,51 +428,96 @@ def _connected_codex_runner(
             transport=httpx.MockTransport(runner), base_url="http://runner.example"
         )
 
-    stopped: list[str] = []
-
-    async def stop_host_runner(
-        _session_id: str, _host_id: str, runner_id: str, *_args: Any, **_kwargs: Any
-    ) -> bool:
-        stopped.append(runner_id)
-        return True
+    async def no_host_stop_runner(*_args: Any, **_kwargs: Any) -> bool:
+        raise AssertionError("the host's owner stop must stop the runner")
 
     monkeypatch.setattr(sessions, "_get_runner_client", runner_client)
-    monkeypatch.setattr(sessions, "_stop_session_host_runner", stop_host_runner)
-    return stopped
+    monkeypatch.setattr(sessions, "_stop_session_host_runner", no_host_stop_runner)
+    return received
+
+
+def _session_process(*, start_new_session: bool = False) -> subprocess.Popen[bytes]:
+    return subprocess.Popen(
+        ["sleep", "300"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=start_new_session,
+    )
 
 
 async def test_codex_runner_without_an_open_terminal_is_stopped_and_proven(
-    app: FastAPI, client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """After ``/exit`` closed the last Codex TUI, the app-server still owns the session.
 
-    Its runner stays connected, so the stop goes through the host first and
-    the owner record then proves the runner and its app-server gone.
+    Its runner stays connected. The runner gets ``stop_session``, then the
+    real host owner stop ends the live runner and its app-server group, so
+    the receipt is ``stopped``, not ``already_absent``.
     """
+    import omnigent.inner.terminal as terminal_mod
+    from omnigent.host.connect import HostProcess, _RunnerHandle
+    from omnigent.host.identity import HostIdentity
+    from omnigent.host.runner_owner import record_owned_process_group, write_runner_owner
+    from omnigent.inner._proc import process_create_time
+    from omnigent.process_logging import DATA_DIR_ENV_VAR
+
+    data_root = tmp_path / "host-data"
+    data_root.mkdir()
+    (tmp_path / "terminals").mkdir()
+    monkeypatch.setenv(DATA_DIR_ENV_VAR, str(data_root))
+    monkeypatch.setattr(terminal_mod, "_terminals_tmp_root", lambda: tmp_path / "terminals")
     conn = _register_host(app, db_uri)
     session_id = await _bound_session(client, db_uri)
-    stopped = _connected_codex_runner(monkeypatch, db_uri, session_id, terminals=[])
-
-    response = await _stop_with_host_answer(
-        client,
-        conn,
-        session_id,
-        {
-            "status": "stopped",
-            "ended_at": _ENDED_AT,
-            "runner": "absent",
-            "terminals_stopped": 0,
-            "terminals_absent": 0,
-            "owner": _OWNER,
-        },
+    received = _connected_codex_runner(monkeypatch, db_uri, session_id, terminals=[])
+    server_url = "http://localhost:8000"
+    host = HostProcess(
+        identity=HostIdentity(host_id=_HOST_ID, name="owner-stop-host"), server_url=server_url
     )
+    runner, app_server = _session_process(), _session_process(start_new_session=True)
+    try:
+        write_runner_owner(
+            data_root,
+            session_id=session_id,
+            runner_id=_RUNNER_ID,
+            host_id=_HOST_ID,
+            endpoint=server_url,
+            harness="codex-native",
+            pid=runner.pid,
+        )
+        assert record_owned_process_group(data_root, _RUNNER_ID, app_server.pid)
+        host._runners[_RUNNER_ID] = _RunnerHandle(
+            proc=runner,
+            log_path=tmp_path / "runner.log",
+            session_id=session_id,
+            create_time=process_create_time(runner.pid),
+        )
 
-    assert response.status_code == 200, response.text
-    assert response.json()["result"] == "stopped"
-    assert stopped == [_RUNNER_ID]
-    snapshot = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
-    assert snapshot is not None
-    assert snapshot.native_terminal_ended_at == _ENDED_AT
+        request = asyncio.ensure_future(client.post(f"/v1/sessions/{session_id}/stop-owner"))
+        frame = await sent_to_host(conn, request)
+        assert isinstance(frame, HostStopSessionOwnerFrame)
+        answer = await host._handle_stop_session_owner(frame)
+        conn.pending_owner_stops[frame.request_id].set_result(dataclasses.asdict(answer))
+        response = await request
+
+        assert response.status_code == 200, response.text
+        assert (response.json()["result"], response.json()["runner"]) == ("stopped", "stopped")
+        assert received == ["stop_session"]
+        assert runner.wait(timeout=5) is not None
+        assert app_server.wait(timeout=5) is not None
+        assert conn.outbound_queue.empty()
+        snapshot = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+        assert snapshot is not None
+        assert snapshot.native_terminal_ended_at == response.json()["ended_at"]
+    finally:
+        host._cleanup_runners()
+        for process in (runner, app_server):
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)
 
 
 @pytest.mark.parametrize(
@@ -486,13 +538,13 @@ async def test_codex_runner_with_an_open_terminal_or_no_answer_is_refused(
     """A TUI still attached to the app-server keeps the session live: nothing is stopped."""
     conn = _register_host(app, db_uri)
     session_id = await _bound_session(client, db_uri)
-    stopped = _connected_codex_runner(monkeypatch, db_uri, session_id, terminals=terminals)
+    received = _connected_codex_runner(monkeypatch, db_uri, session_id, terminals=terminals)
 
     response = await client.post(f"/v1/sessions/{session_id}/stop-owner")
 
     assert response.status_code == 409, response.text
     assert (response.json()["result"], response.json()["reason"]) == ("refused", reason)
-    assert stopped == []
+    assert received == []
     assert conn.outbound_queue.empty()
     snapshot = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     assert snapshot is not None

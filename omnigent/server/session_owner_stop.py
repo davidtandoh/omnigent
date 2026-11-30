@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 OWNER_STOP_TIMEOUT_S = 45.0
 
 
-def _refused(conv: Conversation, reason: str) -> SessionOwnerStopResponse:
+def refused_owner_stop(conv: Conversation, reason: str) -> SessionOwnerStopResponse:
     return SessionOwnerStopResponse(
         session_id=conv.id,
         runner_id=conv.runner_id,
@@ -72,7 +72,13 @@ async def stop_session_owner(
     owns_runner: bool,
     conversation_store: ConversationStore,
     host_registry: HostRegistry | None,
-    stop_connected_runner: Callable[[], Awaitable[str | None]] | None = None,
+    stop_connected_runner: (
+        Callable[
+            [Callable[[], Awaitable[SessionOwnerStopResponse]]],
+            Awaitable[SessionOwnerStopResponse],
+        ]
+        | None
+    ) = None,
 ) -> SessionOwnerStopResponse:
     """
     Ask the session's host to stop, or prove absent, the session's runner.
@@ -89,30 +95,42 @@ async def stop_session_owner(
         a sub-agent on its parent's runner does not.
     :param conversation_store: Store that keeps the ended state.
     :param host_registry: Live host tunnels on this replica, if wired.
-    :param stop_connected_runner: Stops a still-connected runner whose
-        native owner the host can prove gone, returning ``None``, or returns
-        the refusal reason that keeps it running.
+    :param stop_connected_runner: Runs the host's owner stop, which it is
+        given, for a still-connected runner whose native owner may stop, or
+        returns the refusal that keeps the runner running.
     :returns: The host's receipt, an ``incomplete`` result naming the owned
         processes still running, an ``unproven`` result, or a named refusal.
     """
     if not conv.host_id or not conv.runner_id or not owns_runner:
-        return _refused(conv, "ownership_unknown")
+        return refused_owner_stop(conv, "ownership_unknown")
     if runner_seen_is_fresh(conv.runner_last_seen):
         if stop_connected_runner is None:
-            return _refused(conv, "runner_connected")
-        reason = await stop_connected_runner()
-        if reason is not None:
-            return _refused(conv, reason)
+            return refused_owner_stop(conv, "runner_connected")
+        return await stop_connected_runner(
+            lambda: _stop_through_host(conv, conversation_store, host_registry)
+        )
+    return await _stop_through_host(conv, conversation_store, host_registry)
+
+
+async def _stop_through_host(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    host_registry: HostRegistry | None,
+) -> SessionOwnerStopResponse:
+    """Ask the host for the owner stop and record a receipt on the session."""
+    assert conv.host_id is not None and conv.runner_id is not None
     answer = (
         await _ask_host(host_registry, conv, conv.runner_id, conv.host_id)
         if host_registry is not None
         else None
     )
     if answer is None:
-        return _refused(conv, "host_unavailable")
+        return refused_owner_stop(conv, "host_unavailable")
     if answer.get("status") == "refused":
         reason = answer.get("reason")
-        return _refused(conv, reason if isinstance(reason, str) and reason else "host_unavailable")
+        return refused_owner_stop(
+            conv, reason if isinstance(reason, str) and reason else "host_unavailable"
+        )
     if answer.get("status") == "incomplete":
         try:
             incomplete = SessionOwnerStopResponse(
@@ -124,8 +142,12 @@ async def stop_session_owner(
                 surviving_pids=answer.get("surviving_pids"),
             )
         except ValueError:
-            return _refused(conv, "host_unavailable")
-        return incomplete if incomplete.surviving_pids else _refused(conv, "host_unavailable")
+            return refused_owner_stop(conv, "host_unavailable")
+        return (
+            incomplete
+            if incomplete.surviving_pids
+            else refused_owner_stop(conv, "host_unavailable")
+        )
     if answer.get("status") == "unproven":
         try:
             return SessionOwnerStopResponse(
@@ -137,7 +159,7 @@ async def stop_session_owner(
                 owner=answer.get("owner"),
             )
         except ValueError:
-            return _refused(conv, "host_unavailable")
+            return refused_owner_stop(conv, "host_unavailable")
     try:
         receipt = SessionOwnerStopResponse(
             session_id=conv.id,
@@ -151,10 +173,10 @@ async def stop_session_owner(
             owner=answer.get("owner"),
         )
     except ValueError:
-        return _refused(conv, "host_unavailable")
+        return refused_owner_stop(conv, "host_unavailable")
     if receipt.result not in ("stopped", "already_absent") or receipt.ended_at is None:
         # A success that names no time is not a receipt.
-        return _refused(conv, "host_unavailable")
+        return refused_owner_stop(conv, "host_unavailable")
     if conv.native_terminal_ended_at is None:
         await asyncio.to_thread(
             conversation_store.set_native_terminal_ended_at, conv.id, receipt.ended_at

@@ -880,12 +880,17 @@ async def _stop_host_runner_intentionally(
     runner_id: str,
     host_registry: Any,
     conversation_store: ConversationStore,
+    *,
+    stop: Callable[[_HostRunnerStopAttempt], Awaitable[bool]] | None = None,
 ) -> bool:
     """Carry stop intent to the active sessions sharing the terminated runner.
 
     Relays consume their own markers; the disconnect sweep settles sessions
     without a relay. Definitive rejection removes newly added markers, while
     an unacknowledged dispatch retains intent through timeout or cancellation.
+
+    :param stop: Stops the runner in place of ``host.stop_runner`` and
+        reports its progress on the attempt; ``True`` acknowledges the stop.
     """
     from omnigent.server.routes import sessions as _facade
 
@@ -946,8 +951,12 @@ async def _stop_host_runner_intentionally(
         acknowledged = False
         attempt = _HostRunnerStopAttempt()
         try:
-            acknowledged = await _facade._stop_session_host_runner(
-                session_id, host_id, runner_id, host_registry, attempt=attempt
+            acknowledged = (
+                await stop(attempt)
+                if stop is not None
+                else await _facade._stop_session_host_runner(
+                    session_id, host_id, runner_id, host_registry, attempt=attempt
+                )
             )
         finally:
             if not acknowledged and (not attempt.dispatched or attempt.rejected):
