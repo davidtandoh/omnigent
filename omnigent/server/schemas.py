@@ -884,7 +884,9 @@ class SessionOwnerStopResponse(BaseModel):
     :param result: ``"stopped"`` when a live owned process was ended,
         ``"already_absent"`` when every owned process was already gone,
         ``"incomplete"`` when an owned process outlived the stop (not a
-        proof; retry), ``"refused"`` when ownership could not be established.
+        proof; retry), ``"unproven"`` when the host has no record of the
+        runner's terminals to verify (not a proof), ``"refused"`` when
+        ownership could not be established.
     :param reason: Refusal category, e.g. ``"ownership_unknown"``; ``None``
         unless ``result`` is ``"refused"``.
     :param ended_at: Unix seconds at which the host proved absence.
@@ -901,7 +903,7 @@ class SessionOwnerStopResponse(BaseModel):
     session_id: str
     runner_id: str | None = None
     host_id: str | None = None
-    result: Literal["stopped", "already_absent", "incomplete", "refused"]
+    result: Literal["stopped", "already_absent", "incomplete", "unproven", "refused"]
     reason: str | None = None
     ended_at: int | None = None
     runner: Literal["stopped", "absent"] | None = None

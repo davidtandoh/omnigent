@@ -20,6 +20,7 @@ from omnigent.host.frames import (
 from omnigent.host.identity import HostIdentity
 from omnigent.host.runner_owner import read_runner_owner, write_runner_owner
 from omnigent.inner._proc import process_create_time
+from omnigent.native import owner_claim
 from omnigent.process_logging import DATA_DIR_ENV_VAR
 from omnigent.runner.identity import token_bound_runner_id
 
@@ -86,6 +87,23 @@ def _record_owner(
     )
 
 
+def _claim_terminal_without_panes(data_root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Give the recorded runner one terminal whose fake tmux server has no pane left."""
+    owner = read_runner_owner(data_root, _RUNNER_ID).owner
+    directory = terminal_mod._terminals_tmp_root() / "omnigent-terminal-owned"
+    directory.mkdir()
+    lines = [str(owner.pid), f"pid_ns={owner.pid_ns}", f"boot={owner.boot_id or ''}"]
+    (directory / owner_claim.OWNER_PID_FILENAME).write_text("\n".join(lines) + "\n")
+    (directory / "tmux.sock").touch()
+
+    def tmux(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        assert argv[3] in ("list-panes", "kill-server")
+        return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", tmux)
+    return directory
+
+
 def _stop_frame(session_id: str = _SESSION_ID) -> HostStopSessionOwnerFrame:
     return HostStopSessionOwnerFrame(
         request_id="req_so_1", session_id=session_id, runner_id=_RUNNER_ID
@@ -136,8 +154,10 @@ async def test_tracked_live_runner_is_stopped(
     data_root: Path,
     tmp_path: Path,
     fake_runner: subprocess.Popen[bytes],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _record_owner(data_root, fake_runner.pid)
+    _claim_terminal_without_panes(data_root, monkeypatch)
     host._runners[_RUNNER_ID] = _RunnerHandle(
         proc=fake_runner,
         log_path=tmp_path / "runner.log",
@@ -225,20 +245,41 @@ async def test_owner_record_that_cannot_be_written_is_refused_promptly(
 
 
 async def test_exited_runner_is_already_absent_and_the_result_repeats(
-    host: HostProcess, data_root: Path, fake_runner: subprocess.Popen[bytes]
+    host: HostProcess,
+    data_root: Path,
+    fake_runner: subprocess.Popen[bytes],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A host that no longer tracks the runner still proves it absent from the record."""
     _record_owner(data_root, fake_runner.pid)
     fake_runner.kill()
     fake_runner.wait(timeout=5)
+    directory = _claim_terminal_without_panes(data_root, monkeypatch)
+    (directory / "tmux.sock").unlink()
 
     first = await host._handle_stop_session_owner(_stop_frame())
     second = await host._handle_stop_session_owner(_stop_frame())
 
     assert (first.status, first.runner) == ("already_absent", "absent")
-    assert (first.terminals_stopped, first.terminals_absent) == (0, 0)
+    assert (first.terminals_stopped, first.terminals_absent) == (0, 1)
     assert first.ended_at is not None
     assert second == first
+
+
+async def test_runner_without_a_recorded_terminal_is_unproven(
+    host: HostProcess, data_root: Path, fake_runner: subprocess.Popen[bytes]
+) -> None:
+    """A terminal that ended unrecorded leaves its pane processes unverified."""
+    _record_owner(data_root, fake_runner.pid)
+    fake_runner.kill()
+    fake_runner.wait(timeout=5)
+
+    result = await host._handle_stop_session_owner(_stop_frame())
+
+    assert (result.status, result.reason, result.runner) == ("unproven", None, "absent")
+    assert result.ended_at is None
+    assert result.owner is not None and result.owner["pid"] == fake_runner.pid
+    assert read_runner_owner(data_root, _RUNNER_ID).receipt is None
 
 
 async def test_runner_without_an_owner_record_is_refused(

@@ -1036,7 +1036,10 @@ def terminal_instance_dirs() -> list[Path]:
     return sorted(_terminals_tmp_root().glob(f"{_TERMINAL_DIR_PREFIX}*"))
 
 
-def reap_orphaned_terminals() -> int:
+def reap_orphaned_terminals(
+    reap_owned: Callable[[owner_claim.OwnerClaim, Path, Callable[[], bool | None]], bool | None]
+    | None = None,
+) -> int:
     """
     Kill terminal tmux servers whose owning process is gone.
 
@@ -1051,6 +1054,9 @@ def reap_orphaned_terminals() -> int:
     domain. Legacy,
     unreadable and foreign ownership records are preserved.
 
+    :param reap_owned: Runs the reap of one claimed instance dir, given its
+        claim, the dir and the reap itself, so the runner's owner record can
+        keep what the terminal owned; ``None`` reaps directly.
     :returns: The number of orphaned instance dirs reaped.
     """
     if not _tmux_available():
@@ -1062,11 +1068,18 @@ def reap_orphaned_terminals() -> int:
             continue
         socket_path = entry / "tmux.sock"
         had_socket = socket_path.exists()
-        if kill_terminal_server(socket_path) is None:
+
+        def reap(entry: Path = entry, socket_path: Path = socket_path) -> bool | None:
+            killed = kill_terminal_server(socket_path)
+            if killed is not None:
+                shutil.rmtree(entry, ignore_errors=True)
+            return killed
+
+        killed = reap_owned(claim, entry, reap) if reap_owned is not None else reap()
+        if killed is None:
             # Keep the control socket until cleanup is confirmed.
             logger.warning("Could not reap terminal %s; preserving its socket for retry", entry)
             continue
-        shutil.rmtree(entry, ignore_errors=True)
         # Record what the sweep destroyed. The socket path is the join key
         # against the owning session's "no server running on <socket>" exit,
         # so a killed terminal ties to that session, not a mystery loss. A

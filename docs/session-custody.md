@@ -295,8 +295,13 @@ under `<data>/runner-owners/`. The record holds:
 - the runner process identity: PID, start time, PID namespace and boot ID;
 - a start stamp that a stepped wall clock does not change, where the platform
   offers one;
-- during a stop, the snapshotted owned processes (PID and start stamp) that
-  are not yet proven gone.
+- the snapshotted owned processes (PID and start stamp) that are not yet
+  proven gone, and the names of the terminals whose pane trees were
+  snapshotted. The owner stop and the orphan sweep write these entries.
+
+The host and a runner start can both run the orphan sweep, so more than one
+process writes the record. Every write holds the record's file lock
+(`<record>.lock`).
 
 The record survives a host restart. A session launched by a host build that
 does not write this record has no record, and the operation refuses.
@@ -313,6 +318,24 @@ The receipt covers three things:
    snapshots them by PID and start stamp before it stops anything. A process
    that later holds a snapshotted PID with another start stamp is not owned.
 
+### Orphan sweep first
+
+When a runner dies, the host's orphan sweep can reap its terminals before any
+stop request. The sweep keeps its policy: it kills only the tmux server of a
+terminal whose owner is proven dead. When exactly one unended owner record
+names that owner's PID, PID namespace and boot, the sweep also does this:
+
+1. It takes the record's lock. If the lock is busy, it keeps the terminal for a
+   later sweep.
+2. It snapshots the terminal's pane process trees and adds them, with the
+   terminal name, to the record. If tmux cannot list the panes, it keeps the
+   terminal for a later sweep.
+3. It kills the tmux server and removes the terminal directory.
+4. It drops the snapshotted processes that are proven gone from the record.
+
+A later stop verifies the processes that remain. A terminal whose claim
+matches no record, or more than one record, is reaped as before.
+
 This is the owner contract of the wrappers whose native agent runs only inside
 a runner-owned terminal: `claude-native`, `kiro-native` and
 `antigravity-native`. Codex and OpenCode also keep an app-server outside any
@@ -328,8 +351,10 @@ until that process has its own owner contract here.
 3. The host reads the owner record for the exact runner ID. A missing or
    invalid record refuses `ownership_unknown`. A record for another session,
    host or endpoint refuses `scope_mismatch`.
-4. The host snapshots the pane process trees of the claimed tmux servers. It
-   adds the snapshot to the entries kept from an earlier incomplete stop, and
+4. The host takes the record's lock; if an orphan sweep holds it for 30
+   seconds, the host refuses `owner_busy`. The host snapshots the pane
+   process trees of the claimed tmux servers. It adds the snapshot to the
+   entries that the orphan sweep or an earlier incomplete stop kept, and
    writes them into the owner record. If tmux cannot list the panes of a
    server that is still there, the host refuses `process_pending` and
    signals nothing.
@@ -344,11 +369,27 @@ until that process has its own owner contract here.
 7. The host sends SIGTERM, then SIGKILL, to each snapshotted process that is
    still running with its snapshotted start stamp. If one still runs, the
    host keeps it in the owner record and returns `incomplete` with its PID.
-8. The host writes the receipt into the owner record and returns it.
+8. If the record names no terminal of the runner, the host returns
+   `unproven`. Nothing shows what happened to the runner's pane processes.
+9. The host writes the receipt into the owner record and returns it.
 
 The result is `stopped` when step 5, 6 or 7 ended a live process. The result
-is `already_absent` when nothing was live. An `incomplete` result is not a
-receipt: the API server does not record an ended state for it. A repeated
+is `already_absent` when nothing was live. An `incomplete` or `unproven`
+result is not a receipt: the API server does not record an ended state for
+it.
+
+Which terminal endings can reach a receipt:
+
+| How the terminal ended | Result |
+|---|---|
+| The terminal is still there when the stop runs | `stopped` or `already_absent` |
+| The orphan sweep reaped it for a recorded runner | `already_absent`, or `incomplete` while a snapshotted process runs |
+| The runner closed it: the native CLI exited, a session stop, or a runner shutdown | `unproven` |
+| A host build without the sweep record reaped it | `unproven` |
+
+The runner does not record a terminal that it closes itself. If the record
+names another terminal of the same runner, a terminal that the runner closed
+earlier is not part of the receipt. A repeated
 request returns the stored receipt and signals nothing.
 
 Only a missing process, or an exited process not yet reaped, proves the runner

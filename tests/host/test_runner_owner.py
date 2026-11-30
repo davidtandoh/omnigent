@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
@@ -17,8 +19,8 @@ import omnigent.inner.terminal as terminal_mod
 from omnigent.host import runner_owner
 from omnigent.host.runner_owner import (
     OwnedProcess,
-    OwnerEndReceipt,
     OwnerStopIncomplete,
+    OwnerStopUnproven,
     RunnerOwnerError,
     RunnerOwnerRecord,
     end_runner_owner,
@@ -135,6 +137,18 @@ def _tmux_with_pane(
     return run
 
 
+def _tmux_without_panes(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+    """Fake tmux whose server has no pane left and ends on ``kill-server``."""
+    assert argv[3] in ("list-panes", "kill-server")
+    return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+
+
+def _tmux_server_gone(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+    """Fake tmux that reports no server on the socket."""
+    stderr = b"no server running on " + argv[2].encode()
+    return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=stderr)
+
+
 def test_owner_record_round_trips_privately(
     tmp_path: Path, fake_runner: subprocess.Popen[bytes]
 ) -> None:
@@ -214,9 +228,14 @@ def test_missing_or_invalid_owner_record_is_unknown_ownership(
 
 
 def test_live_runner_is_stopped_and_the_receipt_is_kept(
-    tmp_path: Path, fake_runner: subprocess.Popen[bytes], terminals_root: Path
+    tmp_path: Path,
+    fake_runner: subprocess.Popen[bytes],
+    terminals_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     record = _record(tmp_path, fake_runner.pid)
+    _claim_terminal(terminals_root, "live", record.owner)
+    monkeypatch.setattr(subprocess, "run", _tmux_without_panes)
     before = int(time.time())
 
     receipt = end_runner_owner(tmp_path, record, stop_runner=_reap_then_stop(fake_runner))
@@ -224,7 +243,7 @@ def test_live_runner_is_stopped_and_the_receipt_is_kept(
     assert fake_runner.poll() is not None
     assert receipt.result == "stopped"
     assert receipt.runner == "stopped"
-    assert (receipt.terminals_stopped, receipt.terminals_absent) == (0, 0)
+    assert (receipt.terminals_stopped, receipt.terminals_absent) == (1, 0)
     assert before <= receipt.ended_at <= int(time.time())
     # The result is durable: a repeated request returns it without stopping anything.
     stored = read_runner_owner(tmp_path, _RUNNER_ID)
@@ -236,7 +255,9 @@ def test_live_runner_is_stopped_and_the_receipt_is_kept(
     assert end_runner_owner(tmp_path, stored, stop_runner=never_stop) == receipt
 
 
-def test_default_stop_ends_an_untracked_runner(tmp_path: Path, terminals_root: Path) -> None:
+def test_default_stop_ends_an_untracked_runner(
+    tmp_path: Path, terminals_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A runner the host no longer tracks is still stopped by its exact identity."""
     # A grandchild of the test, so no test-owned handle has to reap it.
     launcher = subprocess.run(
@@ -248,6 +269,8 @@ def test_default_stop_ends_an_untracked_runner(tmp_path: Path, terminals_root: P
     pid = int(launcher.stdout.strip())
     try:
         record = _record(tmp_path, pid)
+        _claim_terminal(terminals_root, "untracked", record.owner)
+        monkeypatch.setattr(subprocess, "run", _tmux_without_panes)
 
         receipt = end_runner_owner(tmp_path, record)
 
@@ -258,9 +281,15 @@ def test_default_stop_ends_an_untracked_runner(tmp_path: Path, terminals_root: P
             os.kill(pid, 9)
 
 
-def test_exited_runner_is_already_absent(
+def test_terminal_gone_without_a_snapshot_is_unproven(
     tmp_path: Path, fake_runner: subprocess.Popen[bytes], terminals_root: Path
 ) -> None:
+    """
+    A runner with no terminal on record proves nothing about its pane processes.
+
+    Its terminal was closed by the runner itself, or reaped by a sweep that
+    recorded nothing, so a reparented pane descendant could still run.
+    """
     record = _record(tmp_path, fake_runner.pid)
     fake_runner.kill()
     fake_runner.wait(timeout=5)
@@ -268,16 +297,27 @@ def test_exited_runner_is_already_absent(
     def never_stop(process: psutil.Process) -> None:
         raise AssertionError(f"an absent runner must not be signalled: {process.pid}")
 
-    receipt = end_runner_owner(tmp_path, record, stop_runner=never_stop)
+    with pytest.raises(OwnerStopUnproven) as unproven:
+        end_runner_owner(tmp_path, record, stop_runner=never_stop)
 
-    assert receipt == OwnerEndReceipt(
-        result="already_absent",
-        ended_at=receipt.ended_at,
-        runner="absent",
-        terminals_stopped=0,
-        terminals_absent=0,
-    )
-    assert read_runner_owner(tmp_path, _RUNNER_ID).receipt == receipt
+    assert unproven.value.runner == "absent"
+    assert read_runner_owner(tmp_path, _RUNNER_ID).receipt is None
+    # A retry has nothing new to verify either.
+    with pytest.raises(OwnerStopUnproven):
+        end_runner_owner(tmp_path, read_runner_owner(tmp_path, _RUNNER_ID))
+
+
+def test_live_runner_without_a_terminal_is_stopped_but_unproven(
+    tmp_path: Path, fake_runner: subprocess.Popen[bytes], terminals_root: Path
+) -> None:
+    record = _record(tmp_path, fake_runner.pid)
+
+    with pytest.raises(OwnerStopUnproven) as unproven:
+        end_runner_owner(tmp_path, record, stop_runner=_reap_then_stop(fake_runner))
+
+    assert unproven.value.runner == "stopped"
+    assert fake_runner.poll() is not None
+    assert read_runner_owner(tmp_path, _RUNNER_ID).receipt is None
 
 
 def test_another_live_process_at_the_recorded_pid_is_refused(
@@ -522,6 +562,7 @@ def test_reused_pid_of_an_unverified_process_is_not_owned(
     fake_runner: subprocess.Popen[bytes],
     terminals_root: Path,
     pane_tree: tuple[subprocess.Popen[bytes], int],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A live process at a kept PID with another start stamp is never signalled."""
     _pane, unrelated = pane_tree
@@ -533,6 +574,8 @@ def test_reused_pid_of_an_unverified_process_is_not_owned(
     record = record.model_copy(
         update={"unverified": [OwnedProcess(pid=unrelated, start_stamp=stamp - 3600)]}
     )
+    _claim_terminal(terminals_root, "gone", record.owner)
+    monkeypatch.setattr(subprocess, "run", _tmux_server_gone)
 
     receipt = end_runner_owner(tmp_path, record)
 
@@ -592,14 +635,157 @@ def test_server_that_is_already_gone_has_no_panes(
     fake_runner.kill()
     fake_runner.wait(timeout=5)
     directory = _claim_terminal(terminals_root, "gone", record.owner)
-
-    def tmux(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        stderr = b"no server running on " + argv[2].encode()
-        return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=stderr)
-
-    monkeypatch.setattr(subprocess, "run", tmux)
+    monkeypatch.setattr(subprocess, "run", _tmux_server_gone)
 
     receipt = end_runner_owner(tmp_path, record)
 
     assert (receipt.result, receipt.terminals_absent) == ("already_absent", 1)
     assert not directory.exists()
+
+
+def _sweep(base: Path, monkeypatch: pytest.MonkeyPatch) -> int:
+    """Run the orphan sweep the way host maintenance runs it."""
+    monkeypatch.setattr(terminal_mod, "_tmux_available", lambda: True)
+    return terminal_mod.reap_orphaned_terminals(
+        functools.partial(runner_owner.reap_owned_terminal, base)
+    )
+
+
+def _tmux_ending_tree(
+    pane: subprocess.Popen[bytes], child: int
+) -> Callable[..., subprocess.CompletedProcess[bytes]]:
+    """Fake tmux whose ``kill-server`` ends the pane and its child, as SIGHUP does."""
+
+    def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if argv[3] == "list-panes":
+            return subprocess.CompletedProcess(argv, 0, stdout=f"{pane.pid}\n".encode())
+        assert argv[3] == "kill-server"
+        os.kill(child, 9)
+        pane.kill()
+        pane.wait(timeout=5)
+        return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+
+    return run
+
+
+def test_terminal_reaped_by_the_sweep_first_is_proven_absent(
+    tmp_path: Path,
+    fake_runner: subprocess.Popen[bytes],
+    terminals_root: Path,
+    pane_tree: tuple[subprocess.Popen[bytes], int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sweep records the pane tree it reaps, so the later stop can verify it."""
+    pane, child = pane_tree
+    record = _record(tmp_path, fake_runner.pid)
+    fake_runner.kill()
+    fake_runner.wait(timeout=5)
+    directory = _claim_terminal(terminals_root, "swept", record.owner)
+    monkeypatch.setattr(subprocess, "run", _tmux_ending_tree(pane, child))
+
+    assert _sweep(tmp_path, monkeypatch) == 1
+
+    assert not directory.exists()
+    swept = read_runner_owner(tmp_path, _RUNNER_ID)
+    assert (swept.terminals, swept.unverified) == ([directory.name], [])
+
+    receipt = end_runner_owner(tmp_path, swept)
+
+    assert (receipt.result, receipt.runner) == ("already_absent", "absent")
+    assert (receipt.terminals_stopped, receipt.terminals_absent) == (0, 1)
+
+
+def test_descendant_that_outlives_the_sweep_keeps_the_stop_incomplete(
+    tmp_path: Path,
+    fake_runner: subprocess.Popen[bytes],
+    terminals_root: Path,
+    pane_tree: tuple[subprocess.Popen[bytes], int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A pane child that ignores the sweep's SIGHUP is named until it is stopped.
+
+    The sweep keeps its policy: it ends only the tmux server, so the child
+    stays running under a new parent.
+    """
+    pane, child = pane_tree
+    record = _record(tmp_path, fake_runner.pid)
+    fake_runner.kill()
+    fake_runner.wait(timeout=5)
+    _claim_terminal(terminals_root, "swept", record.owner)
+    monkeypatch.setattr(subprocess, "run", _tmux_with_pane(pane, pane_exits=True))
+
+    assert _sweep(tmp_path, monkeypatch) == 1
+
+    assert not _exited(child)
+    swept = read_runner_owner(tmp_path, _RUNNER_ID)
+    assert [process.pid for process in swept.unverified] == [child]
+
+    monkeypatch.setattr(runner_owner, "signal_identities", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runner_owner, "_STOP_GRACE_S", 0.2)
+    monkeypatch.setattr(runner_owner, "_KILL_GRACE_S", 0.2)
+    with pytest.raises(OwnerStopIncomplete) as incomplete:
+        end_runner_owner(tmp_path, swept)
+
+    assert incomplete.value.surviving_pids == [child]
+    assert read_runner_owner(tmp_path, _RUNNER_ID).receipt is None
+
+    monkeypatch.setattr(runner_owner, "signal_identities", _proc.signal_identities)
+    receipt = end_runner_owner(tmp_path, read_runner_owner(tmp_path, _RUNNER_ID))
+
+    assert (receipt.result, receipt.terminals_absent) == ("stopped", 1)
+    assert _exited(child)
+
+
+def test_sweep_keeps_a_terminal_whose_owner_record_is_busy(
+    tmp_path: Path,
+    fake_runner: subprocess.Popen[bytes],
+    terminals_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """While an owner stop holds the record, the sweep leaves the terminal to it."""
+    record = _record(tmp_path, fake_runner.pid)
+    fake_runner.kill()
+    fake_runner.wait(timeout=5)
+    directory = _claim_terminal(terminals_root, "busy", record.owner)
+    monkeypatch.setattr(subprocess, "run", _tmux_without_panes)
+    lock_path = next((tmp_path / "runner-owners").glob("*.json")).with_suffix(".lock")
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import fcntl, sys, time; f = open(sys.argv[1], 'a');"
+            " fcntl.flock(f, fcntl.LOCK_EX); print(flush=True); time.sleep(60)",
+            str(lock_path),
+        ],
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert holder.stdout is not None
+        holder.stdout.readline()
+
+        assert _sweep(tmp_path, monkeypatch) == 0
+    finally:
+        holder.kill()
+        holder.wait(timeout=5)
+
+    assert directory.exists()
+    assert read_runner_owner(tmp_path, _RUNNER_ID).terminals == []
+
+
+def test_sweep_reaps_a_terminal_without_an_owner_record_as_before(
+    tmp_path: Path,
+    fake_runner: subprocess.Popen[bytes],
+    terminals_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dead = owner_claim.ProcessIdentity.capture(fake_runner.pid)
+    fake_runner.kill()
+    fake_runner.wait(timeout=5)
+    directory = _claim_terminal(terminals_root, "unrecorded", dead)
+    monkeypatch.setattr(subprocess, "run", _tmux_without_panes)
+
+    assert _sweep(tmp_path, monkeypatch) == 1
+
+    assert not directory.exists()
+    assert not (tmp_path / "runner-owners").exists()

@@ -5699,9 +5699,10 @@ def register_core_routes(
 
         :param request: The incoming FastAPI request (for auth).
         :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
-        :returns: 200 with the durable receipt, or 409 with a named refusal
-            or an ``incomplete`` result naming the owned processes still
-            running; each body is a :class:`SessionOwnerStopResponse`.
+        :returns: 200 with the durable receipt, or 409 with a named refusal,
+            an ``incomplete`` result naming the owned processes still
+            running, or an ``unproven`` result; each body is a
+            :class:`SessionOwnerStopResponse`.
         :raises OmnigentError: 403/404 unless the caller owns the session.
         """
         user_id = _get_user_id(request, auth_provider)

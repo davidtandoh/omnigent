@@ -644,7 +644,8 @@ class HostStopSessionOwnerResultFrame:
     :param request_id: Correlates to the :class:`HostStopSessionOwnerFrame`.
     :param status: ``"stopped"`` when a live owned process was ended,
         ``"already_absent"`` when every owned process was already gone,
-        ``"incomplete"`` when an owned process outlived the stop, or
+        ``"incomplete"`` when an owned process outlived the stop,
+        ``"unproven"`` when the owner record holds no terminal to verify, or
         ``"refused"`` when ownership could not be established.
     :param reason: Refusal category, e.g. ``"ownership_unknown"``; ``None``
         unless ``status`` is ``"refused"``.

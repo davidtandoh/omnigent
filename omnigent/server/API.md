@@ -926,8 +926,9 @@ files, and the conversation row.
 POST /v1/sessions/{session_id}/stop-owner
 
 200 OK — the owner is stopped or proven absent; body below
-409 Conflict — refused (`result: "refused"` and a `reason`), or
-               incomplete (`result: "incomplete"` and `surviving_pids`)
+409 Conflict — refused (`result: "refused"` and a `reason`),
+               incomplete (`result: "incomplete"` and `surviving_pids`),
+               or unproven (`result: "unproven"`)
 404 Not Found — no session with that id
 403 Forbidden — caller is not the session owner
 ```
@@ -971,16 +972,27 @@ Fields:
     result is about.
 
   result (string, required)
-    `"stopped"`: the host ended a live owned process. `"already_absent"`:
-    the host proved that every owned process was already gone.
-    `"incomplete"`: an owned process was still running after the host
-    stopped it; this is not a proof, so retry. `"refused"`: the host did not
-    establish ownership, or could not finish the stop; see `reason`.
+    One of five receipt states:
+
+    | `result` | HTTP | Proof | Meaning |
+    |---|---|---|---|
+    | `stopped` | 200 | Yes | The host ended a live owned process and proved every owned process gone. |
+    | `already_absent` | 200 | Yes | Every owned process was already gone, including the processes the orphan sweep recorded. |
+    | `incomplete` | 409 | No | An owned process still runs after the stop. `surviving_pids` names it. Retry. |
+    | `unproven` | 409 | No | The owner record holds no terminal of the runner, so the host cannot verify the pane processes. A live runner is still stopped. |
+    | `refused` | 409 | No | The host did not establish ownership, or could not finish the stop. See `reason`. |
+
+    `unproven` is the result when the runner's terminal ended without a
+    record of its pane processes: the runner closed its own terminal (the
+    native CLI exited, a session stop, a runner shutdown), or a host build
+    without this record reaped it. A retry returns `unproven` again.
 
     The owned processes are the runner process, each terminal tmux server
     the runner claimed, and each pane process of those servers with all of
     its descendants. The host snapshots the pane processes and descendants
-    by PID and start time before it stops anything.
+    by PID and start time before it stops anything. If the host's orphan
+    sweep reaps a terminal of a recorded runner first, the sweep writes the
+    same snapshot into the owner record, and the stop verifies it.
 
   reason (string or null)
     Refusal category when `result` is `"refused"`: `ownership_unknown`,
@@ -1003,11 +1015,13 @@ Fields:
     for a refusal or an incomplete result.
 
   runner (string or null)
-    `"stopped"` or `"absent"` for the runner process itself.
+    `"stopped"` or `"absent"` for the runner process itself. Also set
+    when `result` is `"unproven"`.
 
   terminals_stopped, terminals_absent (integer or null)
-    Terminals the runner owned: the number the host ended, and the
-    number that had no live server left.
+    Recorded terminals of the runner: the number the host ended, and the
+    number that had no live server left, including the terminals the orphan
+    sweep reaped.
 
   owner (object or null)
     The runner process the host verified: `pid`, `started_at`, `pid_ns`
@@ -1024,7 +1038,8 @@ becomes `"ended"`, and `native_terminal_ended_at` becomes `ended_at` unless
 the runner already reported an earlier exit. A `status` that still reads
 `"running"` becomes `"idle"`, because no runner is left to end that turn.
 
-An `incomplete` result is not durable and is not recorded on the session.
+An `incomplete` or `unproven` result is not durable and is not recorded on
+the session.
 The host keeps the snapshot entries that are not yet proven gone with the
 owner record. A repeated request checks those entries again, including a
 descendant that a new parent process adopted, before it returns a receipt.

@@ -1819,7 +1819,12 @@ def create_app(
 
     _terminal_registry = TerminalRegistry(conversation_link_base_url=server_url)
     if not host_owns_global_cleanup:
-        _reaped_terminals = reap_orphaned_terminals()
+        from omnigent.host.runner_owner import reap_owned_terminal
+        from omnigent.process_logging import data_dir
+
+        _reaped_terminals = reap_orphaned_terminals(
+            functools.partial(reap_owned_terminal, data_dir())
+        )
         if _reaped_terminals:
             _logger.info(
                 "Reaped %d orphaned terminal tmux server(s) from prior runs",

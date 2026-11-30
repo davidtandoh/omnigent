@@ -167,6 +167,7 @@ from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.runner_owner import (
     OwnerStopIncomplete,
+    OwnerStopUnproven,
     RunnerOwnerError,
     end_runner_owner,
     read_runner_owner,
@@ -2986,8 +2987,9 @@ class HostProcess:
         also follow a partial stop.
 
         :param frame: The request, naming the exact session and runner.
-        :returns: The durable receipt, a named refusal, or ``incomplete`` with
-            the owned processes that outlived the stop.
+        :returns: The durable receipt, a named refusal, ``incomplete`` with
+            the owned processes that outlived the stop, or ``unproven`` when
+            the owner record holds no terminal of the runner.
         """
         if frame.runner_id in self._owner_stops:
             return HostStopSessionOwnerResultFrame(
@@ -3026,6 +3028,16 @@ class HostProcess:
                     request_id=frame.request_id,
                     status="incomplete",
                     surviving_pids=exc.surviving_pids,
+                    owner=record.owner.as_dict(),
+                )
+            except OwnerStopUnproven as exc:
+                _logger.warning(
+                    "Session owner stop for runner %s unproven: %s", frame.runner_id, exc
+                )
+                return HostStopSessionOwnerResultFrame(
+                    request_id=frame.request_id,
+                    status="unproven",
+                    runner=exc.runner,
                     owner=record.owner.as_dict(),
                 )
         except RunnerOwnerError as exc:

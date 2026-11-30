@@ -12179,11 +12179,12 @@
             "title": "Reason"
           },
           "result": {
-            "description": "`\"stopped\"` when a live owned process was ended, `\"already_absent\"` when every owned process was already gone, `\"incomplete\"` when an owned process outlived the stop (not a proof; retry), `\"refused\"` when ownership could not be established.",
+            "description": "`\"stopped\"` when a live owned process was ended, `\"already_absent\"` when every owned process was already gone, `\"incomplete\"` when an owned process outlived the stop (not a proof; retry), `\"unproven\"` when the host has no record of the runner's terminals to verify (not a proof), `\"refused\"` when ownership could not be established.",
             "enum": [
               "stopped",
               "already_absent",
               "incomplete",
+              "unproven",
               "refused"
             ],
             "title": "Result",
@@ -28556,7 +28557,7 @@
     },
     "/v1/sessions/{session_id}/stop-owner": {
       "post": {
-        "description": "Stop, or prove absent, a disconnected session's runner and its native processes.\n\nThe host that launched the runner does the work from its own owner\nrecord, and refuses when it cannot establish ownership. A live session\nis stopped with the `stop_session` event instead.\n\n**Returns:** 200 with the durable receipt, or 409 with a named refusal or an `incomplete` result naming the owned processes still running; each body is a `SessionOwnerStopResponse`.\n\n**Raises**\n\n- `OmnigentError` \u2014 403/404 unless the caller owns the session.",
+        "description": "Stop, or prove absent, a disconnected session's runner and its native processes.\n\nThe host that launched the runner does the work from its own owner\nrecord, and refuses when it cannot establish ownership. A live session\nis stopped with the `stop_session` event instead.\n\n**Returns:** 200 with the durable receipt, or 409 with a named refusal, an `incomplete` result naming the owned processes still running, or an `unproven` result; each body is a `SessionOwnerStopResponse`.\n\n**Raises**\n\n- `OmnigentError` \u2014 403/404 unless the caller owns the session.",
         "operationId": "stop_session_owner_route_v1_sessions__session_id__stop_owner_post",
         "parameters": [
           {
