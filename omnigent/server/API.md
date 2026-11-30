@@ -555,8 +555,15 @@ Fields:
     and a new message starts a replacement terminal, which sets the field
     back to `null`. It covers the wrappers whose native agent runs in a
     required terminal (Claude, Kiro, Antigravity, Cursor, Pi, Goose,
-    Hermes, Devin, Qwen, Kimi). A Codex or OpenCode session never sets
-    it: the app-server owns that session and its TUI is replaceable.
+    Hermes, Devin, Qwen, Kimi).
+
+    A Codex session follows its app-server instead, because the
+    app-server owns that session and its TUI terminal is a replaceable
+    view. The field is `null` while the runner holds an app-server for
+    the session, and `"ended"` once the runner has torn that app-server
+    down (a session delete or reset, a model relaunch, or runner
+    shutdown). Closing the Codex TUI alone does not end the session. An
+    OpenCode session never sets the field.
 
   native_terminal_ended_at (integer or null)
     Unix timestamp (seconds) at which the runner observed that end.
@@ -993,6 +1000,14 @@ Fields:
     by PID and start time before it stops anything. If the host's orphan
     sweep reaps a terminal of a recorded runner first, the sweep writes the
     same snapshot into the owner record, and the stop verifies it.
+
+    For a Codex session the receipt also covers each app-server process
+    group that the runner recorded: the group leader and, while the leader
+    runs, every process in its group. A Codex session whose runner closed
+    its app-server is proven `already_absent` from that record, so it does
+    not return `unproven`. The operation supports `claude-native`,
+    `kiro-native`, `antigravity-native` and `codex-native`; any other
+    harness, OpenCode included, is refused with `unsupported_harness`.
 
   reason (string or null)
     Refusal category when `result` is `"refused"`: `ownership_unknown`,

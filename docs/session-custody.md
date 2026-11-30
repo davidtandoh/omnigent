@@ -338,9 +338,39 @@ matches no record, or more than one record, is reaped as before.
 
 This is the owner contract of the wrappers whose native agent runs only inside
 a runner-owned terminal: `claude-native`, `kiro-native` and
-`antigravity-native`. Codex and OpenCode also keep an app-server outside any
-terminal. The operation refuses those harnesses with `unsupported_harness`
-until that process has its own owner contract here.
+`antigravity-native`.
+
+### Codex: the app-server process group
+
+A Codex session is owned by its app-server, not by a terminal. The app-server
+leads its own process group, so a runner that dies leaves it running. Codex
+already registers each app-server in its process registry for crash cleanup.
+At that same point the runner records the app-server in its owner record: the
+group leader's PID and start stamp.
+
+For `codex-native` the receipt covers:
+
+1. The runner process.
+2. Every recorded app-server process group. While the recorded leader runs,
+   each process in its group is owned, snapshotted, stopped and verified.
+3. Each terminal the runner still claims, such as the Codex TUI, with its pane
+   process tree. The TUI is a replaceable view of the app-server. A TUI that
+   the runner closed earlier is not part of the receipt.
+
+The kernel reuses a PID only when no process uses it as a group id. If another
+process now holds the recorded leader's PID, the recorded group is gone, and
+the host signals nothing in it. If the leader has exited but processes remain
+in its group, the host cannot tell them from a later group with the same id.
+It reports them as `incomplete` and does not signal them.
+
+A Codex session whose runner closed its app-server and exited is proven
+`already_absent` from the recorded group. A Codex runner with no recorded
+app-server and no claimed terminal is `unproven`.
+
+OpenCode also keeps a server outside any terminal, but that server does not
+lead its own process group and has no registry entry. The operation refuses
+`opencode-native`, and every harness not named here, with
+`unsupported_harness`.
 
 ### Procedure
 

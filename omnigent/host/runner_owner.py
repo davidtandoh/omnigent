@@ -45,12 +45,18 @@ from omnigent.native.state_files import read_regular_file, write_state_file
 
 # Wrappers whose native agent runs only inside a runner-owned terminal. Their
 # owned native processes are the runner, the tmux servers it claimed and the
-# process trees of those servers' panes. Codex
-# and OpenCode also keep an app-server outside any terminal, so they stay out
-# until that process has its own owner contract here.
+# process trees of those servers' panes.
 TERMINAL_OWNED_HARNESSES: frozenset[str] = frozenset(
     {"claude-native", "kiro-native", "antigravity-native"}
 )
+# Wrappers whose native agent is a process group the runner starts and records
+# as its own. The Codex app-server leads its own group; the runner records it
+# here where it registers it in the Codex process registry. Its TUI terminal
+# is a replaceable view and is covered like any other claimed terminal.
+PROCESS_GROUP_OWNED_HARNESSES: frozenset[str] = frozenset({"codex-native"})
+OWNER_STOP_HARNESSES: frozenset[str] = TERMINAL_OWNED_HARNESSES | PROCESS_GROUP_OWNED_HARNESSES
+# OpenCode also keeps a server outside any terminal, but that server shares the
+# runner's process group and nothing records it, so OpenCode stays out.
 
 _RECORDS_DIRNAME = "runner-owners"
 _RECORD_LIMIT_BYTES = 64 * 1024
@@ -149,6 +155,9 @@ class RunnerOwnerRecord(BaseModel):
     # Instance directory names of the claimed terminals whose pane trees were
     # snapshotted into ``unverified``.
     terminals: list[str] = Field(default_factory=list)
+    # Leaders of the native process groups the runner registered as its own,
+    # e.g. its Codex app-server. A leader's PID is also its group id.
+    process_groups: list[OwnedProcess] = Field(default_factory=list)
     receipt: OwnerEndReceipt | None = None
 
 
@@ -259,6 +268,84 @@ def read_runner_owner(base: Path, runner_id: str) -> RunnerOwnerRecord:
     if record.runner_id != runner_id:
         raise RunnerOwnerError("ownership_unknown")
     return record
+
+
+def record_owned_process_group(base: Path, runner_id: str, pid: int) -> bool:
+    """Record a process group that the runner *runner_id* started as its own.
+
+    The runner calls this for a native process it starts as a group leader,
+    such as its Codex app-server, at the point where it registers the process
+    for crash cleanup. The owner stop then ends and verifies that exact group.
+
+    :param base: The host's data directory.
+    :param runner_id: The calling runner's id.
+    :param pid: The live group leader the runner just started.
+    :returns: ``False`` when the host holds no open owner record for this
+        runner, for example a runner the host did not launch.
+    :raises ValueError: When the process identity cannot be captured.
+    :raises filelock.Timeout: When the record stays locked.
+    """
+    try:
+        directory = _records_dir(base)
+    except (OSError, RunnerOwnerError):
+        return False
+    if not _record_path(directory, runner_id).exists():
+        return False
+    leader = OwnedProcess(pid=pid, start_stamp=_start_stamp(pid))
+    with _record_lock(directory, runner_id, timeout_s=_LOCK_WAIT_S):
+        try:
+            record = read_runner_owner(base, runner_id)
+        except RunnerOwnerError:
+            return False
+        if record.receipt is not None:
+            return False
+        if leader not in record.process_groups:
+            _store(
+                directory,
+                record.model_copy(update={"process_groups": [*record.process_groups, leader]}),
+            )
+    return True
+
+
+def _process_groups(leaders: list[OwnedProcess]) -> tuple[dict[int, float], dict[int, float]]:
+    """Return the live members of the recorded process groups.
+
+    A group's members are owned while its recorded leader still runs. A PID is
+    not reused while any process uses it as a group id, so another process at
+    the leader's PID means the recorded group is gone. Members whose leader
+    has exited cannot be told from a later group at the same id.
+
+    :returns: ``(owned, unverifiable)``, each mapping PID to start stamp.
+    """
+    owned: dict[int, float] = {}
+    unverifiable: dict[int, float] = {}
+    for leader in leaders:
+        try:
+            leader_live = psutil.Process(leader.pid).status() != psutil.STATUS_ZOMBIE
+        except psutil.NoSuchProcess:
+            leader_live = False
+        except psutil.Error:
+            leader_live = True
+        if leader_live and process_create_time(leader.pid) not in (leader.start_stamp, None):
+            continue
+        target = owned if leader_live else unverifiable
+        for process in psutil.process_iter():
+            try:
+                if os.getpgid(process.pid) != leader.pid:
+                    continue
+            except OSError:
+                continue
+            stamp = process_create_time(process.pid)
+            if stamp is not None and not _is_zombie(process):
+                target[process.pid] = stamp
+    return owned, unverifiable
+
+
+def _is_zombie(process: psutil.Process) -> bool:
+    try:
+        return process.status() == psutil.STATUS_ZOMBIE
+    except psutil.Error:
+        return True
 
 
 def _start_stamp(pid: int) -> float:
@@ -559,7 +646,7 @@ def end_runner_owner(
     """
     if record.receipt is not None:
         return record.receipt
-    if record.harness not in TERMINAL_OWNED_HARNESSES:
+    if record.harness not in OWNER_STOP_HARNESSES:
         raise RunnerOwnerError("unsupported_harness")
     directory = _records_dir(base)
     try:
@@ -582,8 +669,16 @@ def _end_locked(
     owned = {entry.pid: entry.start_stamp for entry in (*stored.unverified, *record.unverified)}
     for tree in pane_trees.values():
         owned.update(tree)
+    group_members, _ = _process_groups(stored.process_groups)
+    owned.update(group_members)
     recorded = sorted({*stored.terminals, *record.terminals, *(entry.name for entry in terminals)})
-    record = record.model_copy(update={"unverified": _owned_list(owned), "terminals": recorded})
+    record = record.model_copy(
+        update={
+            "unverified": _owned_list(owned),
+            "terminals": recorded,
+            "process_groups": stored.process_groups,
+        }
+    )
     _store(directory, record)
     runner: Literal["stopped", "absent"] = "absent"
     if process is not None:
@@ -598,9 +693,12 @@ def _end_locked(
     processes_live = bool(_surviving(owned))
     surviving = _end_owned_processes(owned)
     _store(directory, record.model_copy(update={"unverified": _owned_list(surviving)}))
-    if surviving:
-        raise OwnerStopIncomplete(_owned_list(surviving))
-    if not recorded:
+    # Group members whose leader already exited are never signalled: they
+    # cannot be told from a later group at the same id.
+    _, unverifiable = _process_groups(stored.process_groups)
+    if surviving or unverifiable:
+        raise OwnerStopIncomplete(_owned_list({**unverifiable, **surviving}))
+    if not recorded and not stored.process_groups:
         raise OwnerStopUnproven(runner)
     stopped = runner == "stopped" or terminals_stopped or processes_live
     receipt = OwnerEndReceipt(
@@ -619,6 +717,8 @@ def _owned_list(owned: dict[int, float]) -> list[OwnedProcess]:
 
 
 __all__ = [
+    "OWNER_STOP_HARNESSES",
+    "PROCESS_GROUP_OWNED_HARNESSES",
     "TERMINAL_OWNED_HARNESSES",
     "OwnedProcess",
     "OwnerEndReceipt",
@@ -630,6 +730,7 @@ __all__ = [
     "end_runner_owner",
     "read_runner_owner",
     "reap_owned_terminal",
+    "record_owned_process_group",
     "stop_exact_process",
     "write_runner_owner",
 ]

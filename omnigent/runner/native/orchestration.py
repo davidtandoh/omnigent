@@ -275,6 +275,45 @@ class _CodexNativeModelOptionsNotReady(RuntimeError):
     """Raised when Codex model options are requested before bridge startup."""
 
 
+def _register_codex_native_app_server(
+    session_id: str,
+    app_server: CodexNativeAppServer,
+    publish_event: Callable[[str, _JsonObject], None],
+) -> None:
+    """Register a started Codex app-server and report its session's native owner live.
+
+    The app-server owns a Codex session; its TUI terminal is a replaceable view.
+    """
+    _AUTO_CODEX_APP_SERVERS[session_id] = app_server
+    _CODEX_NATIVE_OWNER_PUBLISHERS[session_id] = publish_event
+    publish_event(
+        session_id,
+        {
+            "type": "session.native_terminal",
+            "state": "live",
+            "ended_at": None,
+            "exit_status": None,
+        },
+    )
+
+
+def _publish_codex_native_owner_ended(launch_session_id: str, active_session_id: str) -> None:
+    """Report that the runner closed the app-server owning a Codex session."""
+    publish_event = _CODEX_NATIVE_OWNER_PUBLISHERS.pop(launch_session_id, None)
+    if publish_event is None:
+        return
+    for session_id in dict.fromkeys((launch_session_id, active_session_id)):
+        publish_event(
+            session_id,
+            {
+                "type": "session.native_terminal",
+                "state": "ended",
+                "ended_at": int(time.time()),
+                "exit_status": None,
+            },
+        )
+
+
 def _codex_native_active_session_id(launch_session_id: str) -> str:
     """Resolve a Codex launch's active session from its existing bridge record."""
     from omnigent.harnesses.codex_native.bridge import bridge_dir_for_bridge_id, read_bridge_state
@@ -463,6 +502,8 @@ async def _teardown_codex_native_launch(launch_session_id: str) -> None:
     if refusal is not None:
         raise refusal
     registered_server = _AUTO_CODEX_APP_SERVERS.get(launch_session_id)
+    # Read before the close removes the bridge record that names it.
+    active_session_id = _codex_native_active_session_id(launch_session_id)
     if registered_server is server:
         _AUTO_CODEX_APP_SERVERS.pop(launch_session_id, None)
     if (registered_server is None or registered_server is server) and (
@@ -476,6 +517,7 @@ async def _teardown_codex_native_launch(launch_session_id: str) -> None:
         with contextlib.suppress(Exception):
             await server.close()
     if registered_server is server:
+        _publish_codex_native_owner_ended(launch_session_id, active_session_id)
         await _shutdown_session_router_async(launch_session_id)
         await _shutdown_session_turn_router_async(launch_session_id)
 
@@ -596,6 +638,9 @@ _CODEX_SIGN_IN_POLL_INTERVAL_S = 2.0
 # Background Codex app-server instances for host-spawned codex-native
 # runners, kept referenced so they aren't garbage-collected mid-run.
 _AUTO_CODEX_APP_SERVERS: dict[str, CodexNativeAppServer] = {}
+# Session event publishers of the launches registered above, kept so a
+# teardown can report the session's native owner ended.
+_CODEX_NATIVE_OWNER_PUBLISHERS: dict[str, Callable[[str, _JsonObject], None]] = {}
 
 # Bridge directory of each session's latest Codex launch. For a rotated session it
 # differs from the session id's, and the terminal-reuse check reads the app-server's
@@ -6128,7 +6173,7 @@ async def _auto_create_codex_terminal(
     )
     app_server.listen_url = codex_ws_url
     await app_server.start()
-    _AUTO_CODEX_APP_SERVERS[session_id] = app_server
+    _register_codex_native_app_server(session_id, app_server, publish_event)
     from omnigent.runner.custody import current_custody
 
     custody = current_custody()

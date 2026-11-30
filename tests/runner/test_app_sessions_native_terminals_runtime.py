@@ -970,7 +970,16 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             assert not app_server.closed
             assert runner_app_mod._AUTO_CODEX_APP_SERVERS[session_id] is app_server
             assert not forward_calls
-            assert not published_events
+            # The app-server stays registered, so the session's native owner
+            # reads live; no terminal event is published.
+            assert published_events == [
+                {
+                    "type": "session.native_terminal",
+                    "state": "live",
+                    "ended_at": None,
+                    "exit_status": None,
+                }
+            ]
             assert resources.terminal_resource_role(session_id, "terminal_codex_main") is None
             assert terminal_registry.get_instance_lock(session_id, "codex", "main") is None
             assert len(build_calls) == 1
@@ -1092,7 +1101,12 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             "omnigent_databricks" if provider_profile else None,
         )
     ]
-    assert published_events[0]["type"] == "session.resource.created"
+    # The registered app-server makes the session's native owner live; the
+    # terminal resource follows.
+    assert [(event["type"], event.get("state")) for event in published_events[:2]] == [
+        ("session.native_terminal", "live"),
+        ("session.resource.created", None),
+    ]
     assert len(forward_calls) == 1
     # The router handles are threaded through so the forwarder's ``finally``
     # tears down *its* endpoints, not a re-created session's live ones.

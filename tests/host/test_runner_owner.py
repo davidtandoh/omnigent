@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import os
 import shutil
@@ -25,6 +26,7 @@ from omnigent.host.runner_owner import (
     RunnerOwnerRecord,
     end_runner_owner,
     read_runner_owner,
+    record_owned_process_group,
     write_runner_owner,
 )
 from omnigent.inner import _proc
@@ -364,14 +366,14 @@ def test_owner_from_another_process_domain_is_refused(
     assert read_runner_owner(tmp_path, _RUNNER_ID).receipt is None
 
 
-@pytest.mark.parametrize("harness", ["codex-native", "opencode-native", None])
+@pytest.mark.parametrize("harness", ["opencode-native", "cursor-native", None])
 def test_harness_without_a_terminal_owner_contract_is_refused(
     tmp_path: Path,
     fake_runner: subprocess.Popen[bytes],
     terminals_root: Path,
     harness: str | None,
 ) -> None:
-    """Codex and OpenCode keep an app-server outside any runner-claimed terminal."""
+    """A harness with no owner contract here is refused before anything is signalled."""
     record = _record(tmp_path, fake_runner.pid, harness=harness)
 
     with pytest.raises(RunnerOwnerError, match=r"^unsupported_harness$"):
@@ -792,3 +794,202 @@ def test_sweep_reaps_a_terminal_without_an_owner_record_as_before(
 
     assert not directory.exists()
     assert not (tmp_path / "runner-owners").exists()
+
+
+# --- Codex: the app-server process group is the native owner -----------------
+
+
+@pytest.fixture
+def fake_app_server() -> Iterator[subprocess.Popen[bytes]]:
+    """
+    A real process group standing in for a Codex app-server.
+
+    Like the app-server, it leads its own process group, and it has one child
+    in that group, as the app-server has its tool subprocesses.
+    """
+    proc = subprocess.Popen(
+        ["sh", "-c", "sleep 300 & echo $! && wait"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    assert proc.stdout is not None
+    child_pid = int(proc.stdout.readline())
+    try:
+        yield proc
+    finally:
+        for pid in (proc.pid, child_pid):
+            with contextlib.suppress(OSError):
+                os.kill(pid, 9)
+        proc.wait(timeout=5)
+
+
+def _group_member(leader: subprocess.Popen[bytes]) -> int:
+    """Return the PID of the child that shares *leader*'s process group."""
+    (member,) = [
+        process.pid
+        for process in psutil.process_iter()
+        if process.pid != leader.pid and _pgid_or_none(process.pid) == leader.pid
+    ]
+    return member
+
+
+def _pgid_or_none(pid: int) -> int | None:
+    try:
+        return os.getpgid(pid)
+    except OSError:
+        return None
+
+
+def test_process_group_is_recorded_only_for_a_recorded_runner(
+    tmp_path: Path,
+    fake_runner: subprocess.Popen[bytes],
+    fake_app_server: subprocess.Popen[bytes],
+) -> None:
+    """A runner the host did not launch has no record, and none is invented."""
+    assert record_owned_process_group(tmp_path, _RUNNER_ID, fake_app_server.pid) is False
+    assert not (tmp_path / "runner-owners").exists()
+
+    _record(tmp_path, fake_runner.pid, harness="codex-native")
+    assert record_owned_process_group(tmp_path, _RUNNER_ID, fake_app_server.pid) is True
+    # Recording the same group again keeps one entry.
+    assert record_owned_process_group(tmp_path, _RUNNER_ID, fake_app_server.pid) is True
+
+    stored = read_runner_owner(tmp_path, _RUNNER_ID)
+    assert [(group.pid, group.start_stamp) for group in stored.process_groups] == [
+        (fake_app_server.pid, process_create_time(fake_app_server.pid))
+    ]
+
+
+def test_codex_app_server_left_by_a_dead_runner_is_stopped(
+    tmp_path: Path,
+    fake_runner: subprocess.Popen[bytes],
+    fake_app_server: subprocess.Popen[bytes],
+    terminals_root: Path,
+) -> None:
+    """
+    A disconnected Codex session whose runner crashed still has its app-server.
+
+    The app-server leads its own process group, so the runner's death does not
+    stop it. The stop ends the whole recorded group, not only its leader.
+    """
+    record = _record(tmp_path, fake_runner.pid, harness="codex-native")
+    assert record_owned_process_group(tmp_path, _RUNNER_ID, fake_app_server.pid)
+    member = _group_member(fake_app_server)
+    fake_runner.kill()
+    fake_runner.wait(timeout=5)
+
+    receipt = end_runner_owner(tmp_path, record)
+
+    assert (receipt.result, receipt.runner) == ("stopped", "absent")
+    assert _exited(fake_app_server.pid) and _exited(member)
+    assert read_runner_owner(tmp_path, _RUNNER_ID).receipt == receipt
+
+
+def test_codex_session_whose_runner_closed_its_app_server_is_already_absent(
+    tmp_path: Path,
+    fake_runner: subprocess.Popen[bytes],
+    fake_app_server: subprocess.Popen[bytes],
+    terminals_root: Path,
+) -> None:
+    """
+    An idle Codex session with an offline runner and no saved stop receipt.
+
+    The runner closed its app-server and exited. The recorded process group
+    lets the host prove that, so the result is a proof, not ``unproven``.
+    """
+    record = _record(tmp_path, fake_runner.pid, harness="codex-native")
+    assert record_owned_process_group(tmp_path, _RUNNER_ID, fake_app_server.pid)
+    os.killpg(fake_app_server.pid, 9)
+    fake_app_server.wait(timeout=5)
+    fake_runner.kill()
+    fake_runner.wait(timeout=5)
+
+    def never_stop(process: psutil.Process) -> None:
+        raise AssertionError(f"an absent runner must not be signalled: {process.pid}")
+
+    receipt = end_runner_owner(tmp_path, record, stop_runner=never_stop)
+
+    assert (receipt.result, receipt.runner) == ("already_absent", "absent")
+    assert read_runner_owner(tmp_path, _RUNNER_ID).receipt == receipt
+
+
+def test_codex_group_member_whose_leader_exited_is_reported_not_signalled(
+    tmp_path: Path,
+    fake_runner: subprocess.Popen[bytes],
+    fake_app_server: subprocess.Popen[bytes],
+    terminals_root: Path,
+) -> None:
+    """
+    A process left in a group whose leader has exited cannot be verified.
+
+    It may be a tool subprocess of the dead app-server, or a later group at
+    the same id. The stop reports it and signals nothing; once it is gone,
+    the same request is a proof.
+    """
+    record = _record(tmp_path, fake_runner.pid, harness="codex-native")
+    assert record_owned_process_group(tmp_path, _RUNNER_ID, fake_app_server.pid)
+    member = _group_member(fake_app_server)
+    fake_app_server.kill()
+    fake_app_server.wait(timeout=5)
+    fake_runner.kill()
+    fake_runner.wait(timeout=5)
+
+    with pytest.raises(OwnerStopIncomplete) as incomplete:
+        end_runner_owner(tmp_path, record)
+
+    assert incomplete.value.surviving_pids == [member]
+    assert not _exited(member)
+    assert read_runner_owner(tmp_path, _RUNNER_ID).receipt is None
+
+    os.kill(member, 9)
+    poll_until(lambda: _exited(member), timeout_s=5, interval_s=0.05)
+    assert end_runner_owner(tmp_path, record).result == "already_absent"
+
+
+def test_reused_pid_of_a_recorded_process_group_is_not_owned(
+    tmp_path: Path,
+    fake_runner: subprocess.Popen[bytes],
+    fake_app_server: subprocess.Popen[bytes],
+    terminals_root: Path,
+) -> None:
+    """
+    Another process group now at the recorded PID is never signalled.
+
+    The kernel reuses a PID only once no process uses it as a group id, so
+    the recorded group is gone and the processes now in it belong to others.
+    """
+    _record(tmp_path, fake_runner.pid, harness="codex-native")
+    assert record_owned_process_group(tmp_path, _RUNNER_ID, fake_app_server.pid)
+    stored = read_runner_owner(tmp_path, _RUNNER_ID)
+    earlier = stored.model_copy(
+        update={
+            "process_groups": [
+                group.model_copy(update={"start_stamp": group.start_stamp - 3600})
+                for group in stored.process_groups
+            ]
+        }
+    )
+    runner_owner._store(tmp_path / "runner-owners", earlier)
+    member = _group_member(fake_app_server)
+    fake_runner.kill()
+    fake_runner.wait(timeout=5)
+
+    receipt = end_runner_owner(tmp_path, earlier)
+
+    assert receipt.result == "already_absent"
+    assert fake_app_server.poll() is None and not _exited(member)
+
+
+def test_codex_runner_without_a_recorded_app_server_is_unproven(
+    tmp_path: Path, fake_runner: subprocess.Popen[bytes], terminals_root: Path
+) -> None:
+    """Nothing recorded means nothing to verify the Codex app-server against."""
+    record = _record(tmp_path, fake_runner.pid, harness="codex-native")
+    fake_runner.kill()
+    fake_runner.wait(timeout=5)
+
+    with pytest.raises(OwnerStopUnproven):
+        end_runner_owner(tmp_path, record)
+
+    assert read_runner_owner(tmp_path, _RUNNER_ID).receipt is None

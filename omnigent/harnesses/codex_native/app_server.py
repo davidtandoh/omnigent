@@ -2672,6 +2672,7 @@ class CodexNativeAppServer:
                 session_tag=self.process_registry_tag,
                 owner_lock_path=self.process_owner_lock.path,
             )
+        await asyncio.to_thread(_record_app_server_for_owner_stop, self.proc.pid)
         self.recent_stderr = []
         self.stderr_task = asyncio.create_task(
             self._stderr_loop(),
@@ -5961,6 +5962,30 @@ def _terminate_process_tree(process: asyncio.subprocess.Process) -> None:
     :returns: None.
     """
     _proc.terminate_tree(process)
+
+
+def _record_app_server_for_owner_stop(pid: int) -> None:
+    """Record the app-server's process group in this runner's host owner record.
+
+    The app-server leads its own process group, so it outlives a crashed
+    runner. The host's owner stop ends and verifies only recorded groups. A
+    runner the host did not launch has no record; nothing is written then.
+
+    :param pid: The app-server process just spawned, also its group id.
+    """
+    from omnigent.host.runner_owner import record_owned_process_group
+    from omnigent.process_logging import data_dir
+    from omnigent.runner.identity import RUNNER_ID_ENV_VAR
+
+    runner_id = os.environ.get(RUNNER_ID_ENV_VAR)
+    if not runner_id:
+        return
+    try:
+        record_owned_process_group(data_dir(), runner_id, pid)
+    except Exception:  # a missing record must never fail the launch
+        _logger.warning(
+            "Could not record the Codex app-server for its runner owner", exc_info=True
+        )
 
 
 def _process_group_id(process: asyncio.subprocess.Process) -> int:

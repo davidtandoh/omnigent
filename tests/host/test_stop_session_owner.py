@@ -18,7 +18,11 @@ from omnigent.host.frames import (
     HostStopSessionOwnerResultFrame,
 )
 from omnigent.host.identity import HostIdentity
-from omnigent.host.runner_owner import read_runner_owner, write_runner_owner
+from omnigent.host.runner_owner import (
+    read_runner_owner,
+    record_owned_process_group,
+    write_runner_owner,
+)
 from omnigent.inner._proc import process_create_time
 from omnigent.native import owner_claim
 from omnigent.process_logging import DATA_DIR_ENV_VAR
@@ -75,6 +79,7 @@ def _record_owner(
     session_id: str = _SESSION_ID,
     host_id: str = _HOST_ID,
     endpoint: str = _SERVER_URL,
+    harness: str = "claude-native",
 ) -> None:
     write_runner_owner(
         data_root,
@@ -82,7 +87,7 @@ def _record_owner(
         runner_id=_RUNNER_ID,
         host_id=host_id,
         endpoint=endpoint,
-        harness="claude-native",
+        harness=harness,
         pid=pid,
     )
 
@@ -175,6 +180,77 @@ async def test_tracked_live_runner_is_stopped(
     # The stop was intentional: the exit watcher must not report a crash.
     assert _RUNNER_ID not in host._runners
     assert read_runner_owner(data_root, _RUNNER_ID).receipt is not None
+
+
+async def test_disconnected_codex_runner_and_its_app_server_are_stopped(
+    host: HostProcess,
+    data_root: Path,
+    tmp_path: Path,
+    fake_runner: subprocess.Popen[bytes],
+) -> None:
+    """
+    A Codex runner that lost its connection is stopped with its app-server.
+
+    The fake runner exits on SIGTERM without closing the app-server, as a
+    runner killed mid-shutdown does. The app-server leads its own process
+    group, so the host ends the recorded group and proves it gone.
+    """
+    _record_owner(data_root, fake_runner.pid, harness="codex-native")
+    app_server = subprocess.Popen(
+        ["sleep", "300"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        assert record_owned_process_group(data_root, _RUNNER_ID, app_server.pid)
+        host._runners[_RUNNER_ID] = _RunnerHandle(
+            proc=fake_runner,
+            log_path=tmp_path / "runner.log",
+            session_id=_SESSION_ID,
+            create_time=process_create_time(fake_runner.pid),
+        )
+
+        result = await host._handle_stop_session_owner(_stop_frame())
+
+        assert (result.status, result.reason, result.runner) == ("stopped", None, "stopped")
+        assert fake_runner.poll() is not None
+        assert app_server.wait(timeout=5) is not None
+        assert read_runner_owner(data_root, _RUNNER_ID).receipt is not None
+    finally:
+        if app_server.poll() is None:
+            app_server.kill()
+        app_server.wait(timeout=5)
+
+
+async def test_idle_codex_session_with_an_offline_runner_is_proven_absent(
+    host: HostProcess, data_root: Path, fake_runner: subprocess.Popen[bytes]
+) -> None:
+    """
+    An idle Codex session, its runner offline, with no saved stop receipt.
+
+    The runner closed its app-server and exited some time ago, and this host
+    no longer tracks it. The owner record alone proves both gone.
+    """
+    _record_owner(data_root, fake_runner.pid, harness="codex-native")
+    app_server = subprocess.Popen(
+        ["sleep", "300"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    assert record_owned_process_group(data_root, _RUNNER_ID, app_server.pid)
+    app_server.kill()
+    app_server.wait(timeout=5)
+    fake_runner.kill()
+    fake_runner.wait(timeout=5)
+
+    first = await host._handle_stop_session_owner(_stop_frame())
+    second = await host._handle_stop_session_owner(_stop_frame())
+
+    assert (first.status, first.reason, first.runner) == ("already_absent", None, "absent")
+    assert first.ended_at is not None
+    assert second == first
 
 
 async def test_tracked_durable_runner_without_custody_proof_stays_tracked_and_running(

@@ -586,6 +586,62 @@ async def test_teardown_all_codex_native_app_servers_closes_every_session() -> N
 
 
 @pytest.mark.asyncio
+async def test_codex_app_server_lifecycle_publishes_the_native_owner_state() -> None:
+    """
+    A Codex session's native owner is its app-server, not its TUI terminal.
+
+    The session reads live while the runner holds an app-server for it and
+    ended, with the time, once the runner has torn that app-server down.
+    """
+    import time
+
+    from omnigent.runner.native import orchestration
+
+    session_id = "ffff5555ffff5555ffff5555ffff5555"
+    events: list[tuple[str, dict[str, Any]]] = []
+    closed: list[str] = []
+
+    class _FakeAppServer:
+        async def close(self) -> None:
+            closed.append(session_id)
+
+    try:
+        orchestration._register_codex_native_app_server(
+            session_id,
+            _FakeAppServer(),  # type: ignore[arg-type]
+            lambda sid, event: events.append((sid, dict(event))),
+        )
+        assert orchestration._AUTO_CODEX_APP_SERVERS[session_id] is not None
+        assert events == [
+            (
+                session_id,
+                {
+                    "type": "session.native_terminal",
+                    "state": "live",
+                    "ended_at": None,
+                    "exit_status": None,
+                },
+            )
+        ]
+        before = int(time.time())
+
+        await orchestration.teardown_all_codex_native_app_servers()
+
+        assert closed == [session_id]
+        ended_session, ended = events[-1]
+        assert ended_session == session_id
+        assert (ended["type"], ended["state"]) == ("session.native_terminal", "ended")
+        assert before <= ended["ended_at"] <= int(time.time())
+        assert len(events) == 2
+        # A second teardown finds nothing and reports nothing.
+        await orchestration.teardown_all_codex_native_app_servers()
+        assert len(events) == 2
+    finally:
+        orchestration._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+        orchestration._CODEX_NATIVE_OWNER_PUBLISHERS.pop(session_id, None)
+
+
+@pytest.mark.asyncio
 async def test_teardown_all_opencode_native_servers_closes_every_session() -> None:
     """Shutdown cancels all forwarders, closes their servers, and clears the registries."""
     session_ids = [
