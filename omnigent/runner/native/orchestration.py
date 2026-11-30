@@ -297,21 +297,37 @@ def _register_codex_native_app_server(
     )
 
 
-def _publish_codex_native_owner_ended(launch_session_id: str, active_session_id: str) -> None:
-    """Report that the runner closed the app-server owning a Codex session."""
+def _unregister_codex_native_app_server(
+    launch_session_id: str, app_server: CodexNativeAppServer | None = None
+) -> CodexNativeAppServer | None:
+    """Drop a launch's registered app-server and report its session's native owner ended.
+
+    Call before closing the app-server, whose close removes the bridge record
+    naming the launch's active session.
+
+    :param launch_session_id: The launch the app-server was registered for.
+    :param app_server: Drop only this app-server; ``None`` drops whatever is registered.
+    :returns: The dropped app-server, or ``None`` when another one, or none, is registered.
+    """
+    registered = _AUTO_CODEX_APP_SERVERS.get(launch_session_id)
+    if registered is None or (app_server is not None and registered is not app_server):
+        return None
+    active_session_id = _codex_native_active_session_id(launch_session_id)
+    del _AUTO_CODEX_APP_SERVERS[launch_session_id]
     publish_event = _CODEX_NATIVE_OWNER_PUBLISHERS.pop(launch_session_id, None)
-    if publish_event is None:
-        return
-    for session_id in dict.fromkeys((launch_session_id, active_session_id)):
-        publish_event(
-            session_id,
-            {
-                "type": "session.native_terminal",
-                "state": "ended",
-                "ended_at": int(time.time()),
-                "exit_status": None,
-            },
-        )
+    if publish_event is not None:
+        ended_at = int(time.time())
+        for session_id in dict.fromkeys((launch_session_id, active_session_id)):
+            publish_event(
+                session_id,
+                {
+                    "type": "session.native_terminal",
+                    "state": "ended",
+                    "ended_at": ended_at,
+                    "exit_status": None,
+                },
+            )
+    return registered
 
 
 def _codex_native_active_session_id(launch_session_id: str) -> str:
@@ -502,10 +518,8 @@ async def _teardown_codex_native_launch(launch_session_id: str) -> None:
     if refusal is not None:
         raise refusal
     registered_server = _AUTO_CODEX_APP_SERVERS.get(launch_session_id)
-    # Read before the close removes the bridge record that names it.
-    active_session_id = _codex_native_active_session_id(launch_session_id)
     if registered_server is server:
-        _AUTO_CODEX_APP_SERVERS.pop(launch_session_id, None)
+        _unregister_codex_native_app_server(launch_session_id, server)
     if (registered_server is None or registered_server is server) and (
         _AUTO_CODEX_BRIDGE_DIRS.get(launch_session_id) is bridge_dir
     ):
@@ -517,7 +531,6 @@ async def _teardown_codex_native_launch(launch_session_id: str) -> None:
         with contextlib.suppress(Exception):
             await server.close()
     if registered_server is server:
-        _publish_codex_native_owner_ended(launch_session_id, active_session_id)
         await _shutdown_session_router_async(launch_session_id)
         await _shutdown_session_turn_router_async(launch_session_id)
 
@@ -6227,9 +6240,9 @@ async def _auto_create_codex_terminal(
                 # The app-server started above must not outlive a refused resume:
                 # without this close, every retry stacked another live codex
                 # process (and only the newest stayed tracked for teardown).
+                _unregister_codex_native_app_server(session_id, app_server)
                 with contextlib.suppress(Exception):
                     await app_server.close()
-                _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
                 raise
             # Codex cannot load this thread's rollout, so no further retry can
             # resume it. Start a fresh thread on the same app-server instead of
@@ -6263,8 +6276,8 @@ async def _auto_create_codex_terminal(
             # app-server.
             with contextlib.suppress(Exception):
                 await event_client.close()
+            _unregister_codex_native_app_server(session_id, app_server)
             await app_server.close()
-            _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
             raise
 
     apply_plan_mode = (
@@ -6356,9 +6369,9 @@ async def _auto_create_codex_terminal(
         with contextlib.suppress(Exception):
             await event_client.close()
         if not isinstance(exc, TerminalCleanupRefused):
+            _unregister_codex_native_app_server(session_id, app_server)
             with contextlib.suppress(Exception):
                 await app_server.close()
-            _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
             await _shutdown_session_router_async(session_id, _codex_router)
             await _shutdown_session_turn_router_async(session_id, _codex_turn_router)
         raise
@@ -7087,7 +7100,7 @@ async def _codex_discover_thread_and_forward(
         ):
             leftover_app_server = app_server
             if app_server is None or _AUTO_CODEX_APP_SERVERS.get(session_id) is app_server:
-                leftover_app_server = _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+                leftover_app_server = _unregister_codex_native_app_server(session_id, app_server)
                 if not cancelled:
                     # The pane outlives its app-server; mark it so the next ensure replaces it.
                     record_app_server_stopped(bridge_dir)
@@ -7186,7 +7199,7 @@ async def _codex_forward_known_thread(
         ):
             leftover_app_server = app_server
             if app_server is None or _AUTO_CODEX_APP_SERVERS.get(session_id) is app_server:
-                leftover_app_server = _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+                leftover_app_server = _unregister_codex_native_app_server(session_id, app_server)
                 if not cancelled:
                     # The pane outlives its app-server; mark it so the next ensure replaces it.
                     record_app_server_stopped(bridge_dir)

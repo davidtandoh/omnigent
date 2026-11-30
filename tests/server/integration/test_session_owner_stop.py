@@ -392,3 +392,108 @@ async def test_unknown_session_is_not_found(client: httpx.AsyncClient) -> None:
     response = await client.post(f"/v1/sessions/{'0' * 32}/stop-owner")
 
     assert response.status_code == 404, response.text
+
+
+def _connected_codex_runner(
+    monkeypatch: pytest.MonkeyPatch, db_uri: str, session_id: str, terminals: list[Any] | None
+) -> list[str]:
+    """Mark *session_id* Codex with a connected runner that lists *terminals*.
+
+    ``None`` makes the runner unreachable. Returns the runner ids the host was
+    asked to stop through ``host.stop_runner``.
+    """
+    from omnigent.harness_plugins import CODEX_NATIVE_CODING_AGENT
+    from omnigent.server.routes import sessions
+
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(session_id, CODEX_NATIVE_CODING_AGENT.presentation_labels)
+    store.touch_runner_liveness([_RUNNER_ID], int(time.time()))
+
+    def runner(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/v1/sessions/{session_id}/resources/terminals":
+            return httpx.Response(200, json={"object": "list", "data": terminals})
+        return httpx.Response(404)
+
+    async def runner_client(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient | None:
+        if terminals is None:
+            return None
+        return httpx.AsyncClient(
+            transport=httpx.MockTransport(runner), base_url="http://runner.example"
+        )
+
+    stopped: list[str] = []
+
+    async def stop_host_runner(
+        _session_id: str, _host_id: str, runner_id: str, *_args: Any, **_kwargs: Any
+    ) -> bool:
+        stopped.append(runner_id)
+        return True
+
+    monkeypatch.setattr(sessions, "_get_runner_client", runner_client)
+    monkeypatch.setattr(sessions, "_stop_session_host_runner", stop_host_runner)
+    return stopped
+
+
+async def test_codex_runner_without_an_open_terminal_is_stopped_and_proven(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After ``/exit`` closed the last Codex TUI, the app-server still owns the session.
+
+    Its runner stays connected, so the stop goes through the host first and
+    the owner record then proves the runner and its app-server gone.
+    """
+    conn = _register_host(app, db_uri)
+    session_id = await _bound_session(client, db_uri)
+    stopped = _connected_codex_runner(monkeypatch, db_uri, session_id, terminals=[])
+
+    response = await _stop_with_host_answer(
+        client,
+        conn,
+        session_id,
+        {
+            "status": "stopped",
+            "ended_at": _ENDED_AT,
+            "runner": "absent",
+            "terminals_stopped": 0,
+            "terminals_absent": 0,
+            "owner": _OWNER,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["result"] == "stopped"
+    assert stopped == [_RUNNER_ID]
+    snapshot = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert snapshot is not None
+    assert snapshot.native_terminal_ended_at == _ENDED_AT
+
+
+@pytest.mark.parametrize(
+    ("terminals", "reason"),
+    [
+        ([{"id": "terminal_codex_main", "type": "terminal"}], "native_view_attached"),
+        (None, "runner_connected"),
+    ],
+)
+async def test_codex_runner_with_an_open_terminal_or_no_answer_is_refused(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    terminals: list[Any] | None,
+    reason: str,
+) -> None:
+    """A TUI still attached to the app-server keeps the session live: nothing is stopped."""
+    conn = _register_host(app, db_uri)
+    session_id = await _bound_session(client, db_uri)
+    stopped = _connected_codex_runner(monkeypatch, db_uri, session_id, terminals=terminals)
+
+    response = await client.post(f"/v1/sessions/{session_id}/stop-owner")
+
+    assert response.status_code == 409, response.text
+    assert (response.json()["result"], response.json()["reason"]) == ("refused", reason)
+    assert stopped == []
+    assert conn.outbound_queue.empty()
+    snapshot = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert snapshot is not None
+    assert snapshot.native_terminal_ended_at is None

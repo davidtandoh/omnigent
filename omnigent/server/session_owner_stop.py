@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from omnigent.host.frames import (
@@ -71,14 +72,16 @@ async def stop_session_owner(
     owns_runner: bool,
     conversation_store: ConversationStore,
     host_registry: HostRegistry | None,
+    stop_connected_runner: Callable[[], Awaitable[str | None]] | None = None,
 ) -> SessionOwnerStopResponse:
     """
     Ask the session's host to stop, or prove absent, the session's runner.
 
     Refuses without contacting the host when the session has no host and
-    runner binding of its own, or while its runner is still connected. A
-    receipt is recorded as the session's native-terminal ended state, unless
-    the runner already reported an earlier exit. An ``incomplete`` or
+    runner binding of its own, or while its runner is still connected and
+    no *stop_connected_runner* applies. A receipt is recorded as the
+    session's native-terminal ended state, unless the runner already
+    reported an earlier exit. An ``incomplete`` or
     ``unproven`` answer is not a receipt and records nothing.
 
     :param conv: The caller's owner-gated session row.
@@ -86,13 +89,20 @@ async def stop_session_owner(
         a sub-agent on its parent's runner does not.
     :param conversation_store: Store that keeps the ended state.
     :param host_registry: Live host tunnels on this replica, if wired.
+    :param stop_connected_runner: Stops a still-connected runner whose
+        native owner the host can prove gone, returning ``None``, or returns
+        the refusal reason that keeps it running.
     :returns: The host's receipt, an ``incomplete`` result naming the owned
         processes still running, an ``unproven`` result, or a named refusal.
     """
     if not conv.host_id or not conv.runner_id or not owns_runner:
         return _refused(conv, "ownership_unknown")
     if runner_seen_is_fresh(conv.runner_last_seen):
-        return _refused(conv, "runner_connected")
+        if stop_connected_runner is None:
+            return _refused(conv, "runner_connected")
+        reason = await stop_connected_runner()
+        if reason is not None:
+            return _refused(conv, reason)
     answer = (
         await _ask_host(host_registry, conv, conv.runner_id, conv.host_id)
         if host_registry is not None

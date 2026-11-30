@@ -256,6 +256,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _session_is_starting,
     _settle_orphaned_running_rows,
     _spawn_archive_stop,
+    _stop_host_runner_intentionally,
     _validate_session_model_selection,
     ensure_runner_connected,
 )
@@ -5695,7 +5696,8 @@ def register_core_routes(
 
         The host that launched the runner does the work from its own owner
         record, and refuses when it cannot establish ownership. A live session
-        is stopped with the ``stop_session`` event instead.
+        is stopped with the ``stop_session`` event instead, except a Codex
+        session with no terminal left open: its runner is stopped here.
 
         :param request: The incoming FastAPI request (for auth).
         :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
@@ -5712,11 +5714,44 @@ def register_core_routes(
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
+        host_registry = getattr(request.app.state, "host_registry", None)
+        native = _native_coding_agent_for_session(conv)
+
+        async def stop_codex_runner_without_view() -> str | None:
+            # The Codex app-server owns the session; an open terminal is a view still on it.
+            runner_client = await _get_runner_client(
+                session_id, runner_router, conversation=conv, for_control=True
+            )
+            if runner_client is None:
+                return "runner_connected"
+            try:
+                terminals = await runner_client.get(
+                    f"/v1/sessions/{session_id}/resources/terminals",
+                    params={"limit": "1000"},
+                    timeout=30.0,
+                )
+            except httpx.HTTPError:
+                return "runner_connected"
+            if terminals.status_code != 200:
+                return "runner_connected"
+            if terminals.json().get("data"):
+                return "native_view_attached"
+            assert conv.host_id is not None and conv.runner_id is not None
+            await _stop_host_runner_intentionally(
+                session_id, conv.host_id, conv.runner_id, host_registry, conversation_store
+            )
+            return None
+
         result = await stop_session_owner(
             conv,
             owns_runner=await _owns_host_runner(conv, conversation_store),
             conversation_store=conversation_store,
-            host_registry=getattr(request.app.state, "host_registry", None),
+            host_registry=host_registry,
+            stop_connected_runner=(
+                stop_codex_runner_without_view
+                if native is not None and native.harness == "codex-native"
+                else None
+            ),
         )
         proven = result.result in ("stopped", "already_absent")
         if proven:

@@ -586,32 +586,59 @@ async def test_teardown_all_codex_native_app_servers_closes_every_session() -> N
 
 
 @pytest.mark.asyncio
-async def test_codex_app_server_lifecycle_publishes_the_native_owner_state() -> None:
+@pytest.mark.parametrize("ending", ["runner_teardown", "app_server_stopped"])
+async def test_codex_app_server_lifecycle_publishes_the_native_owner_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ending: str
+) -> None:
     """
     A Codex session's native owner is its app-server, not its TUI terminal.
 
     The session reads live while the runner holds an app-server for it and
-    ended, with the time, once the runner has torn that app-server down.
+    ended, with the time, once that app-server is gone: torn down by the
+    runner while its forwarder runs, or stopped so its forwarder's stream ends.
     """
     import time
 
+    from omnigent.harnesses.codex_native import forwarder as codex_forwarder
+    from omnigent.runner import _entry
     from omnigent.runner.native import orchestration
 
     session_id = "ffff5555ffff5555ffff5555ffff5555"
     events: list[tuple[str, dict[str, Any]]] = []
     closed: list[str] = []
+    forwarding = asyncio.Event()
+    stream_end = asyncio.Event()
 
     class _FakeAppServer:
         async def close(self) -> None:
             closed.append(session_id)
 
+    async def forward(**_kwargs: Any) -> None:
+        forwarding.set()
+        await stream_end.wait()
+
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
+    monkeypatch.setattr(orchestration, "_required_runner_env", lambda _name: "http://ap.example")
+    monkeypatch.setattr(_entry, "_make_auth_token_factory", lambda: None)
+    monkeypatch.setattr(codex_forwarder, "supervise_forwarder", forward)
+    app_server = _FakeAppServer()
     try:
         orchestration._register_codex_native_app_server(
             session_id,
-            _FakeAppServer(),  # type: ignore[arg-type]
+            app_server,  # type: ignore[arg-type]
             lambda sid, event: events.append((sid, dict(event))),
         )
-        assert orchestration._AUTO_CODEX_APP_SERVERS[session_id] is not None
+        task = asyncio.create_task(
+            orchestration._codex_forward_known_thread(
+                session_id=session_id,
+                bridge_dir=codex_native_bridge.prepare_bridge_dir(session_id),
+                codex_ws_url="ws://127.0.0.1:9876",
+                thread_id="thread_test",
+                app_server=app_server,  # type: ignore[arg-type]
+            )
+        )
+        orchestration._register_auto_forwarder_task(session_id, task)
+        await asyncio.wait_for(forwarding.wait(), timeout=5)
         assert events == [
             (
                 session_id,
@@ -625,18 +652,25 @@ async def test_codex_app_server_lifecycle_publishes_the_native_owner_state() -> 
         ]
         before = int(time.time())
 
-        await orchestration.teardown_all_codex_native_app_servers()
+        if ending == "runner_teardown":
+            await orchestration.teardown_all_codex_native_app_servers()
+        else:
+            stream_end.set()
+            await asyncio.wait_for(task, timeout=5)
 
         assert closed == [session_id]
+        assert session_id not in orchestration._AUTO_CODEX_APP_SERVERS
+        assert len(events) == 2
         ended_session, ended = events[-1]
         assert ended_session == session_id
         assert (ended["type"], ended["state"]) == ("session.native_terminal", "ended")
         assert before <= ended["ended_at"] <= int(time.time())
-        assert len(events) == 2
         # A second teardown finds nothing and reports nothing.
         await orchestration.teardown_all_codex_native_app_servers()
         assert len(events) == 2
     finally:
+        stream_end.set()
+        orchestration._AUTO_FORWARDER_TASKS.pop(session_id, None)
         orchestration._AUTO_CODEX_APP_SERVERS.pop(session_id, None)
         orchestration._CODEX_NATIVE_OWNER_PUBLISHERS.pop(session_id, None)
 

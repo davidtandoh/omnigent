@@ -377,7 +377,13 @@ lead its own process group and has no registry entry. The operation refuses
 1. The API server refuses `ownership_unknown` when the session has no host and
    runner binding of its own. A sub-agent on its parent's runner has none.
 2. The API server refuses `runner_connected` while the runner connection is
-   live. Stop a live session with the `stop_session` event.
+   live. Stop a live session with the `stop_session` event. A `codex-native`
+   session is the exception. The API server asks the connected runner for the
+   session's open terminals. If the runner lists one, such as a Codex TUI, the
+   API server refuses `native_view_attached`. If the runner cannot answer, the
+   API server refuses `runner_connected`. If the runner lists none, the API
+   server stops the runner through its host, as `stop_session` does, and
+   continues with step 3.
 3. The host reads the owner record for the exact runner ID. A missing or
    invalid record refuses `ownership_unknown`. A record for another session,
    host or endpoint refuses `scope_mismatch`.
@@ -450,7 +456,7 @@ Host relaunch adds `binding_mismatch` and `harness_mismatch`. API maintenance
 uses `record_mismatch`, `config_mismatch`, `occupied_port`, `process_pending`
 and `unavailable_probe`, plus `unsupported_restart` for unqualified launch
 recipes. A session owner stop uses `ownership_unknown`, `scope_mismatch`,
-`runner_connected`, `host_unavailable`, `unsupported_harness`,
+`runner_connected`, `native_view_attached`, `host_unavailable`, `unsupported_harness`,
 `record_mismatch`, `unavailable_probe`, `process_pending` and `owner_busy`. Errors do not include raw process output or environment values.
 Refusals do not authorize further destructive cleanup. See
 [exact end](#exact-end) for refusals after an authorized SIGTERM.

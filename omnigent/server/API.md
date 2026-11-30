@@ -562,7 +562,9 @@ Fields:
     view. The field is `null` while the runner holds an app-server for
     the session, and `"ended"` once the runner has torn that app-server
     down (a session delete or reset, a model relaunch, or runner
-    shutdown). Closing the Codex TUI alone does not end the session. An
+    shutdown). Closing the Codex TUI alone does not end the session. After
+    the last Codex TUI closes, call `POST /v1/sessions/{id}/stop-owner`:
+    it stops the runner and its app-server, and records the end. An
     OpenCode session never sets the field.
 
   native_terminal_ended_at (integer or null)
@@ -949,7 +951,12 @@ name and never restarts a shared service. See
 for the owner contract and the procedure.
 
 Stop a session whose runner is still connected with the `stop_session` event
-instead; this endpoint refuses it with `runner_connected`.
+instead; this endpoint refuses it with `runner_connected`. A `codex-native`
+session is the exception, because its app-server, not a terminal, is the
+native owner. If its runner is connected and the runner lists no open terminal
+for the session, for example after `/exit` closed the last Codex TUI, this
+endpoint stops the runner and returns the receipt for the runner and its
+app-server. While a terminal is still open, it refuses `native_view_attached`.
 
 ```json
 {
@@ -1011,14 +1018,14 @@ Fields:
 
   reason (string or null)
     Refusal category when `result` is `"refused"`: `ownership_unknown`,
-    `runner_connected`, `host_unavailable`, `scope_mismatch`,
+    `runner_connected`, `native_view_attached`, `host_unavailable`, `scope_mismatch`,
     `unsupported_harness`, `record_mismatch`, `unavailable_probe`,
     `process_pending` or `owner_busy`. `host_unavailable` also covers a
     host that is offline, too old to answer, or did not answer in time;
     retry it. `null` otherwise.
 
     A refusal before any signal leaves every process as it was. These are
-    `ownership_unknown`, `runner_connected`, `scope_mismatch`,
+    `ownership_unknown`, `runner_connected`, `native_view_attached`, `scope_mismatch`,
     `unsupported_harness`, `record_mismatch`, `owner_busy`, and
     `host_unavailable` when the host never received the request.
     `process_pending` and `unavailable_probe` can also follow a partial
