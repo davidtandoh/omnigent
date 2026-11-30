@@ -545,6 +545,25 @@ Fields:
     key in the existing compressed session-state metadata and updated by
     `external_session_todos` events. Empty before the first Plan update.
 
+  native_terminal_state (string or null)
+    `"ended"` after the session's native agent terminal ended and no
+    replacement terminal is running. `null` while a native terminal is
+    live, and for a session that never reported one. The terminal ends
+    when the native CLI exits (for example the user types `/exit`), or
+    when Omnigent closes it (a session stop, or an idle-pane reap). The
+    field describes the native process only: the runner can stay online,
+    and a new message starts a replacement terminal, which sets the field
+    back to `null`. It covers the wrappers whose native agent runs in a
+    required terminal (Claude, Kiro, Antigravity, Cursor, Pi, Goose,
+    Hermes, Devin, Qwen, Kimi). A Codex or OpenCode session never sets
+    it: the app-server owns that session and its TUI is replaceable.
+
+  native_terminal_ended_at (integer or null)
+    Unix timestamp (seconds) at which the runner observed that end.
+    `null` whenever `native_terminal_state` is `null`. When the native
+    CLI exits by itself, `status` also leaves `"running"` at this point:
+    it becomes `"idle"` for a normal exit and `"failed"` for a crash.
+
   terminal_pending (boolean, default `false`)
     `true` while the runner is auto-creating the terminal for a
     terminal-first session (claude-native / codex-native), so the Web UI

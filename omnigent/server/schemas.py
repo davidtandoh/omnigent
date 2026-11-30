@@ -2606,6 +2606,9 @@ class SessionResponse(BaseModel):
     :param todos: Current native Plan items reported by a harness. Each has
         ``content``, ``status``, and ``activeForm``. Persisted in conversation
         metadata; empty before the first report or after an explicit clear.
+    :param native_terminal_state: ``"ended"`` once the session's required
+        native terminal ended with no replacement; ``None`` otherwise.
+    :param native_terminal_ended_at: Unix seconds of that end; ``None`` otherwise.
     :param model_options: Runner-owned model-picker options for native
         sessions. Claude supplies launch-time gateway aliases; Codex includes
         each model's supported reasoning efforts. Empty while unavailable.
@@ -2695,6 +2698,8 @@ class SessionResponse(BaseModel):
     git_branch: str | None = None
     archived: bool = False
     todos: list[dict[str, Any]] = Field(default_factory=list)
+    native_terminal_state: Literal["ended"] | None = None
+    native_terminal_ended_at: int | None = None
     model_options: list[NativeModelOption] = Field(default_factory=list)
     inference_configured: bool = False
     inference_error: str | None = None

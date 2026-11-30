@@ -1852,6 +1852,8 @@ def _build_session_response(
         archived=conv.archived,
         # Replay the last native Plan after a Server restart.
         todos=conv.session_todos,
+        native_terminal_state="ended" if conv.native_terminal_ended_at is not None else None,
+        native_terminal_ended_at=conv.native_terminal_ended_at,
         model_options=[
             NativeModelOption.model_validate(option) for option in (model_options or [])
         ],
@@ -10155,6 +10157,40 @@ async def _relay_runner_stream(
             return
 
 
+async def _record_native_terminal_state(
+    conversation_store: ConversationStore,
+    session_id: str,
+    event: dict[str, Any],
+) -> None:
+    """
+    Persist the runner's native-terminal state as the session's ended record.
+
+    ``ended`` stores its exit time; ``live`` clears the record, because a
+    replacement terminal is running. A frame without a valid state or exit
+    time is ignored, so it can neither record nor clear an ended state.
+
+    :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+    :param event: The runner's ``session.native_terminal`` event.
+    """
+    state = event.get("state")
+    ended_at = event.get("ended_at")
+    if state == "live":
+        ended_at = None
+    elif (
+        state != "ended"
+        or isinstance(ended_at, bool)
+        or not isinstance(ended_at, int)
+        or ended_at < 0
+    ):
+        _logger.warning(
+            "Relay: ignoring malformed session.native_terminal for session=%s",
+            session_id,
+            extra={"session_id": session_id},
+        )
+        return
+    await asyncio.to_thread(conversation_store.set_native_terminal_ended_at, session_id, ended_at)
+
+
 async def _relay_runner_stream_once(
     session_id: str,
     runner_client: httpx.AsyncClient,
@@ -10296,6 +10332,11 @@ async def _relay_runner_stream_once(
                         continue
 
                     _record_native_input_lifecycle(session_id, event)
+
+                    # Stored, not streamed: clients read it from the snapshot.
+                    if evt_type == "session.native_terminal":
+                        await _record_native_terminal_state(conversation_store, session_id, event)
+                        continue
 
                     # A failure for one queued input under its own response id leaves the
                     # tracked turn (still parked on its prompt) untouched.

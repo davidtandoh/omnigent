@@ -242,6 +242,23 @@ class TerminalExitEvent:
     lifecycle_context: dict[str, str] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class RequiredTerminalState:
+    """Whether a session's required native terminal is live or has ended.
+
+    :param session_id: Owning session/conversation identifier.
+    :param state: ``"live"`` once a required terminal is observed, ``"ended"``
+        once it is gone with no replacement.
+    :param ended_at: Unix seconds at which the end was observed; ``None`` while live.
+    :param exit_status: The native command's exit code when tmux reported one.
+    """
+
+    session_id: str
+    state: Literal["live", "ended"]
+    ended_at: int | None = None
+    exit_status: int | None = None
+
+
 def _terminal_cleanup_error(exc: Exception) -> OmnigentError:
     from omnigent.runner.custody import CustodyError
 
@@ -702,6 +719,12 @@ class SessionResourceRegistry:
         # lifecycle relationship so the runner can decide whether the owning
         # session should fail.
         self._terminal_exit_publisher: Callable[[TerminalExitEvent], None] | None = None
+        self._required_terminal_state_publisher: Callable[[RequiredTerminalState], None] | None = (
+            None
+        )
+        # Terminal instances whose exit is being finalized, so a close request
+        # racing the exit watcher reports one exit.
+        self._terminal_exit_claims: set[str] = set()
         # Strong reference to the fire-and-forget terminal-exit cleanup tasks,
         # plus an event so loop-side callers can await scheduling/completion
         # instead of polling. Entries self-remove on completion.
@@ -805,6 +828,38 @@ class SessionResourceRegistry:
         :param publisher: Callable receiving a :class:`TerminalExitEvent`.
         """
         self._terminal_exit_publisher = publisher
+
+    def set_required_terminal_state_publisher(
+        self,
+        publisher: Callable[[RequiredTerminalState], None],
+    ) -> None:
+        """Install the publisher for a session's required-terminal live/ended state.
+
+        Invoked on the event loop. ``ended`` means the session's native process
+        is gone and no replacement terminal is registered.
+
+        :param publisher: Callable receiving a :class:`RequiredTerminalState`.
+        """
+        self._required_terminal_state_publisher = publisher
+
+    def _publish_required_terminal_state(
+        self,
+        session_id: str,
+        state: Literal["live", "ended"],
+        *,
+        exit_status: int | None = None,
+    ) -> None:
+        publisher = self._required_terminal_state_publisher
+        if publisher is None:
+            return
+        publisher(
+            RequiredTerminalState(
+                session_id=session_id,
+                state=state,
+                ended_at=int(time.time()) if state == "ended" else None,
+                exit_status=exit_status,
+            )
+        )
 
     async def wait_for_terminal_exit_cleanup(self) -> None:
         """Await the scheduled terminal-exit cleanup to completion so its
@@ -1826,6 +1881,8 @@ class SessionResourceRegistry:
             self._terminal_lifecycles[(session_id, resource_id)] = lifecycle
             if resource_role is not None:
                 self._terminal_roles[(session_id, resource_id)] = resource_role
+        if lifecycle == TerminalLifecycle.REQUIRED:
+            self._publish_required_terminal_state(session_id, "live")
         self._start_terminal_activity_watcher(
             session_id,
             terminal_name,
@@ -2414,6 +2471,7 @@ class SessionResourceRegistry:
             ever passed, or ``None`` when the terminal has no probe.
         """
         terminal_id = terminal_resource_id(terminal_name, session_key)
+        claim = instance.diagnostic_id if instance is not None else None
         with self._lock:
             current = (
                 self._terminal_registry.get(session_id, terminal_name, session_key)
@@ -2426,8 +2484,10 @@ class SessionResourceRegistry:
                 # Finalization pops these only after the registry close succeeds.
                 observed = self._terminal_lifecycles.get((session_id, terminal_id))
                 observed_role = self._terminal_roles.get((session_id, terminal_id))
-        if observed is None:
-            return
+            if observed is None or claim in self._terminal_exit_claims:
+                return
+            if claim is not None:
+                self._terminal_exit_claims.add(claim)
         if observed != lifecycle:
             _logger.warning(
                 "Terminal lifecycle changed before exit handling: session=%s terminal=%s:%s "
@@ -2440,15 +2500,20 @@ class SessionResourceRegistry:
             )
             lifecycle = observed
 
-        await self._finalize_terminal_exit(
-            session_id=session_id,
-            terminal_name=terminal_name,
-            session_key=session_key,
-            lifecycle=lifecycle,
-            instance=instance,
-            resource_role=observed_role,
-            reached_input_ready=reached_input_ready,
-        )
+        try:
+            await self._finalize_terminal_exit(
+                session_id=session_id,
+                terminal_name=terminal_name,
+                session_key=session_key,
+                lifecycle=lifecycle,
+                instance=instance,
+                resource_role=observed_role,
+                reached_input_ready=reached_input_ready,
+            )
+        finally:
+            if claim is not None:
+                with self._lock:
+                    self._terminal_exit_claims.discard(claim)
 
     async def _finalize_terminal_exit(
         self,
@@ -2590,7 +2655,11 @@ class SessionResourceRegistry:
                 terminal_name,
                 session_key,
             )
-        elif publisher is not None and not before_observation:
+        elif not before_observation:
+            if lifecycle == TerminalLifecycle.REQUIRED:
+                self._publish_required_terminal_state(session_id, "ended", exit_status=exit_status)
+            if publisher is None:
+                return
             publisher(
                 TerminalExitEvent(
                     session_id=session_id,
@@ -2617,12 +2686,17 @@ class SessionResourceRegistry:
         self,
         session_id: str,
         terminal_id: str,
+        *,
+        report_prior_exit: bool = False,
     ) -> bool:
         """Close a terminal resource by id.
 
         :param session_id: Session/conversation identifier.
         :param terminal_id: Opaque terminal resource id.
-        :returns: ``True`` if a terminal was closed.
+        :param report_prior_exit: For a client's close request. A required
+            terminal whose process already exited is finalized as that exit,
+            exactly as its watcher would, and this call closes nothing.
+        :returns: ``True`` if this call closed a terminal.
         """
         if self._terminal_registry is None:
             return False
@@ -2656,6 +2730,16 @@ class SessionResourceRegistry:
                 )
                 with self._lock:
                     poller = self._status_pollers.get(session_id) if reports_status else None
+                    lifecycle = self._terminal_lifecycles.get((session_id, terminal_id))
+                if (
+                    report_prior_exit
+                    and lifecycle == TerminalLifecycle.REQUIRED
+                    and not await entry.instance.is_alive()
+                ):
+                    await self._report_prior_required_terminal_exit(
+                        session_id, entry.terminal_name, entry.session_key, entry.instance, poller
+                    )
+                    return False
                 try:
                     closed = await self._terminal_registry.close(
                         session_id,
@@ -2673,8 +2757,45 @@ class SessionResourceRegistry:
                         if poller is not None and self._status_pollers.get(session_id) is poller:
                             del self._status_pollers[session_id]
                     _retire_closed_terminal_poller(poller)
+                    if (
+                        lifecycle == TerminalLifecycle.REQUIRED
+                        and self._terminal_registry.get(
+                            session_id, entry.terminal_name, entry.session_key
+                        )
+                        is None
+                    ):
+                        self._publish_required_terminal_state(session_id, "ended")
                 return closed
         return False
+
+    async def _report_prior_required_terminal_exit(
+        self,
+        session_id: str,
+        terminal_name: str,
+        session_key: str,
+        instance: TerminalInstance,
+        poller: SessionStatusPoller | ClaudeProgramStatusPoller | None,
+    ) -> None:
+        """Finalize a required terminal whose process exited before a close request.
+
+        The wrapper's attach client deletes the terminal once it sees the dead
+        pane, and can reach the runner before the exit watcher fires.
+        """
+        # A dead pane's status file keeps its last value; retire it first.
+        _retire_closed_terminal_poller(poller)
+        await self._handle_terminal_exit(
+            session_id=session_id,
+            terminal_name=terminal_name,
+            session_key=session_key,
+            lifecycle=TerminalLifecycle.REQUIRED,
+            instance=instance,
+            resource_role=self.terminal_resource_role(
+                session_id, terminal_resource_id(terminal_name, session_key)
+            ),
+        )
+        with self._lock:
+            if poller is not None and self._status_pollers.get(session_id) is poller:
+                del self._status_pollers[session_id]
 
     async def transfer_terminal(
         self,

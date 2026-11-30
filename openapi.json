@@ -13329,6 +13329,32 @@
             "description": "Per-session LLM model override, e.g. `\"claude-opus-4-7\"`. `None` means no override is active (the agent's `llm_model` applies). Set via `PATCH /v1/sessions/{id}` or the REPL's `/model` command; both write the same column so the web UI and the TUI stay in sync.",
             "title": "Model Override"
           },
+          "native_terminal_ended_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Unix seconds of that end; `None` otherwise.",
+            "title": "Native Terminal Ended At"
+          },
+          "native_terminal_state": {
+            "anyOf": [
+              {
+                "const": "ended",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`\"ended\"` once the session's required native terminal ended with no replacement; `None` otherwise.",
+            "title": "Native Terminal State"
+          },
           "native_usage_baseline": {
             "anyOf": [
               {

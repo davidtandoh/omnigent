@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import sys
+import time
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -5203,6 +5204,79 @@ async def test_required_terminal_voluntary_exit_publishes_idle_not_failed() -> N
     ] == []
     # The harness subprocess is released.
     assert pm.released == [conv_id]
+
+
+@pytest.mark.asyncio
+async def test_terminal_delete_after_voluntary_exit_settles_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """
+    The wrapper's terminal delete after ``/exit`` still ends the session.
+
+    Once Claude exits, the wrapper's attach client sees the dead pane and
+    deletes the terminal resource. That request can reach the runner before
+    its exit watcher fires. The session then kept its last status, ``running``
+    (printing the exit banner counts as activity), with nothing recording that
+    the native process had ended.
+    """
+    from omnigent.runner.app import _session_event_queues_ref
+    from omnigent.runner.resource_registry import CLAUDE_NATIVE_TERMINAL_ROLE
+    from tests.runner.helpers import make_test_terminal_instance
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
+    conv_id = uuid.uuid4().hex
+    terminal_registry = TerminalRegistry(conversation_link_base_url="http://127.0.0.1:8000")
+    instance = make_test_terminal_instance("claude", "main", tmp_path)
+    monkeypatch.setattr(instance, "start_idle_watcher_thread", Mock())
+    monkeypatch.setattr(instance, "pane_pid_sync", lambda: 123)
+    terminal_registry._by_conversation.setdefault(conv_id, {})[("claude", "main")] = instance
+    app, _ = await _build_app_for_spec(
+        _harness_spec("claude-native"), terminal_registry=terminal_registry
+    )
+    resource_registry = app.state.session_resource_registry
+    await resource_registry.observe_required_terminal(
+        conv_id, "claude", "main", instance, resource_role=CLAUDE_NATIVE_TERMINAL_ROLE
+    )
+    before = int(time.time())
+
+    # ``/exit``: Claude prints its resume banner, exits 0, and the pane is dead.
+    instance._last_exit_status = 0
+    monkeypatch.setattr(
+        instance, "last_pane_text", lambda: "Resume this session with:\nclaude --resume abc123"
+    )
+    instance.running = False
+    try:
+        async with _runner_client(app) as client:
+            delete_resp = await client.delete(
+                f"/v1/sessions/{conv_id}/resources/terminals/terminal_claude_main"
+            )
+        queued_events = _drain_session_event_queue(_session_event_queues_ref.get(conv_id))
+    finally:
+        _session_event_queues_ref.pop(conv_id, None)
+        subagent_work.unregister_child_session(conv_id)
+
+    # The exit already removed the terminal, as when the watcher wins the race.
+    assert delete_resp.status_code == 404, delete_resp.text
+    assert terminal_registry.get(conv_id, "claude", "main") is None
+    assert {"type": "session.status", "status": "idle"} in queued_events
+    native_states = [
+        event for event in queued_events if event.get("type") == "session.native_terminal"
+    ]
+    assert [event["state"] for event in native_states] == ["live", "ended"]
+    assert native_states[-1]["exit_status"] == 0
+    assert before <= native_states[-1]["ended_at"] <= int(time.time())
+    assert [
+        event for event in queued_events if event.get("type") == "session.resource.deleted"
+    ] == [
+        {
+            "type": "session.resource.deleted",
+            "resource_id": "terminal_claude_main",
+            "resource_type": "terminal",
+            "session_id": conv_id,
+        }
+    ]
 
 
 @pytest.mark.asyncio

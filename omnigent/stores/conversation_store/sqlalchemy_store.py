@@ -176,6 +176,9 @@ _DELETE_LABEL_BATCH_SIZE = 100
 _FAMILY_READ_BATCH_SIZE = 10
 
 _SESSION_TODOS_STATE_KEY = "_omnigent_native_plan_snapshot_v1"
+# Reserved beside policy state: ``{"ended_at": <unix seconds>}`` once the
+# session's required native terminal ended with no replacement.
+_NATIVE_TERMINAL_ENDED_STATE_KEY = "_omnigent_native_terminal_ended_v1"
 _RUNNER_BINDING_LIMIT = 200
 _RUNNER_HOST_LOOKUP_LIMIT = 10_000
 
@@ -193,6 +196,14 @@ def _decode_session_state(
         with suppress(TypeError, ValueError):
             todos = validate_session_todos(raw_todos)
     return state, todos
+
+
+def _native_terminal_ended_at(record: object) -> int | None:
+    """Read the exit time from a stored ended record; anything else reads as live."""
+    ended_at = record.get("ended_at") if isinstance(record, dict) else None
+    if isinstance(ended_at, bool) or not isinstance(ended_at, int) or ended_at < 0:
+        return None
+    return ended_at
 
 
 def _encode_session_state(
@@ -334,6 +345,9 @@ def _to_conversation(
     :returns: A :class:`Conversation` dataclass instance.
     """
     session_state, session_todos = _decode_session_state(meta.session_state if meta else None)
+    native_terminal_ended_at = _native_terminal_ended_at(
+        session_state.pop(_NATIVE_TERMINAL_ENDED_STATE_KEY, None)
+    )
     session_usage: dict[str, Any] = {}
     if meta and meta.session_usage:
         session_usage = json.loads(meta.session_usage)
@@ -357,6 +371,7 @@ def _to_conversation(
         session_state=session_state,
         session_usage=session_usage,
         session_todos=session_todos,
+        native_terminal_ended_at=native_terminal_ended_at,
         reasoning_effort=overrides["reasoning_effort"],
         model_override=overrides["model_override"],
         inference_snapshot=(
@@ -1846,10 +1861,45 @@ class SqlAlchemyConversationStore(ConversationStore):
                 q = q.with_for_update()
             meta = session.scalars(q).first()
             if meta is not None:
-                _, todos = _decode_session_state(meta.session_state)
-                meta.session_state = _encode_session_state(state, todos)
+                previous, todos = _decode_session_state(meta.session_state)
+                payload = dict(state)
+                # Not policy state: a policy write never carries or drops it.
+                payload.pop(_NATIVE_TERMINAL_ENDED_STATE_KEY, None)
+                if _NATIVE_TERMINAL_ENDED_STATE_KEY in previous:
+                    payload[_NATIVE_TERMINAL_ENDED_STATE_KEY] = previous[
+                        _NATIVE_TERMINAL_ENDED_STATE_KEY
+                    ]
+                meta.session_state = _encode_session_state(payload, todos)
 
         run_write_transaction(self._session_immediate, "set_session_state", write)
+
+    def set_native_terminal_ended_at(self, conversation_id: str, ended_at: int | None) -> bool:
+        """Store or clear the native-terminal ended record in session metadata.
+
+        :returns: ``False`` when the conversation has no metadata row.
+        """
+
+        def write(session: Session) -> bool:
+            q = select(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == conversation_id,
+            )
+            if self._meta_supports_for_update:
+                q = q.with_for_update()
+            meta = session.scalars(q).first()
+            if meta is None:
+                return False
+            state, todos = _decode_session_state(meta.session_state)
+            if ended_at is None:
+                state.pop(_NATIVE_TERMINAL_ENDED_STATE_KEY, None)
+            else:
+                state[_NATIVE_TERMINAL_ENDED_STATE_KEY] = {"ended_at": ended_at}
+            meta.session_state = _encode_session_state(state, todos)
+            return True
+
+        return run_write_transaction(
+            self._session_immediate, "set_native_terminal_ended_at", write
+        )
 
     def set_session_usage(
         self,

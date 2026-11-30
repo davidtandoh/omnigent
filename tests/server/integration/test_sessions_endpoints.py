@@ -1281,6 +1281,31 @@ async def test_session_snapshot_defaults_terminal_pending_false(
     assert snap.json()["terminal_pending"] is False
 
 
+async def test_session_snapshot_reports_the_native_terminal_ended_state(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """
+    The snapshot states whether the session's native terminal has ended, and when.
+
+    A session with no recorded exit reads ``null`` for both fields, so a client
+    can tell "not ended" from "ended at an unknown time".
+    """
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+
+    live = (await client.get(f"/v1/sessions/{session['id']}")).json()
+    assert live["native_terminal_state"] is None
+    assert live["native_terminal_ended_at"] is None
+
+    # The relay stores the runner-reported exit time on the session row.
+    store = SqlAlchemyConversationStore(db_uri)
+    assert store.set_native_terminal_ended_at(session["id"], 1_796_030_868)
+
+    ended = (await client.get(f"/v1/sessions/{session['id']}")).json()
+    assert ended["native_terminal_state"] == "ended"
+    assert ended["native_terminal_ended_at"] == 1_796_030_868
+
+
 async def test_session_snapshot_reflects_terminal_pending_cache(
     client: httpx.AsyncClient,
 ) -> None:

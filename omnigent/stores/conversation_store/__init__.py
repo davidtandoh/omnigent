@@ -1586,6 +1586,15 @@ class ConversationStore(ABC):
         """Persist the Plan snapshot and return its update; missing metadata returns None."""
         raise NotImplementedError
 
+    def set_native_terminal_ended_at(self, conversation_id: str, ended_at: int | None) -> bool:
+        """Record when the session's native terminal ended; ``None`` marks it live again.
+
+        :param conversation_id: The conversation to update, e.g. ``"conv_abc123"``.
+        :param ended_at: Unix seconds of the end, or ``None`` to clear the record.
+        :returns: ``False`` when the conversation has no metadata row.
+        """
+        raise NotImplementedError
+
     def add_new_sibling(self, source_id: str, session_id: str, *, user_id: str | None) -> None:
         """Assign a freshly created session to its source's family before launch."""
         raise NotImplementedError
