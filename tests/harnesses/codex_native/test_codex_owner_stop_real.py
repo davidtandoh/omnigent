@@ -161,14 +161,12 @@ def test_real_codex_app_server_of_a_killed_runner_is_stopped_and_proven_gone(
 
 def _require_app_server_ready(socket: Path, app_server_pid: int) -> None:
     """Skip unless the real app-server opens its socket; end its group if not."""
-    try:
+    with contextlib.suppress(AssertionError):
         poll_until(
             lambda: socket.exists() or not _running(app_server_pid),
             timeout_s=30,
             interval_s=0.1,
         )
-    except AssertionError:
-        pass
     if socket.exists() and _running(app_server_pid):
         return
     with contextlib.suppress(OSError):
