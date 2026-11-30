@@ -3031,6 +3031,18 @@ class HostProcess:
             return HostStopSessionOwnerResultFrame(
                 request_id=frame.request_id, status="refused", reason=str(exc)
             )
+        except psutil.Error:
+            _logger.warning("Session owner stop for runner %s: probe failed", frame.runner_id)
+            return HostStopSessionOwnerResultFrame(
+                request_id=frame.request_id, status="refused", reason="unavailable_probe"
+            )
+        except OSError:
+            _logger.warning(
+                "Session owner stop for runner %s: owner record not written", frame.runner_id
+            )
+            return HostStopSessionOwnerResultFrame(
+                request_id=frame.request_id, status="refused", reason="process_pending"
+            )
         finally:
             self._owner_stops.discard(frame.runner_id)
         _logger.info("Session owner stop for runner %s: %s", frame.runner_id, receipt.result)

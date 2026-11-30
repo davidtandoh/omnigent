@@ -25,7 +25,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent._platform import IS_POSIX
 from omnigent.inner._proc import process_create_time, signal_identities, snapshot_identities
-from omnigent.inner.terminal import kill_terminal_server, terminal_instance_dirs
+from omnigent.inner.terminal import (
+    _tmux_reports_target_gone,
+    kill_terminal_server,
+    terminal_instance_dirs,
+)
 from omnigent.native.owner_claim import (
     ProcessIdentity,
     current_boot_id,
@@ -286,7 +290,14 @@ def stop_exact_process(process: psutil.Process) -> None:
 
 
 def _pane_pids(socket_path: Path) -> list[int]:
-    """Return the pane process ids of the tmux server on *socket_path*, if any."""
+    """Return the pane process ids of the tmux server on *socket_path*.
+
+    :returns: An empty list only when no server is left on the socket.
+    :raises RunnerOwnerError: ``process_pending`` when the panes could not
+        be listed.
+    """
+    if not socket_path.exists():
+        return []
     try:
         result = subprocess.run(
             ["tmux", "-S", str(socket_path), "list-panes", "-a", "-F", "#{pane_pid}"],
@@ -294,10 +305,14 @@ def _pane_pids(socket_path: Path) -> list[int]:
             capture_output=True,
             timeout=_TMUX_TIMEOUT_S,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return []
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RunnerOwnerError("process_pending") from exc
     if result.returncode != 0:
-        return []
+        if not socket_path.exists() or _tmux_reports_target_gone(
+            result.stderr.decode(errors="replace").strip()
+        ):
+            return []
+        raise RunnerOwnerError("process_pending")
     return [int(line) for line in result.stdout.decode(errors="replace").split() if line.isdigit()]
 
 
@@ -317,9 +332,8 @@ def _claimed_terminals(owner: ProcessIdentity) -> list[Path]:
 
 def _pane_trees(terminal: Path) -> dict[int, float]:
     """Snapshot every pane process of *terminal* and all their descendants."""
-    socket_path = terminal / "tmux.sock"
     identities: dict[int, float] = {}
-    for pane_pid in _pane_pids(socket_path) if socket_path.exists() else []:
+    for pane_pid in _pane_pids(terminal / "tmux.sock"):
         identities.update(snapshot_identities(pane_pid))
     return identities
 
@@ -416,8 +430,9 @@ def end_runner_owner(
         stop for a runner it still tracks.
     :returns: The stored receipt.
     :raises RunnerOwnerError: ``unsupported_harness``, ``unavailable_probe``,
-        ``record_mismatch`` or ``process_pending``. No receipt is written on
-        a refusal.
+        ``record_mismatch`` or ``process_pending``, the last also when a
+        claimed server's panes cannot be listed. No receipt is written on a
+        refusal, and nothing is signalled before the panes are listed.
     :raises OwnerStopIncomplete: When a snapshotted process outlived its stop.
         No receipt is written.
     """

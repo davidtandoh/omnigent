@@ -538,3 +538,68 @@ def test_reused_pid_of_an_unverified_process_is_not_owned(
 
     assert receipt.result == "already_absent"
     assert not _exited(unrelated)
+
+
+@pytest.mark.parametrize(
+    "list_panes",
+    [
+        subprocess.TimeoutExpired(["tmux"], 10.0),
+        OSError("tmux could not run"),
+        subprocess.CompletedProcess(["tmux"], 1, stdout=b"", stderr=b"server busy"),
+    ],
+    ids=["timeout", "os-error", "failed-exit"],
+)
+def test_panes_that_cannot_be_listed_refuse_before_any_signal(
+    tmp_path: Path,
+    fake_runner: subprocess.Popen[bytes],
+    terminals_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    list_panes: BaseException | subprocess.CompletedProcess[bytes],
+) -> None:
+    """An unlisted pane tree cannot be proven gone, so no stop may start."""
+    record = _record(tmp_path, fake_runner.pid)
+    directory = _claim_terminal(terminals_root, "busy", record.owner)
+    commands: list[str] = []
+
+    def tmux(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        commands.append(argv[3])
+        if isinstance(list_panes, BaseException):
+            raise list_panes
+        return list_panes
+
+    def never_stop(process: psutil.Process) -> None:
+        raise AssertionError(f"nothing may be signalled before the panes are listed: {process}")
+
+    monkeypatch.setattr(subprocess, "run", tmux)
+
+    with pytest.raises(RunnerOwnerError, match=r"^process_pending$"):
+        end_runner_owner(tmp_path, record, stop_runner=never_stop)
+
+    assert commands == ["list-panes"]
+    assert fake_runner.poll() is None
+    assert directory.exists()
+    assert read_runner_owner(tmp_path, _RUNNER_ID).receipt is None
+
+
+def test_server_that_is_already_gone_has_no_panes(
+    tmp_path: Path,
+    fake_runner: subprocess.Popen[bytes],
+    terminals_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """tmux reporting no server on the socket is proof of no panes, not a failure."""
+    record = _record(tmp_path, fake_runner.pid)
+    fake_runner.kill()
+    fake_runner.wait(timeout=5)
+    directory = _claim_terminal(terminals_root, "gone", record.owner)
+
+    def tmux(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        stderr = b"no server running on " + argv[2].encode()
+        return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=stderr)
+
+    monkeypatch.setattr(subprocess, "run", tmux)
+
+    receipt = end_runner_owner(tmp_path, record)
+
+    assert (receipt.result, receipt.terminals_absent) == ("already_absent", 1)
+    assert not directory.exists()

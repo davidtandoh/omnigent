@@ -330,7 +330,9 @@ until that process has its own owner contract here.
    host or endpoint refuses `scope_mismatch`.
 4. The host snapshots the pane process trees of the claimed tmux servers. It
    adds the snapshot to the entries kept from an earlier incomplete stop, and
-   writes them into the owner record.
+   writes them into the owner record. If tmux cannot list the panes of a
+   server that is still there, the host refuses `process_pending` and
+   signals nothing.
 5. If the recorded runner process is live, the host stops it. A runner that
    the host still tracks goes through the same stop as `host.stop_runner`,
    including the custody check and recorded grace of a durable owner. Other

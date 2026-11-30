@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import Mock
 
+import psutil
 import pytest
 
 import omnigent.inner.terminal as terminal_mod
@@ -180,6 +181,46 @@ async def test_tracked_durable_runner_without_custody_proof_stays_tracked_and_ru
     assert fake_runner.poll() is None
     assert host._runners.get(_RUNNER_ID) is handle
     assert not handle.stop_requested
+    assert read_runner_owner(data_root, _RUNNER_ID).receipt is None
+
+
+async def test_runner_that_cannot_be_signalled_is_refused_promptly(
+    host: HostProcess,
+    data_root: Path,
+    fake_runner: subprocess.Popen[bytes],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A denied signal is answered as a named refusal, not left to time out."""
+    _record_owner(data_root, fake_runner.pid)
+
+    def denied(process: psutil.Process) -> None:
+        raise psutil.AccessDenied(process.pid)
+
+    monkeypatch.setattr(psutil.Process, "terminate", denied)
+
+    result = await host._handle_stop_session_owner(_stop_frame())
+
+    assert (result.status, result.reason) == ("refused", "unavailable_probe")
+    assert fake_runner.poll() is None
+    assert read_runner_owner(data_root, _RUNNER_ID).receipt is None
+
+
+async def test_owner_record_that_cannot_be_written_is_refused_promptly(
+    host: HostProcess,
+    data_root: Path,
+    fake_runner: subprocess.Popen[bytes],
+) -> None:
+    """Without a writable record there is no durable result to return."""
+    _record_owner(data_root, fake_runner.pid)
+    records = data_root / "runner-owners"
+    records.chmod(0o500)
+    try:
+        result = await host._handle_stop_session_owner(_stop_frame())
+    finally:
+        records.chmod(0o700)
+
+    assert (result.status, result.reason) == ("refused", "process_pending")
+    assert fake_runner.poll() is None
     assert read_runner_owner(data_root, _RUNNER_ID).receipt is None
 
 
