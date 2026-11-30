@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import psutil
@@ -16,13 +16,16 @@ import pytest
 import omnigent.inner.terminal as terminal_mod
 from omnigent.host import runner_owner
 from omnigent.host.runner_owner import (
+    OwnedProcess,
     OwnerEndReceipt,
+    OwnerStopIncomplete,
     RunnerOwnerError,
     RunnerOwnerRecord,
     end_runner_owner,
     read_runner_owner,
     write_runner_owner,
 )
+from omnigent.inner import _proc
 from omnigent.inner._proc import process_create_time
 from omnigent.native import owner_claim
 
@@ -94,6 +97,42 @@ def _claim_terminal(root: Path, name: str, owner: owner_claim.ProcessIdentity) -
     (directory / owner_claim.OWNER_PID_FILENAME).write_text("\n".join(lines) + "\n")
     (directory / "tmux.sock").touch()
     return directory
+
+
+@pytest.fixture
+def pane_tree() -> Iterator[tuple[subprocess.Popen[bytes], int]]:
+    """A real pane process with one background child, as a native CLI leaves one."""
+    root = subprocess.Popen(
+        ["sh", "-c", "sleep 600 >/dev/null 2>&1 & echo $!; wait"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    assert root.stdout is not None
+    child = int(root.stdout.readline())
+    try:
+        yield root, child
+    finally:
+        for pid in (root.pid, child):
+            if psutil.pid_exists(pid) and not _exited(pid):
+                os.kill(pid, 9)
+        root.wait(timeout=5)
+
+
+def _tmux_with_pane(
+    pane: subprocess.Popen[bytes], *, pane_exits: bool
+) -> Callable[..., subprocess.CompletedProcess[bytes]]:
+    """Fake tmux whose one server lists *pane*; *pane_exits* models its SIGHUP exit."""
+
+    def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if argv[3] == "list-panes":
+            return subprocess.CompletedProcess(argv, 0, stdout=f"{pane.pid}\n".encode())
+        assert argv[3] == "kill-server"
+        if pane_exits:
+            pane.kill()
+            pane.wait(timeout=5)
+        return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+
+    return run
 
 
 def test_owner_record_round_trips_privately(
@@ -412,3 +451,90 @@ def test_real_tmux_server_and_pane_of_a_dead_runner_are_ended(
     finally:
         subprocess.run([*tmux, "kill-server"], check=False, capture_output=True)
         shutil.rmtree(root, ignore_errors=True)
+
+
+def test_pane_process_tree_is_stopped_and_proven_gone(
+    tmp_path: Path,
+    fake_runner: subprocess.Popen[bytes],
+    terminals_root: Path,
+    pane_tree: tuple[subprocess.Popen[bytes], int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pane that ignores the server's end is stopped with its descendants."""
+    pane, child = pane_tree
+    record = _record(tmp_path, fake_runner.pid)
+    directory = _claim_terminal(terminals_root, "tree", record.owner)
+    monkeypatch.setattr(subprocess, "run", _tmux_with_pane(pane, pane_exits=False))
+
+    receipt = end_runner_owner(tmp_path, record, stop_runner=_reap_then_stop(fake_runner))
+
+    assert (receipt.result, receipt.runner, receipt.terminals_stopped) == ("stopped", "stopped", 1)
+    assert _exited(pane.pid) and _exited(child)
+    assert not directory.exists()
+    stored = read_runner_owner(tmp_path, _RUNNER_ID)
+    assert (stored.receipt, stored.unverified) == (receipt, [])
+
+
+def test_descendant_that_outlives_its_pane_keeps_the_stop_incomplete(
+    tmp_path: Path,
+    fake_runner: subprocess.Popen[bytes],
+    terminals_root: Path,
+    pane_tree: tuple[subprocess.Popen[bytes], int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A reparented descendant is no proof of absence, even once its terminal is gone.
+
+    The pane exits with its server while its child keeps running under a new
+    parent. Signals that cannot take effect leave that child running.
+    """
+    pane, child = pane_tree
+    record = _record(tmp_path, fake_runner.pid)
+    fake_runner.kill()
+    fake_runner.wait(timeout=5)
+    directory = _claim_terminal(terminals_root, "tree", record.owner)
+    monkeypatch.setattr(subprocess, "run", _tmux_with_pane(pane, pane_exits=True))
+    monkeypatch.setattr(runner_owner, "signal_identities", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runner_owner, "_STOP_GRACE_S", 0.2)
+    monkeypatch.setattr(runner_owner, "_KILL_GRACE_S", 0.2)
+
+    with pytest.raises(OwnerStopIncomplete) as incomplete:
+        end_runner_owner(tmp_path, record)
+
+    assert incomplete.value.surviving_pids == [child]
+    assert not directory.exists()
+    assert not _exited(child)
+    stored = read_runner_owner(tmp_path, _RUNNER_ID)
+    assert stored.receipt is None
+    assert [process.pid for process in stored.unverified] == [child]
+
+    # A repeated request still finds the child through the record alone.
+    monkeypatch.setattr(runner_owner, "signal_identities", _proc.signal_identities)
+    receipt = end_runner_owner(tmp_path, stored)
+
+    assert (receipt.result, receipt.runner) == ("stopped", "absent")
+    assert _exited(child)
+    assert read_runner_owner(tmp_path, _RUNNER_ID).unverified == []
+
+
+def test_reused_pid_of_an_unverified_process_is_not_owned(
+    tmp_path: Path,
+    fake_runner: subprocess.Popen[bytes],
+    terminals_root: Path,
+    pane_tree: tuple[subprocess.Popen[bytes], int],
+) -> None:
+    """A live process at a kept PID with another start stamp is never signalled."""
+    _pane, unrelated = pane_tree
+    record = _record(tmp_path, fake_runner.pid)
+    fake_runner.kill()
+    fake_runner.wait(timeout=5)
+    stamp = process_create_time(unrelated)
+    assert stamp is not None
+    record = record.model_copy(
+        update={"unverified": [OwnedProcess(pid=unrelated, start_stamp=stamp - 3600)]}
+    )
+
+    receipt = end_runner_owner(tmp_path, record)
+
+    assert receipt.result == "already_absent"
+    assert not _exited(unrelated)

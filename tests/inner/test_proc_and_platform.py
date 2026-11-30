@@ -378,7 +378,7 @@ def test_identity_census_skips_reused_pid(monkeypatch: pytest.MonkeyPatch) -> No
     reused.create_time.return_value = 200.0
     monkeypatch.setattr(_proc.psutil, "Process", lambda pid: reused)
 
-    _proc._signal_identities({43210: 100.0}, force=True)
+    _proc.signal_identities({43210: 100.0}, force=True)
 
     reused.kill.assert_not_called()
 

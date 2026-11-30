@@ -278,7 +278,8 @@ Caller → POST /v1/sessions/{id}/stop-owner → API server
                                    host that launched the runner
                                      ├─ owner record (runner-owners/)
                                      ├─ exact runner process
-                                     └─ tmux servers the runner claimed
+                                     ├─ tmux servers the runner claimed
+                                     └─ pane process trees of those servers
 ```
 
 The host that launched the runner is the only authority. The API server only
@@ -293,19 +294,24 @@ under `<data>/runner-owners/`. The record holds:
 - the harness;
 - the runner process identity: PID, start time, PID namespace and boot ID;
 - a start stamp that a stepped wall clock does not change, where the platform
-  offers one.
+  offers one;
+- during a stop, the snapshotted owned processes (PID and start stamp) that
+  are not yet proven gone.
 
 The record survives a host restart. A session launched by a host build that
 does not write this record has no record, and the operation refuses.
 
 ### What the host stops or proves absent
 
-The receipt covers two things:
+The receipt covers three things:
 
 1. The runner process that the record names.
-2. Every terminal tmux server whose owner claim names that runner process, and
-   the pane process inside it. Each terminal directory already carries this
-   claim (`owner.pid`); the orphan sweep uses the same claim.
+2. Every terminal tmux server whose owner claim names that runner process.
+   Each terminal directory already carries this claim (`owner.pid`); the
+   orphan sweep uses the same claim.
+3. Each pane process of those servers, and all of its descendants. The host
+   snapshots them by PID and start stamp before it stops anything. A process
+   that later holds a snapshotted PID with another start stamp is not owned.
 
 This is the owner contract of the wrappers whose native agent runs only inside
 a runner-owned terminal: `claude-native`, `kiro-native` and
@@ -322,16 +328,24 @@ until that process has its own owner contract here.
 3. The host reads the owner record for the exact runner ID. A missing or
    invalid record refuses `ownership_unknown`. A record for another session,
    host or endpoint refuses `scope_mismatch`.
-4. If the recorded runner process is live, the host stops it: SIGTERM, a
-   bounded wait, then SIGKILL. If the process is still live, the host refuses
-   `process_pending`.
-5. The host ends each terminal tmux server that the runner claimed, and waits
-   for its pane process to exit.
-6. The host writes the receipt into the owner record and returns it.
+4. The host snapshots the pane process trees of the claimed tmux servers. It
+   adds the snapshot to the entries kept from an earlier incomplete stop, and
+   writes them into the owner record.
+5. If the recorded runner process is live, the host stops it. A runner that
+   the host still tracks goes through the same stop as `host.stop_runner`,
+   including the custody check and recorded grace of a durable owner. Other
+   runners get SIGTERM, a bounded wait, then SIGKILL. If the process is still
+   live, the host refuses `process_pending`.
+6. The host ends each terminal tmux server that the runner claimed.
+7. The host sends SIGTERM, then SIGKILL, to each snapshotted process that is
+   still running with its snapshotted start stamp. If one still runs, the
+   host keeps it in the owner record and returns `incomplete` with its PID.
+8. The host writes the receipt into the owner record and returns it.
 
-The result is `stopped` when step 4 or step 5 ended a live process. The result
-is `already_absent` when nothing was live. A repeated request returns the
-stored receipt and signals nothing.
+The result is `stopped` when step 5, 6 or 7 ended a live process. The result
+is `already_absent` when nothing was live. An `incomplete` result is not a
+receipt: the API server does not record an ended state for it. A repeated
+request returns the stored receipt and signals nothing.
 
 Only a missing process, or an exited process not yet reaped, proves the runner
 gone. If a live process holds the recorded PID with another start stamp, the
@@ -339,8 +353,8 @@ PID was reused or the clock moved. The host cannot tell these apart, so it
 refuses `record_mismatch` and signals nothing. A record from another PID
 namespace or boot refuses `unavailable_probe`.
 
-The operation signals only the recorded runner and the pane processes of
-terminals that runner claimed. It does not search for processes by name, and
+The operation signals only the recorded runner and the snapshotted pane
+process trees of terminals that runner claimed. It does not search for processes by name, and
 it does not restart the host or the API server.
 
 See [Stop Session Owner](../omnigent/server/API.md#stop-session-owner) for the

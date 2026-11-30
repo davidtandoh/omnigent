@@ -77,15 +77,17 @@ async def stop_session_owner(
 
     Refuses without contacting the host when the session has no host and
     runner binding of its own, or while its runner is still connected. A
-    result is recorded as the session's native-terminal ended state, unless
-    the runner already reported an earlier exit.
+    receipt is recorded as the session's native-terminal ended state, unless
+    the runner already reported an earlier exit. An ``incomplete`` answer is
+    not a receipt and records nothing.
 
     :param conv: The caller's owner-gated session row.
     :param owns_runner: Whether this session owns the runner it is bound to;
         a sub-agent on its parent's runner does not.
     :param conversation_store: Store that keeps the ended state.
     :param host_registry: Live host tunnels on this replica, if wired.
-    :returns: The host's receipt, or a named refusal.
+    :returns: The host's receipt, an ``incomplete`` result naming the owned
+        processes still running, or a named refusal.
     """
     if not conv.host_id or not conv.runner_id or not owns_runner:
         return _refused(conv, "ownership_unknown")
@@ -101,6 +103,19 @@ async def stop_session_owner(
     if answer.get("status") == "refused":
         reason = answer.get("reason")
         return _refused(conv, reason if isinstance(reason, str) and reason else "host_unavailable")
+    if answer.get("status") == "incomplete":
+        try:
+            incomplete = SessionOwnerStopResponse(
+                session_id=conv.id,
+                runner_id=conv.runner_id,
+                host_id=conv.host_id,
+                result="incomplete",
+                owner=answer.get("owner"),
+                surviving_pids=answer.get("surviving_pids"),
+            )
+        except ValueError:
+            return _refused(conv, "host_unavailable")
+        return incomplete if incomplete.surviving_pids else _refused(conv, "host_unavailable")
     try:
         receipt = SessionOwnerStopResponse(
             session_id=conv.id,
@@ -115,7 +130,7 @@ async def stop_session_owner(
         )
     except ValueError:
         return _refused(conv, "host_unavailable")
-    if receipt.ended_at is None:
+    if receipt.result == "incomplete" or receipt.ended_at is None:
         # A success that names no time is not a receipt.
         return _refused(conv, "host_unavailable")
     if conv.native_terminal_ended_at is None:

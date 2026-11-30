@@ -1818,14 +1818,38 @@ def test_stop_session_owner_frame_round_trip() -> None:
         HostStopSessionOwnerResultFrame(
             request_id="req_so_3", status="refused", reason="ownership_unknown"
         ),
+        HostStopSessionOwnerResultFrame(
+            request_id="req_so_4",
+            status="incomplete",
+            owner={"pid": 4242, "started_at": 1796030000.25, "pid_ns": "pid:[1]", "boot_id": "b"},
+            surviving_pids=[5151, 5152],
+        ),
     ],
-    ids=["stopped", "already-absent", "refused"],
+    ids=["stopped", "already-absent", "refused", "incomplete"],
 )
 def test_stop_session_owner_result_frame_round_trip(
     original: HostStopSessionOwnerResultFrame,
 ) -> None:
     """The receipt is the whole proof: no field may change on the wire."""
     assert decode_host_frame(encode_host_frame(original)) == original
+
+
+@pytest.mark.parametrize("surviving_pids", ["5151", [5151, "5152"], [True]])
+def test_stop_session_owner_result_rejects_malformed_surviving_pids(
+    surviving_pids: object,
+) -> None:
+    """A garbled survivor list must not read as a list of owned processes."""
+    payload = json.loads(
+        encode_host_frame(
+            HostStopSessionOwnerResultFrame(
+                request_id="req_so_5", status="incomplete", surviving_pids=[5151]
+            )
+        )
+    )
+    payload["surviving_pids"] = surviving_pids
+
+    with pytest.raises(ValueError, match="surviving_pids"):
+        decode_host_frame(json.dumps(payload))
 
 
 def test_host_advertises_stop_session_owner() -> None:

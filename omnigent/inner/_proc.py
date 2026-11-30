@@ -170,7 +170,7 @@ def remember_process_group(process: _ProcessLike) -> None:
             _owned_process_groups[process] = pgid
     except (ProcessLookupError, PermissionError, OSError, TypeError):
         return
-    identities = _snapshot_identities(pid)
+    identities = snapshot_identities(pid)
     if identities:
         with suppress(TypeError):
             _owned_process_identities[process] = identities
@@ -182,7 +182,7 @@ def refresh_process_tree(process: _ProcessLike | None) -> None:
         return
     pid = process.pid
     remembered = _remember_identities(process, {})
-    current = _snapshot_identities(pid)
+    current = snapshot_identities(pid)
     expected_root = remembered.get(pid)
     if expected_root is not None and current.get(pid) != expected_root:
         return
@@ -272,7 +272,7 @@ def _process_start_stamp(proc: psutil.Process) -> float:
     return proc.create_time()
 
 
-def _snapshot_identities(pid: int) -> dict[int, float]:
+def snapshot_identities(pid: int) -> dict[int, float]:
     """Snapshot a process tree using PID plus creation time identity."""
     identities: dict[int, float] = {}
     for proc in _walk_descendants(pid):
@@ -302,7 +302,7 @@ def _remember_identities(
         return dict(identities)
 
 
-def _signal_identities(identities: dict[int, float], *, force: bool) -> None:
+def signal_identities(identities: dict[int, float], *, force: bool) -> None:
     """Signal only PIDs whose current creation time matches the snapshot."""
     for pid, create_time in identities.items():
         if pid <= 1 or pid == os.getpid():
@@ -343,7 +343,7 @@ def _signal_tree_census(
 ) -> dict[int, float]:
     """Signal a bounded union of remembered and currently observable descendants."""
     remembered = _remember_identities(process, {}, remove=False)
-    current = _snapshot_identities(pid) if snapshot_root else {}
+    current = snapshot_identities(pid) if snapshot_root else {}
     expected_root = remembered.get(pid)
     if expected_root is not None and current.get(pid) != expected_root:
         # The direct child was already reaped and its PID was reused. Never
@@ -353,13 +353,13 @@ def _signal_tree_census(
     identities = _remember_identities(process, current, remove=remove)
     deadline = time.monotonic() + _CENSUS_MAX_SECONDS
     for _ in range(_CENSUS_MAX_ITERATIONS):
-        current = _snapshot_identities(pid) if snapshot_root else {}
+        current = snapshot_identities(pid) if snapshot_root else {}
         if expected_root is not None and current.get(pid) != expected_root:
             current = {}
             snapshot_root = False
         before = len(identities)
         identities.update(current)
-        _signal_identities(identities, force=force)
+        signal_identities(identities, force=force)
         if len(identities) == before or time.monotonic() >= deadline:
             break
         time.sleep(0.01)
@@ -394,7 +394,7 @@ def terminate_tree(process: _ProcessLike | None, *, grace: float = 0.0) -> None:
         return
     leader_live = process.returncode is None
     observed = _remember_identities(process, {})
-    current = _snapshot_identities(pid) if leader_live else {}
+    current = snapshot_identities(pid) if leader_live else {}
     if observed.get(pid) is not None and current.get(pid) != observed[pid]:
         current = {}
         leader_live = False
@@ -439,7 +439,7 @@ def kill_tree(process: _ProcessLike | None) -> None:
         return
     leader_live = process.returncode is None
     observed = _remember_identities(process, {})
-    current = _snapshot_identities(pid) if leader_live else {}
+    current = snapshot_identities(pid) if leader_live else {}
     if observed.get(pid) is not None and current.get(pid) != observed[pid]:
         current = {}
         leader_live = False

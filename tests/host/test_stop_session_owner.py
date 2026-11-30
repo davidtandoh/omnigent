@@ -156,6 +156,33 @@ async def test_tracked_live_runner_is_stopped(
     assert read_runner_owner(data_root, _RUNNER_ID).receipt is not None
 
 
+async def test_tracked_durable_runner_without_custody_proof_stays_tracked_and_running(
+    host: HostProcess,
+    data_root: Path,
+    tmp_path: Path,
+    fake_runner: subprocess.Popen[bytes],
+) -> None:
+    """A durable owner is stopped only through its verified custody record."""
+    _record_owner(data_root, fake_runner.pid)
+    handle = _RunnerHandle(
+        proc=fake_runner,
+        log_path=tmp_path / "runner.log",
+        session_id=_SESSION_ID,
+        durable=True,
+        create_time=process_create_time(fake_runner.pid),
+    )
+    host._runners[_RUNNER_ID] = handle
+
+    result = await host._handle_stop_session_owner(_stop_frame())
+
+    assert result.status == "refused", result
+    assert result.ended_at is None
+    assert fake_runner.poll() is None
+    assert host._runners.get(_RUNNER_ID) is handle
+    assert not handle.stop_requested
+    assert read_runner_owner(data_root, _RUNNER_ID).receipt is None
+
+
 async def test_exited_runner_is_already_absent_and_the_result_repeats(
     host: HostProcess, data_root: Path, fake_runner: subprocess.Popen[bytes]
 ) -> None:

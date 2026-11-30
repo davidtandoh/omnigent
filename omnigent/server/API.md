@@ -926,7 +926,8 @@ files, and the conversation row.
 POST /v1/sessions/{session_id}/stop-owner
 
 200 OK — the owner is stopped or proven absent; body below
-409 Conflict — refused; same body with `result: "refused"` and a `reason`
+409 Conflict — refused (`result: "refused"` and a `reason`), or
+               incomplete (`result: "incomplete"` and `surviving_pids`)
 404 Not Found — no session with that id
 403 Forbidden — caller is not the session owner
 ```
@@ -970,10 +971,16 @@ Fields:
     result is about.
 
   result (string, required)
-    `"stopped"`: the host ended a live runner or a live terminal that
-    the runner owned. `"already_absent"`: the host proved that every
-    owned process was already gone. `"refused"`: ownership could not be
-    established, and nothing was signalled.
+    `"stopped"`: the host ended a live owned process. `"already_absent"`:
+    the host proved that every owned process was already gone.
+    `"incomplete"`: an owned process was still running after the host
+    stopped it; this is not a proof, so retry. `"refused"`: ownership could
+    not be established, and nothing was signalled.
+
+    The owned processes are the runner process, each terminal tmux server
+    the runner claimed, and each pane process of those servers with all of
+    its descendants. The host snapshots the pane processes and descendants
+    by PID and start time before it stops anything.
 
   reason (string or null)
     Refusal category when `result` is `"refused"`: `ownership_unknown`,
@@ -985,7 +992,7 @@ Fields:
 
   ended_at (integer or null)
     Unix timestamp (seconds) at which the host proved absence. `null`
-    for a refusal.
+    for a refusal or an incomplete result.
 
   runner (string or null)
     `"stopped"` or `"absent"` for the runner process itself.
@@ -998,12 +1005,21 @@ Fields:
     The runner process the host verified: `pid`, `started_at`, `pid_ns`
     and `boot_id`.
 
+  surviving_pids (array of integers or null)
+    Owned processes still running when `result` is `"incomplete"`. `null`
+    otherwise.
+
 A `stopped` or `already_absent` result is durable. The host keeps it with
 the owner record, so a repeated request returns the same result and signals
 nothing. The server also records it on the session: `native_terminal_state`
 becomes `"ended"`, and `native_terminal_ended_at` becomes `ended_at` unless
 the runner already reported an earlier exit. A `status` that still reads
 `"running"` becomes `"idle"`, because no runner is left to end that turn.
+
+An `incomplete` result is not durable and is not recorded on the session.
+The host keeps the snapshot entries that are not yet proven gone with the
+owner record. A repeated request checks those entries again, including a
+descendant that a new parent process adopted, before it returns a receipt.
 
 ### Bind Session Runner
 

@@ -1,14 +1,14 @@
 """Owner record of the runner a host launched for a session, and its exact end.
 
 The host writes one record per runner it launches. With that record the host
-can, even after its own restart, identify the exact runner process and the
-terminal tmux servers that runner claimed, stop them or prove them absent, and
-keep the result. Without a valid record the host refuses.
+can, even after its own restart, identify the exact runner process, the
+terminal tmux servers that runner claimed and the process tree of each of
+their panes, stop them or prove them absent, and keep the result. Without a
+valid record the host refuses.
 """
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import logging
 import os
@@ -17,7 +17,6 @@ import stat
 import subprocess
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -25,7 +24,7 @@ import psutil
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent._platform import IS_POSIX
-from omnigent.inner._proc import process_create_time
+from omnigent.inner._proc import process_create_time, signal_identities, snapshot_identities
 from omnigent.inner.terminal import kill_terminal_server, terminal_instance_dirs
 from omnigent.native.owner_claim import (
     ProcessIdentity,
@@ -36,7 +35,8 @@ from omnigent.native.owner_claim import (
 from omnigent.native.state_files import read_regular_file, write_state_file
 
 # Wrappers whose native agent runs only inside a runner-owned terminal. Their
-# owned native processes are the runner and the tmux servers it claimed. Codex
+# owned native processes are the runner, the tmux servers it claimed and the
+# process trees of those servers' panes. Codex
 # and OpenCode also keep an app-server outside any terminal, so they stay out
 # until that process has its own owner contract here.
 TERMINAL_OWNED_HARNESSES: frozenset[str] = frozenset(
@@ -51,8 +51,6 @@ _POLL_INTERVAL_S = 0.05
 # A record older than this is dropped once its runner is ended or gone.
 _RECORD_RETENTION_S = 30 * 24 * 3600.0
 _TMUX_TIMEOUT_S = 10.0
-# How long a pane process may take to exit once its tmux server is killed.
-_PANE_EXIT_GRACE_S = 5.0
 
 _logger = logging.getLogger(__name__)
 
@@ -61,6 +59,26 @@ StopRunner = Callable[[psutil.Process], None]
 
 class RunnerOwnerError(ValueError):
     """A named refusal; the message is the refusal category."""
+
+
+class OwnedProcess(BaseModel):
+    """One owned process by PID and the start stamp from ``process_create_time``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    pid: int
+    start_stamp: float
+
+
+class OwnerStopIncomplete(Exception):
+    """Owned processes outlived their stop, so no receipt was written.
+
+    :param surviving: The owned processes still running or unverifiable.
+    """
+
+    def __init__(self, surviving: list[OwnedProcess]) -> None:
+        self.surviving_pids = sorted(process.pid for process in surviving)
+        super().__init__(f"owned processes still running: {self.surviving_pids}")
 
 
 class OwnerEndReceipt(BaseModel):
@@ -99,6 +117,8 @@ class RunnerOwnerRecord(BaseModel):
     # offers one, so a stepped wall clock does not change it.
     owner_start_stamp: float
     launched_at: int
+    # Owned processes a stop snapshotted but has not yet proven absent.
+    unverified: list[OwnedProcess] = Field(default_factory=list)
     receipt: OwnerEndReceipt | None = None
 
 
@@ -265,20 +285,8 @@ def stop_exact_process(process: psutil.Process) -> None:
             return
 
 
-@dataclass(frozen=True)
-class OwnedTerminalsEnded:
-    """Terminal instances ended for one exited owner process.
-
-    :param stopped: Instances whose tmux server or pane process was still live.
-    :param absent: Instances that had no live server left.
-    """
-
-    stopped: int
-    absent: int
-
-
-def _pane_processes(socket_path: Path) -> list[psutil.Process]:
-    """Return the pane processes of the tmux server on *socket_path*, if any."""
+def _pane_pids(socket_path: Path) -> list[int]:
+    """Return the pane process ids of the tmux server on *socket_path*, if any."""
     try:
         result = subprocess.run(
             ["tmux", "-S", str(socket_path), "list-panes", "-a", "-F", "#{pane_pid}"],
@@ -288,58 +296,102 @@ def _pane_processes(socket_path: Path) -> list[psutil.Process]:
         )
     except (OSError, subprocess.TimeoutExpired):
         return []
-    processes = []
-    for line in result.stdout.decode(errors="replace").split() if result.returncode == 0 else []:
-        with contextlib.suppress(ValueError, psutil.Error):
-            processes.append(psutil.Process(int(line)))
-    return processes
+    if result.returncode != 0:
+        return []
+    return [int(line) for line in result.stdout.decode(errors="replace").split() if line.isdigit()]
 
 
-def end_terminals_of_gone_owner(owner: ProcessIdentity) -> OwnedTerminalsEnded:
-    """
-    End every terminal tmux server that one exited owner process claimed.
-
-    The caller has proven that no live process holds the owner's PID. Every
-    claim naming that PID in this boot and PID namespace then has a dead
-    owner, which is the condition the orphan sweep also acts on.
-
-    :param owner: Identity of the exited owner, e.g. a stopped runner.
-    :returns: Counts of the instances ended.
-    :raises RuntimeError: When a server or pane process could not be
-        confirmed gone. Its instance directory is kept.
-    """
-    stopped = absent = 0
+def _claimed_terminals(owner: ProcessIdentity) -> list[Path]:
+    """Return the terminal instance directories claimed by *owner*."""
+    claimed = []
     for entry in terminal_instance_dirs():
         claim = read_owner_claim(entry)
-        if claim is None or (claim.pid, claim.pid_ns, claim.boot_id) != (
+        if claim is not None and (claim.pid, claim.pid_ns, claim.boot_id) == (
             owner.pid,
             owner.pid_ns,
             owner.boot_id,
         ):
+            claimed.append(entry)
+    return claimed
+
+
+def _pane_trees(terminal: Path) -> dict[int, float]:
+    """Snapshot every pane process of *terminal* and all their descendants."""
+    socket_path = terminal / "tmux.sock"
+    identities: dict[int, float] = {}
+    for pane_pid in _pane_pids(socket_path) if socket_path.exists() else []:
+        identities.update(snapshot_identities(pane_pid))
+    return identities
+
+
+def _surviving(owned: dict[int, float]) -> dict[int, float]:
+    """Return the owned processes not proven gone.
+
+    A missing PID, an unreaped exit, or a PID now held by a process with
+    another start stamp proves an owned process gone. A process that cannot
+    be inspected is not proven gone.
+    """
+    surviving: dict[int, float] = {}
+    for pid, start_stamp in owned.items():
+        try:
+            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                continue
+        except psutil.NoSuchProcess:
             continue
-        socket_path = entry / "tmux.sock"
-        panes = _pane_processes(socket_path) if socket_path.exists() else []
-        killed = kill_terminal_server(socket_path)
+        except psutil.Error:
+            surviving[pid] = start_stamp
+            continue
+        stamp = process_create_time(pid)
+        if stamp == start_stamp or (stamp is None and psutil.pid_exists(pid)):
+            surviving[pid] = start_stamp
+    return surviving
+
+
+def _wait_owned_gone(owned: dict[int, float], timeout_s: float) -> dict[int, float]:
+    """Wait until every owned process is gone; return those still running."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        surviving = _surviving(owned)
+        if not surviving or time.monotonic() >= deadline:
+            return surviving
+        time.sleep(_POLL_INTERVAL_S)
+
+
+def _end_owned_processes(owned: dict[int, float]) -> dict[int, float]:
+    """Terminate, then kill, the owned processes still running; return survivors.
+
+    Only a process whose current start stamp matches its snapshot is signalled.
+    """
+    surviving = _surviving(owned)
+    for force, grace_s in ((False, _STOP_GRACE_S), (True, _KILL_GRACE_S)):
+        if not surviving:
+            break
+        signal_identities(surviving, force=force)
+        surviving = _wait_owned_gone(surviving, grace_s)
+    return surviving
+
+
+def _end_terminal_servers(terminals: list[Path], pane_trees: dict[Path, dict[int, float]]) -> int:
+    """Kill each claimed tmux server and drop its instance directory.
+
+    :returns: How many claimed terminals had a live server or pane process.
+    :raises RuntimeError: When a server could not be confirmed gone. Its
+        instance directory is kept.
+    """
+    live = 0
+    for entry in terminals:
+        killed = kill_terminal_server(entry / "tmux.sock")
         if killed is None:
             raise RuntimeError(f"terminal server {entry.name} could not be ended")
-        _, alive = psutil.wait_procs(panes, timeout=_PANE_EXIT_GRACE_S)
-        for process in alive:
-            with contextlib.suppress(psutil.NoSuchProcess):
-                process.kill()
-        if alive and psutil.wait_procs(alive, timeout=_PANE_EXIT_GRACE_S)[1]:
-            raise RuntimeError(f"terminal pane process of {entry.name} is still running")
         shutil.rmtree(entry, ignore_errors=True)
         _logger.warning(
-            "ended terminal instance dir %s of exited owner pid %s (tmux server %s)",
+            "ended terminal instance dir %s of runner owner (tmux server %s)",
             entry.name,
-            owner.pid,
             "killed" if killed else "already gone",
         )
-        if killed or panes:
-            stopped += 1
-        else:
-            absent += 1
-    return OwnedTerminalsEnded(stopped=stopped, absent=absent)
+        if killed or pane_trees[entry]:
+            live += 1
+    return live
 
 
 def end_runner_owner(
@@ -350,9 +402,13 @@ def end_runner_owner(
 ) -> OwnerEndReceipt:
     """Stop, or prove absent, every native process *record* owns.
 
-    The owned processes are the recorded runner and the terminal tmux servers
-    that runner claimed. A stored receipt is returned unchanged, so a repeated
-    request signals nothing.
+    The owned processes are the recorded runner, the terminal tmux servers
+    that runner claimed, and every pane process of those servers with all of
+    its descendants, snapshotted by PID and start stamp before anything is
+    stopped. The snapshot is kept in the record until each of its processes is
+    proven gone, so a reparented descendant is still checked on a repeated
+    request. A stored receipt is returned unchanged, so a repeated request
+    signals nothing.
 
     :param base: The host's data directory.
     :param record: A record already checked against the caller's exact scope.
@@ -362,36 +418,58 @@ def end_runner_owner(
     :raises RunnerOwnerError: ``unsupported_harness``, ``unavailable_probe``,
         ``record_mismatch`` or ``process_pending``. No receipt is written on
         a refusal.
+    :raises OwnerStopIncomplete: When a snapshotted process outlived its stop.
+        No receipt is written.
     """
     if record.receipt is not None:
         return record.receipt
     if record.harness not in TERMINAL_OWNED_HARNESSES:
         raise RunnerOwnerError("unsupported_harness")
-    runner: Literal["stopped", "absent"] = "absent"
     process = _live_owner(record)
+    directory = _records_dir(base)
+    terminals = _claimed_terminals(record.owner)
+    pane_trees = {entry: _pane_trees(entry) for entry in terminals}
+    owned = {entry.pid: entry.start_stamp for entry in record.unverified}
+    for tree in pane_trees.values():
+        owned.update(tree)
+    record = record.model_copy(update={"unverified": _owned_list(owned)})
+    _store(directory, record)
+    runner: Literal["stopped", "absent"] = "absent"
     if process is not None:
         stop_runner(process)
         if _live_owner(record) is not None:
             raise RunnerOwnerError("process_pending")
         runner = "stopped"
     try:
-        terminals = end_terminals_of_gone_owner(record.owner)
+        terminals_stopped = _end_terminal_servers(terminals, pane_trees)
     except RuntimeError as exc:
         raise RunnerOwnerError("process_pending") from exc
+    processes_live = bool(_surviving(owned))
+    surviving = _end_owned_processes(owned)
+    if surviving:
+        _store(directory, record.model_copy(update={"unverified": _owned_list(surviving)}))
+        raise OwnerStopIncomplete(_owned_list(surviving))
+    stopped = runner == "stopped" or terminals_stopped or processes_live
     receipt = OwnerEndReceipt(
-        result="stopped" if runner == "stopped" or terminals.stopped else "already_absent",
+        result="stopped" if stopped else "already_absent",
         ended_at=int(time.time()),
         runner=runner,
-        terminals_stopped=terminals.stopped,
-        terminals_absent=terminals.absent,
+        terminals_stopped=terminals_stopped,
+        terminals_absent=len(terminals) - terminals_stopped,
     )
-    _store(_records_dir(base), record.model_copy(update={"receipt": receipt}))
+    _store(directory, record.model_copy(update={"unverified": [], "receipt": receipt}))
     return receipt
+
+
+def _owned_list(owned: dict[int, float]) -> list[OwnedProcess]:
+    return [OwnedProcess(pid=pid, start_stamp=stamp) for pid, stamp in sorted(owned.items())]
 
 
 __all__ = [
     "TERMINAL_OWNED_HARNESSES",
+    "OwnedProcess",
     "OwnerEndReceipt",
+    "OwnerStopIncomplete",
     "RunnerOwnerError",
     "RunnerOwnerRecord",
     "StopRunner",

@@ -883,7 +883,8 @@ class SessionOwnerStopResponse(BaseModel):
     :param host_id: The host that owns that runner, if any.
     :param result: ``"stopped"`` when a live owned process was ended,
         ``"already_absent"`` when every owned process was already gone,
-        ``"refused"`` when ownership could not be established.
+        ``"incomplete"`` when an owned process outlived the stop (not a
+        proof; retry), ``"refused"`` when ownership could not be established.
     :param reason: Refusal category, e.g. ``"ownership_unknown"``; ``None``
         unless ``result`` is ``"refused"``.
     :param ended_at: Unix seconds at which the host proved absence.
@@ -892,19 +893,22 @@ class SessionOwnerStopResponse(BaseModel):
     :param terminals_absent: Runner-claimed terminals with no live server.
     :param owner: Exact runner process identity the host verified:
         ``pid``, ``started_at``, ``pid_ns`` and ``boot_id``.
+    :param surviving_pids: Owned processes still running; set only when
+        ``result`` is ``"incomplete"``.
     """
 
     schema_version: Literal[1] = 1
     session_id: str
     runner_id: str | None = None
     host_id: str | None = None
-    result: Literal["stopped", "already_absent", "refused"]
+    result: Literal["stopped", "already_absent", "incomplete", "refused"]
     reason: str | None = None
     ended_at: int | None = None
     runner: Literal["stopped", "absent"] | None = None
     terminals_stopped: int | None = None
     terminals_absent: int | None = None
     owner: dict[str, Any] | None = None
+    surviving_pids: list[int] | None = None
 
 
 class ConversationDeleted(BaseModel):

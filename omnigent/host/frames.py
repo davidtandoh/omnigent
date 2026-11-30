@@ -643,7 +643,8 @@ class HostStopSessionOwnerResultFrame:
 
     :param request_id: Correlates to the :class:`HostStopSessionOwnerFrame`.
     :param status: ``"stopped"`` when a live owned process was ended,
-        ``"already_absent"`` when every owned process was already gone, or
+        ``"already_absent"`` when every owned process was already gone,
+        ``"incomplete"`` when an owned process outlived the stop, or
         ``"refused"`` when ownership could not be established.
     :param reason: Refusal category, e.g. ``"ownership_unknown"``; ``None``
         unless ``status`` is ``"refused"``.
@@ -653,6 +654,8 @@ class HostStopSessionOwnerResultFrame:
     :param terminals_absent: Claimed terminal directories with no live server.
     :param owner: Exact identity of the runner process: ``pid``, ``started_at``,
         ``pid_ns`` and ``boot_id``.
+    :param surviving_pids: Owned processes still running; set only when
+        ``status`` is ``"incomplete"``.
     """
 
     request_id: str
@@ -663,6 +666,7 @@ class HostStopSessionOwnerResultFrame:
     terminals_stopped: int | None = None
     terminals_absent: int | None = None
     owner: dict[str, object] | None = None
+    surviving_pids: list[int] | None = None
 
 
 @dataclass
@@ -2047,6 +2051,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "terminals_stopped": frame.terminals_stopped,
                 "terminals_absent": frame.terminals_absent,
                 "owner": frame.owner,
+                "surviving_pids": frame.surviving_pids,
             }
         )
     if isinstance(frame, HostStatFrame):
@@ -3362,6 +3367,12 @@ def _decode_stop_session_owner_result(msg: _JsonObject) -> HostStopSessionOwnerR
     owner = msg.get("owner")
     if owner is not None and not isinstance(owner, dict):
         raise ValueError("stop_session_owner_result owner must be an object")
+    surviving_pids = msg.get("surviving_pids")
+    if surviving_pids is not None and (
+        not isinstance(surviving_pids, list)
+        or not all(isinstance(pid, int) and not isinstance(pid, bool) for pid in surviving_pids)
+    ):
+        raise ValueError("stop_session_owner_result surviving_pids must be a list of integers")
     return HostStopSessionOwnerResultFrame(
         request_id=_required_str(msg, "request_id"),
         status=_required_str(msg, "status"),
@@ -3371,6 +3382,7 @@ def _decode_stop_session_owner_result(msg: _JsonObject) -> HostStopSessionOwnerR
         terminals_stopped=_optional_nullable_int(msg, "terminals_stopped"),
         terminals_absent=_optional_nullable_int(msg, "terminals_absent"),
         owner=owner,
+        surviving_pids=surviving_pids,
     )
 
 

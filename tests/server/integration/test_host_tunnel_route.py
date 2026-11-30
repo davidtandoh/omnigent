@@ -1241,6 +1241,7 @@ async def test_host_tunnel_routes_owner_stop_result_and_fails_it_on_disconnect(
         "terminals_stopped": 0,
         "terminals_absent": 1,
         "owner": owner,
+        "surviving_pids": None,
     }
 
     await comm.send_input({"type": "websocket.disconnect", "code": 1000})

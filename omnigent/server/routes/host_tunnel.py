@@ -983,6 +983,7 @@ async def _receive_loop(
                         "terminals_stopped": frame.terminals_stopped,
                         "terminals_absent": frame.terminals_absent,
                         "owner": frame.owner,
+                        "surviving_pids": frame.surviving_pids,
                     }
                 )
             continue

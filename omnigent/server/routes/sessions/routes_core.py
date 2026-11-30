@@ -5699,8 +5699,9 @@ def register_core_routes(
 
         :param request: The incoming FastAPI request (for auth).
         :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
-        :returns: 200 with the durable receipt, or 409 with a named refusal;
-            both bodies are a :class:`SessionOwnerStopResponse`.
+        :returns: 200 with the durable receipt, or 409 with a named refusal
+            or an ``incomplete`` result naming the owned processes still
+            running; each body is a :class:`SessionOwnerStopResponse`.
         :raises OmnigentError: 403/404 unless the caller owns the session.
         """
         user_id = _get_user_id(request, auth_provider)
@@ -5716,7 +5717,8 @@ def register_core_routes(
             conversation_store=conversation_store,
             host_registry=getattr(request.app.state, "host_registry", None),
         )
-        if result.result != "refused":
+        proven = result.result in ("stopped", "already_absent")
+        if proven:
             # No runner is left to end a turn that still reads running.
             await asyncio.to_thread(
                 reconcile_orphaned_running_status,
@@ -5725,7 +5727,7 @@ def register_core_routes(
                 int(time.time()) - RUNNER_LIVENESS_TTL_S,
             )
         return JSONResponse(
-            status_code=409 if result.result == "refused" else 200,
+            status_code=200 if proven else 409,
             content=result.model_dump(mode="json"),
         )
 

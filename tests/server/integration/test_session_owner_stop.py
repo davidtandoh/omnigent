@@ -145,6 +145,7 @@ async def test_host_result_is_returned_and_recorded_on_the_session(
         "terminals_stopped": terminals_stopped,
         "terminals_absent": 2,
         "owner": _OWNER,
+        "surviving_pids": None,
     }
     snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
     assert snapshot["native_terminal_state"] == "ended"
@@ -235,6 +236,43 @@ async def test_host_refusal_is_a_conflict_and_records_nothing(
     assert body["ended_at"] is None
     snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
     assert snapshot["native_terminal_state"] is None
+
+
+async def test_incomplete_host_result_is_a_conflict_and_settles_nothing(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """An owned process that outlived the stop leaves no proof to record."""
+    conn = _register_host(app, db_uri)
+    session_id = await _bound_session(client, db_uri)
+    SqlAlchemyConversationStore(db_uri).set_session_live_status(session_id, "running")
+
+    response = await _stop_with_host_answer(
+        client,
+        conn,
+        session_id,
+        {
+            "status": "incomplete",
+            "reason": None,
+            "ended_at": None,
+            "runner": None,
+            "terminals_stopped": None,
+            "terminals_absent": None,
+            "owner": _OWNER,
+            "surviving_pids": [5151],
+        },
+    )
+
+    assert response.status_code == 409, response.text
+    body = response.json()
+    assert (body["result"], body["surviving_pids"], body["ended_at"]) == (
+        "incomplete",
+        [5151],
+        None,
+    )
+    snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
+    assert snapshot["native_terminal_state"] is None
+    assert snapshot["native_terminal_ended_at"] is None
+    assert snapshot["status"] == "running"
 
 
 async def test_a_malformed_host_result_is_refused(
