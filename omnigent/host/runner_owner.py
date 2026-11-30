@@ -432,7 +432,8 @@ def end_runner_owner(
     :raises RunnerOwnerError: ``unsupported_harness``, ``unavailable_probe``,
         ``record_mismatch`` or ``process_pending``, the last also when a
         claimed server's panes cannot be listed. No receipt is written on a
-        refusal, and nothing is signalled before the panes are listed.
+        refusal. Nothing is signalled before the panes are listed, but
+        ``process_pending`` can follow a partial stop.
     :raises OwnerStopIncomplete: When a snapshotted process outlived its stop.
         No receipt is written.
     """

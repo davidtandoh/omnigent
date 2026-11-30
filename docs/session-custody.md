@@ -338,7 +338,9 @@ until that process has its own owner contract here.
    including the custody check and recorded grace of a durable owner. Other
    runners get SIGTERM, a bounded wait, then SIGKILL. If the process is still
    live, the host refuses `process_pending`.
-6. The host ends each terminal tmux server that the runner claimed.
+6. The host ends each terminal tmux server that the runner claimed. If a
+   server cannot be ended, the host refuses `process_pending`. Servers ended
+   before it stay ended.
 7. The host sends SIGTERM, then SIGKILL, to each snapshotted process that is
    still running with its snapshotted start stamp. If one still runs, the
    host keeps it in the owner record and returns `incomplete` with its PID.
@@ -355,9 +357,15 @@ PID was reused or the clock moved. The host cannot tell these apart, so it
 refuses `record_mismatch` and signals nothing. A record from another PID
 namespace or boot refuses `unavailable_probe`.
 
+A refusal before step 5 signals nothing. A `process_pending` or
+`unavailable_probe` refusal at step 5 or later can follow a partial stop: the
+host may already have signalled the runner or ended some terminals. Retry
+it. The owner record keeps the snapshot, so a retry checks every owned
+process again.
+
 The operation signals only the recorded runner and the snapshotted pane
-process trees of terminals that runner claimed. It does not search for processes by name, and
-it does not restart the host or the API server.
+process trees of terminals that runner claimed. It does not search for
+processes by name, and it does not restart the host or the API server.
 
 See [Stop Session Owner](../omnigent/server/API.md#stop-session-owner) for the
 request and the response fields.

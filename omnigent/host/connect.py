@@ -2981,8 +2981,9 @@ class HostProcess:
         """Stop, or prove absent, the runner this host recorded for one session.
 
         The owner record is the only authority. A missing record, another
-        session, host or server, or an unverifiable process each refuse, and
-        a refusal signals nothing.
+        session, host or server, or an unverifiable process each refuse
+        before any signal. ``process_pending`` and ``unavailable_probe`` can
+        also follow a partial stop.
 
         :param frame: The request, naming the exact session and runner.
         :returns: The durable receipt, a named refusal, or ``incomplete`` with

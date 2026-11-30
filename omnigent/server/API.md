@@ -974,8 +974,8 @@ Fields:
     `"stopped"`: the host ended a live owned process. `"already_absent"`:
     the host proved that every owned process was already gone.
     `"incomplete"`: an owned process was still running after the host
-    stopped it; this is not a proof, so retry. `"refused"`: ownership could
-    not be established, and nothing was signalled.
+    stopped it; this is not a proof, so retry. `"refused"`: the host did not
+    establish ownership, or could not finish the stop; see `reason`.
 
     The owned processes are the runner process, each terminal tmux server
     the runner claimed, and each pane process of those servers with all of
@@ -989,6 +989,14 @@ Fields:
     `process_pending` or `owner_busy`. `host_unavailable` also covers a
     host that is offline, too old to answer, or did not answer in time;
     retry it. `null` otherwise.
+
+    A refusal before any signal leaves every process as it was. These are
+    `ownership_unknown`, `runner_connected`, `scope_mismatch`,
+    `unsupported_harness`, `record_mismatch`, `owner_busy`, and
+    `host_unavailable` when the host never received the request.
+    `process_pending` and `unavailable_probe` can also follow a partial
+    stop: the host may already have signalled the runner or ended some
+    terminals. Retry them; a retry checks every owned process again.
 
   ended_at (integer or null)
     Unix timestamp (seconds) at which the host proved absence. `null`
