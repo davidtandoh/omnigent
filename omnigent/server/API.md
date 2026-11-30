@@ -1036,6 +1036,9 @@ Fields:
     `process_pending` and `unavailable_probe` can also follow a partial
     stop: the host may already have signalled the runner or ended some
     terminals. Retry them; a retry checks every owned process again.
+    For a connected `codex-native` session, the server sends the runner
+    the `stop_session` event before it asks the host, so a host refusal
+    can follow that session stop.
 
   ended_at (integer or null)
     Unix timestamp (seconds) at which the host proved absence. `null`
