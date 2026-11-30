@@ -215,6 +215,28 @@ async def test_a_replacement_terminal_keeps_the_session_live(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
+async def test_a_transferred_terminal_makes_its_new_session_live(tmp_path: Path) -> None:
+    """
+    A native ``/clear`` moves the live terminal to a successor session.
+
+    The native process still runs, so the source session is not ended, and the
+    successor reads live even if it had recorded an earlier end.
+    """
+    observed = _Observed(tmp_path, "claude")
+    await observed.observe(CLAUDE_NATIVE_TERMINAL_ROLE)
+
+    moved = await observed.registry.transfer_terminal(
+        _SESSION_ID, "conv_successor", observed.terminal_id
+    )
+
+    assert moved is not None
+    assert [(state.session_id, state.state) for state in observed.states] == [
+        (_SESSION_ID, "live"),
+        ("conv_successor", "live"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_auxiliary_terminal_never_records_a_native_state(tmp_path: Path) -> None:
     """Codex's TUI is auxiliary: its app-server owns the session, not the terminal."""
     observed = _Observed(tmp_path, "codex")

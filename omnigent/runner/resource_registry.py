@@ -2874,6 +2874,9 @@ class SessionResourceRegistry:
             ):
                 # The pane's background shells now belong to the target, which reports its own.
                 self._session_background_publisher(source_session_id, False)
+            if lifecycle == TerminalLifecycle.REQUIRED:
+                # The native process still runs, now for the target session.
+                self._publish_required_terminal_state(target_session_id, "live")
             try:
                 await entry.instance.set_conversation_link(
                     self._terminal_registry.conversation_link_for_id(target_session_id)
