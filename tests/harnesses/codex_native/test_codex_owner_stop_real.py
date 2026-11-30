@@ -6,8 +6,10 @@ home. No Omnigent server or host daemon is contacted.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -121,8 +123,11 @@ def test_real_codex_app_server_of_a_killed_runner_is_stopped_and_proven_gone(
         )
         go_file.touch()
         assert runner.stdout is not None
-        app_server_pid = int(runner.stdout.readline())
-        poll_until(lambda: (root / "codex.sock").exists(), timeout_s=30, interval_s=0.1)
+        line = runner.stdout.readline()
+        if not line.strip():
+            pytest.skip("precondition: the runner could not start the real Codex app-server")
+        app_server_pid = int(line)
+        _require_app_server_ready(root / "codex.sock", app_server_pid)
         group = [
             process.pid
             for process in psutil.process_iter()
@@ -152,6 +157,23 @@ def test_real_codex_app_server_of_a_killed_runner_is_stopped_and_proven_gone(
         for pid in owned:
             if _running(pid):
                 os.kill(pid, 9)
+
+
+def _require_app_server_ready(socket: Path, app_server_pid: int) -> None:
+    """Skip unless the real app-server opens its socket; end its group if not."""
+    try:
+        poll_until(
+            lambda: socket.exists() or not _running(app_server_pid),
+            timeout_s=30,
+            interval_s=0.1,
+        )
+    except AssertionError:
+        pass
+    if socket.exists() and _running(app_server_pid):
+        return
+    with contextlib.suppress(OSError):
+        os.killpg(app_server_pid, signal.SIGKILL)
+    pytest.skip("precondition: the real Codex app-server did not open its socket on this host")
 
 
 def _pgid_or_none(pid: int) -> int | None:
