@@ -30,6 +30,7 @@ from omnigent.host.runner_owner import (
 from omnigent.inner import _proc
 from omnigent.inner._proc import process_create_time
 from omnigent.native import owner_claim
+from tests._helpers.polling import poll_until
 
 _SESSION_ID = "conv_stop_proof"
 _RUNNER_ID = "runner_token_0123456789abcdef0123456789abcdef"
@@ -663,6 +664,8 @@ def _tmux_ending_tree(
         os.kill(child, 9)
         pane.kill()
         pane.wait(timeout=5)
+        # SIGKILL delivery is asynchronous; the sweep checks right after the kill.
+        poll_until(lambda: _exited(child), timeout_s=5, interval_s=0.01)
         return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
 
     return run
