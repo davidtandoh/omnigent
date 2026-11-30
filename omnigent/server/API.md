@@ -920,6 +920,91 @@ files, and the conversation row.
     failure is still logged and does not block the delete. See
     `designs/SESSION_GIT_WORKTREE.md`.
 
+### Stop Session Owner
+
+```
+POST /v1/sessions/{session_id}/stop-owner
+
+200 OK — the owner is stopped or proven absent; body below
+409 Conflict — refused; same body with `result: "refused"` and a `reason`
+404 Not Found — no session with that id
+403 Forbidden — caller is not the session owner
+```
+
+Stops, or proves absent, the runner of a **disconnected** session and the
+native processes that runner owns. The request has no body. The host that
+launched the runner does the work from its own owner record, and refuses when
+it cannot establish ownership. The operation never searches for processes by
+name and never restarts a shared service. See
+[session custody](../../docs/session-custody.md#stop-a-disconnected-sessions-owner)
+for the owner contract and the procedure.
+
+Stop a session whose runner is still connected with the `stop_session` event
+instead; this endpoint refuses it with `runner_connected`.
+
+```json
+{
+  "schema_version": 1,
+  "session_id": "conv_abc123",
+  "runner_id": "runner_token_abc123",
+  "host_id": "host_abc123",
+  "result": "already_absent",
+  "reason": null,
+  "ended_at": 1796030868,
+  "runner": "absent",
+  "terminals_stopped": 0,
+  "terminals_absent": 1,
+  "owner": {"pid": 4242, "started_at": 1796030000.25,
+            "pid_ns": "pid:[4026531836]", "boot_id": "0b1c..."}
+}
+```
+
+Fields:
+
+  schema_version (integer, required)
+    Always `1`. Reject other values.
+
+  session_id, runner_id, host_id (string; the last two can be null)
+    The session, the runner bound to it, and the host that owns that
+    runner. Together with `owner` they identify the exact owner the
+    result is about.
+
+  result (string, required)
+    `"stopped"`: the host ended a live runner or a live terminal that
+    the runner owned. `"already_absent"`: the host proved that every
+    owned process was already gone. `"refused"`: ownership could not be
+    established, and nothing was signalled.
+
+  reason (string or null)
+    Refusal category when `result` is `"refused"`: `ownership_unknown`,
+    `runner_connected`, `host_unavailable`, `scope_mismatch`,
+    `unsupported_harness`, `record_mismatch`, `unavailable_probe`,
+    `process_pending` or `owner_busy`. `host_unavailable` also covers a
+    host that is offline, too old to answer, or did not answer in time;
+    retry it. `null` otherwise.
+
+  ended_at (integer or null)
+    Unix timestamp (seconds) at which the host proved absence. `null`
+    for a refusal.
+
+  runner (string or null)
+    `"stopped"` or `"absent"` for the runner process itself.
+
+  terminals_stopped, terminals_absent (integer or null)
+    Terminals the runner owned: the number the host ended, and the
+    number that had no live server left.
+
+  owner (object or null)
+    The runner process the host verified: `pid`, `started_at`, `pid_ns`
+    and `boot_id`.
+
+A `stopped` or `already_absent` result is durable. The host keeps it with
+the owner record, so a repeated request returns the same result and signals
+nothing. The server also records it on the session: `native_terminal_state`
+becomes `"ended"`, and `native_terminal_ended_at` becomes `ended_at` unless
+the runner already reported an earlier exit. A `status` that still reads
+`"running"` becomes `"idle"`, because no runner is left to end that turn.
+
 ### Bind Session Runner
 
 ```

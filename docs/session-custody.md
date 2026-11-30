@@ -265,6 +265,87 @@ the original refusal limit. HTTP 401/403 remain explicit authentication denial;
 the launch receipt reports `auth_denied`. A network outage is not authorization
 to discard or replace credentials.
 
+## Stop a disconnected session's owner
+
+A session can lose its runner connection while its native process still runs.
+The session snapshot cannot prove that the native process ended. This operation
+gives a caller that proof, or a named refusal.
+
+```text
+Caller → POST /v1/sessions/{id}/stop-owner → API server
+                                               │ host.stop_session_owner
+                                               ▼
+                                   host that launched the runner
+                                     ├─ owner record (runner-owners/)
+                                     ├─ exact runner process
+                                     └─ tmux servers the runner claimed
+```
+
+The host that launched the runner is the only authority. The API server only
+routes the request and stores the result.
+
+### Owner record
+
+When a host launches a runner for a session, the host writes one owner record
+under `<data>/runner-owners/`. The record holds:
+
+- the session ID, runner ID, host ID and server endpoint;
+- the harness;
+- the runner process identity: PID, start time, PID namespace and boot ID;
+- a start stamp that a stepped wall clock does not change, where the platform
+  offers one.
+
+The record survives a host restart. A session launched by a host build that
+does not write this record has no record, and the operation refuses.
+
+### What the host stops or proves absent
+
+The receipt covers two things:
+
+1. The runner process that the record names.
+2. Every terminal tmux server whose owner claim names that runner process, and
+   the pane process inside it. Each terminal directory already carries this
+   claim (`owner.pid`); the orphan sweep uses the same claim.
+
+This is the owner contract of the wrappers whose native agent runs only inside
+a runner-owned terminal: `claude-native`, `kiro-native` and
+`antigravity-native`. Codex and OpenCode also keep an app-server outside any
+terminal. The operation refuses those harnesses with `unsupported_harness`
+until that process has its own owner contract here.
+
+### Procedure
+
+1. The API server refuses `ownership_unknown` when the session has no host and
+   runner binding of its own. A sub-agent on its parent's runner has none.
+2. The API server refuses `runner_connected` while the runner connection is
+   live. Stop a live session with the `stop_session` event.
+3. The host reads the owner record for the exact runner ID. A missing or
+   invalid record refuses `ownership_unknown`. A record for another session,
+   host or endpoint refuses `scope_mismatch`.
+4. If the recorded runner process is live, the host stops it: SIGTERM, a
+   bounded wait, then SIGKILL. If the process is still live, the host refuses
+   `process_pending`.
+5. The host ends each terminal tmux server that the runner claimed, and waits
+   for its pane process to exit.
+6. The host writes the receipt into the owner record and returns it.
+
+The result is `stopped` when step 4 or step 5 ended a live process. The result
+is `already_absent` when nothing was live. A repeated request returns the
+stored receipt and signals nothing.
+
+Only a missing process, or an exited process not yet reaped, proves the runner
+gone. If a live process holds the recorded PID with another start stamp, the
+PID was reused or the clock moved. The host cannot tell these apart, so it
+refuses `record_mismatch` and signals nothing. A record from another PID
+namespace or boot refuses `unavailable_probe`.
+
+The operation signals only the recorded runner and the pane processes of
+terminals that runner claimed. It does not search for processes by name, and
+it does not restart the host or the API server.
+
+See [Stop Session Owner](../omnigent/server/API.md#stop-session-owner) for the
+request and the response fields.
+
 ## Refusal categories
 
 Custody commands use `owner_busy`, `scope_mismatch`, `config_mismatch`,
@@ -273,11 +354,17 @@ Custody commands use `owner_busy`, `scope_mismatch`, `config_mismatch`,
 Host relaunch adds `binding_mismatch` and `harness_mismatch`. API maintenance
 uses `record_mismatch`, `config_mismatch`, `occupied_port`, `process_pending`
 and `unavailable_probe`, plus `unsupported_restart` for unqualified launch
-recipes. Errors do not include raw process output or environment values.
+recipes. A session owner stop uses `ownership_unknown`, `scope_mismatch`,
+`runner_connected`, `host_unavailable`, `unsupported_harness`,
+`record_mismatch`, `unavailable_probe`, `process_pending` and `owner_busy`. Errors do not include raw process output or environment values.
 Refusals do not authorize further destructive cleanup. See
 [exact end](#exact-end) for refusals after an authorized SIGTERM.
 
 ## Evidence and next steps
+
+`tests/host/test_runner_owner.py`, `tests/host/test_stop_session_owner.py` and
+`tests/server/integration/test_session_owner_stop.py` cover the session owner
+stop with real child processes as runners and a fake host.
 
 Unit and integration suites cover the custody records, locks, receipts, exact
 end, launch receipt, API maintenance and host retention:

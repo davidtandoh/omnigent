@@ -25,7 +25,7 @@ from fastapi import (
     WebSocketException,
     status,
 )
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
@@ -246,6 +246,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _is_native_terminal_session,
     _labels_for_viewer,
     _mark_session_moving,
+    _owns_host_runner,
     _persist_external_conversation_item,
     _persist_model_change_note,
     _publish_runner_recovered_status,
@@ -276,6 +277,7 @@ from omnigent.server.schemas import (
     SessionList,
     SessionListItem,
     SessionManagedHostRequest,
+    SessionOwnerStopResponse,
     SessionProjectSummary,
     SessionPullRequestSummary,
     SessionResponse,
@@ -290,6 +292,7 @@ from omnigent.server.session_orchestration import (
     require_named_source_private,
     require_orchestration_source,
 )
+from omnigent.server.session_owner_stop import stop_session_owner
 from omnigent.server.snapshot_reads import run_snapshot_read
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
@@ -5677,6 +5680,54 @@ def register_core_routes(
         return response
 
     # ── POST /sessions/{session_id}/managed-host ────────────────
+
+    @router.post(
+        "/sessions/{session_id}/stop-owner",
+        response_model=None,
+        responses={
+            200: {"model": SessionOwnerStopResponse},
+            409: {"model": SessionOwnerStopResponse},
+        },
+    )
+    async def stop_session_owner_route(request: Request, session_id: str) -> JSONResponse:
+        """
+        Stop, or prove absent, a disconnected session's runner and its native processes.
+
+        The host that launched the runner does the work from its own owner
+        record, and refuses when it cannot establish ownership. A live session
+        is stopped with the ``stop_session`` event instead.
+
+        :param request: The incoming FastAPI request (for auth).
+        :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+        :returns: 200 with the durable receipt, or 409 with a named refusal;
+            both bodies are a :class:`SessionOwnerStopResponse`.
+        :raises OmnigentError: 403/404 unless the caller owns the session.
+        """
+        user_id = _get_user_id(request, auth_provider)
+        await _require_access(
+            user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+        )
+        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conv is None:
+            raise _session_not_found()
+        result = await stop_session_owner(
+            conv,
+            owns_runner=await _owns_host_runner(conv, conversation_store),
+            conversation_store=conversation_store,
+            host_registry=getattr(request.app.state, "host_registry", None),
+        )
+        if result.result != "refused":
+            # No runner is left to end a turn that still reads running.
+            await asyncio.to_thread(
+                reconcile_orphaned_running_status,
+                session_id,
+                conversation_store,
+                int(time.time()) - RUNNER_LIVENESS_TTL_S,
+            )
+        return JSONResponse(
+            status_code=409 if result.result == "refused" else 200,
+            content=result.model_dump(mode="json"),
+        )
 
     @router.post(
         "/sessions/{session_id}/managed-host",

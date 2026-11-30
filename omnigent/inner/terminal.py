@@ -1004,6 +1004,38 @@ def _terminals_tmp_root() -> Path:
     return Path(tempfile.gettempdir())
 
 
+def kill_terminal_server(socket_path: Path) -> bool | None:
+    """
+    Kill the tmux server listening on one terminal instance socket.
+
+    :param socket_path: The instance's private ``tmux.sock``.
+    :returns: ``True`` when a server was killed, ``False`` when none was
+        running, ``None`` when the kill could not be confirmed.
+    """
+    if not socket_path.exists():
+        return False
+    try:
+        result = subprocess.run(
+            ["tmux", "-S", str(socket_path), "kill-server"],
+            check=False,
+            capture_output=True,
+            timeout=_REAP_KILL_TIMEOUT_S,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode == 0:
+        return True
+    if not socket_path.exists():
+        return False
+    detail = result.stderr.decode(errors="replace").strip()
+    return False if _tmux_reports_target_gone(detail) else None
+
+
+def terminal_instance_dirs() -> list[Path]:
+    """Return every terminal instance directory under the scanned temp root."""
+    return sorted(_terminals_tmp_root().glob(f"{_TERMINAL_DIR_PREFIX}*"))
+
+
 def reap_orphaned_terminals() -> int:
     """
     Kill terminal tmux servers whose owning process is gone.
@@ -1024,36 +1056,16 @@ def reap_orphaned_terminals() -> int:
     if not _tmux_available():
         return 0
     reaped = 0
-    for entry in _terminals_tmp_root().glob(f"{_TERMINAL_DIR_PREFIX}*"):
+    for entry in terminal_instance_dirs():
         claim = owner_claim.read_owner_claim(entry)
         if claim is None or not owner_claim.owner_is_gone(claim, process_alive=_process_alive):
             continue
         socket_path = entry / "tmux.sock"
         had_socket = socket_path.exists()
-        if had_socket:
-            try:
-                result = subprocess.run(
-                    ["tmux", "-S", str(socket_path), "kill-server"],
-                    check=False,
-                    capture_output=True,
-                    timeout=_REAP_KILL_TIMEOUT_S,
-                )
-            except (OSError, subprocess.TimeoutExpired):
-                logger.warning(
-                    "Could not reap terminal %s; preserving its socket for retry", entry
-                )
-                continue
-            if result.returncode != 0 and socket_path.exists():
-                detail = result.stderr.decode(errors="replace").strip()
-                if not _tmux_reports_target_gone(detail):
-                    # Keep the control socket until cleanup is confirmed.
-                    logger.warning(
-                        "tmux orphan cleanup failed (rc=%s) for %s; preserving its "
-                        "socket for retry",
-                        result.returncode,
-                        entry,
-                    )
-                    continue
+        if kill_terminal_server(socket_path) is None:
+            # Keep the control socket until cleanup is confirmed.
+            logger.warning("Could not reap terminal %s; preserving its socket for retry", entry)
+            continue
         shutil.rmtree(entry, ignore_errors=True)
         # Record what the sweep destroyed. The socket path is the join key
         # against the owning session's "no server running on <socket>" exit,

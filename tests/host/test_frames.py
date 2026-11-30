@@ -10,7 +10,9 @@ import pytest
 
 from omnigent.harness_availability import HarnessAvailability
 from omnigent.host.frames import (
+    CAP_STOP_SESSION_OWNER,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
+    HOST_CAPABILITIES,
     LAUNCH_HANDLER_FAILED_ERROR_CODE,
     SERVER_CAP_TMUX_READINESS,
     WORKSPACE_MISSING_ERROR_CODE,
@@ -75,6 +77,8 @@ from omnigent.host.frames import (
     HostStatResultFrame,
     HostStopRunnerFrame,
     HostStopRunnerResultFrame,
+    HostStopSessionOwnerFrame,
+    HostStopSessionOwnerResultFrame,
     HostStoreSecretFrame,
     HostStoreSecretResultFrame,
     ImportLocalSessionChunkAssembler,
@@ -1777,6 +1781,56 @@ def test_runner_status_result_frame_round_trip() -> None:
         assert isinstance(decoded, HostRunnerStatusResultFrame)
         assert decoded.request_id == "req_rs_1"
         assert decoded.status == status
+
+
+def test_stop_session_owner_frame_round_trip() -> None:
+    """A garbled scope would make the host end another session's runner."""
+    original = HostStopSessionOwnerFrame(
+        request_id="req_so_1",
+        session_id="session_abc",
+        runner_id="runner_token_abc",
+    )
+
+    assert decode_host_frame(encode_host_frame(original)) == original
+
+
+@pytest.mark.parametrize(
+    "original",
+    [
+        HostStopSessionOwnerResultFrame(
+            request_id="req_so_1",
+            status="stopped",
+            ended_at=1_796_030_868,
+            runner="stopped",
+            terminals_stopped=1,
+            terminals_absent=2,
+            owner={"pid": 4242, "started_at": 1796030000.25, "pid_ns": "pid:[1]", "boot_id": "b"},
+        ),
+        HostStopSessionOwnerResultFrame(
+            request_id="req_so_2",
+            status="already_absent",
+            ended_at=1_796_030_868,
+            runner="absent",
+            terminals_stopped=0,
+            terminals_absent=0,
+            owner={"pid": 4242, "started_at": 1796030000.25, "pid_ns": "none", "boot_id": None},
+        ),
+        HostStopSessionOwnerResultFrame(
+            request_id="req_so_3", status="refused", reason="ownership_unknown"
+        ),
+    ],
+    ids=["stopped", "already-absent", "refused"],
+)
+def test_stop_session_owner_result_frame_round_trip(
+    original: HostStopSessionOwnerResultFrame,
+) -> None:
+    """The receipt is the whole proof: no field may change on the wire."""
+    assert decode_host_frame(encode_host_frame(original)) == original
+
+
+def test_host_advertises_stop_session_owner() -> None:
+    """The server sends the request only to a host that names this capability."""
+    assert CAP_STOP_SESSION_OWNER in HOST_CAPABILITIES
 
 
 def test_decode_unknown_kind_raises() -> None:
