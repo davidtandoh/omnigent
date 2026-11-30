@@ -1079,7 +1079,7 @@ async def _archive_stop(
             session_id, runner_router, conversation=conv, for_control=True
         )
         if runner_client is not None:
-            # Tunnel transports ignore HTTPX timeouts; bound headers and body consumption.
+            # Bound the complete teardown, including response-body consumption.
             response = await asyncio.wait_for(
                 runner_client.delete(
                     f"/v1/sessions/{session_id}", timeout=_ARCHIVE_SESSION_TEARDOWN_TIMEOUT_S
@@ -14646,10 +14646,9 @@ async def _load_acp_model_options(
     return options
 
 
-# The tunnel transport does not enforce httpx timeouts, so the runner status
-# probe below is bounded here. Healthy runners answer from memory (99.85% of
-# production probes finish inside 5 s), and the runner's own launch-config
-# read of this snapshot has a 10 s budget the bound must leave room for.
+# Bound the complete status probe to leave room within the runner's 10 s
+# launch-config snapshot read. Healthy runners answer from memory;
+# 99.85% of production probes finish inside 5 s.
 _RUNNER_STATUS_PROBE_TIMEOUT_S: float = 5.0
 # A non-200 that arrives within this is a prompt answer from a responsive
 # runner (a freshly bound one answers 404 until session init lands) and is

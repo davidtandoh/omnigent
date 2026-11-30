@@ -3140,7 +3140,7 @@ def _drop_claude_launch_args_from_another_host(
     :param conv: The session row as just bound, with its stored ``host_id``.
     :returns: The session row, updated when its args were dropped.
     """
-    from omnigent.runner.routing import routing_host_id  # noqa: FlagLocalImports
+    from omnigent.runner.routing import routing_host_id
 
     source_id = conv.labels.get(FORK_SOURCE_LABEL_KEY)
     if (

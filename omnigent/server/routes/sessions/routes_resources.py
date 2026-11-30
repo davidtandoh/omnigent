@@ -453,10 +453,8 @@ def register_resources_routes(
             raise _session_not_found()
         return conv
 
-    # Per-chunk read budget for a direct HTTP runner client; no total timeout,
-    # since a large file legitimately outlives any. The WebSocket tunnel
-    # transport ignores httpx timeouts: there, a runner that drops aborts the
-    # body iterator once the tunnel closes.
+    # No total timeout: large files can outlive the direct HTTP per-chunk budget.
+    # Tunnel streaming follows WSTunnelTransport's contract.
     _download_timeout = httpx.Timeout(connect=5.0, read=45.0, write=None, pool=None)
 
     async def _stream_download_from_runner(
