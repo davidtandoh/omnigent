@@ -5834,11 +5834,13 @@ async def test_publish_status_tracks_in_flight_response_id(
         sessions_module._session_active_response_cache.pop(sid, None)
 
 
-@pytest.mark.parametrize("child_lookup_fails", [False, True])
+@pytest.mark.parametrize("child_init_fails", [False, True])
 async def test_patch_runner_rebind_clears_stale_failed_status(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
-    child_lookup_fails: bool,
+    child_init_fails: bool,
+    db_uri: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
     CLI resume rebind clears a stale failed status after runner init.
@@ -5848,8 +5850,16 @@ async def test_patch_runner_rebind_clears_stale_failed_status(
     separate from ``_resume_session_on_host``. If it succeeds but does not
     publish the recovery transition, a stale ``failed`` cache entry keeps
     the session snapshot stuck on an old native-terminal startup error.
+    The fake accounts for 100 seconds of parent startup and 30 seconds of
+    child startup without real sleeps. Child readiness cannot delay binding.
     """
+    from omnigent.server import child_session_recovery
     from omnigent.server.routes import sessions as sessions_module
+
+    elapsed = 0
+    child_started = asyncio.Event()
+    release_child = asyncio.Event()
+    child_id: str | None = None
 
     class _RecoveringRunnerClient:
         """Runner client that records PATCH-path session init."""
@@ -5864,6 +5874,7 @@ async def test_patch_runner_rebind_clears_stale_failed_status(
             *,
             json: dict[str, Any],
             timeout: float,
+            extensions: dict[str, Any] | None = None,
         ) -> httpx.Response:
             """
             Record the runner init POST.
@@ -5871,10 +5882,20 @@ async def test_patch_runner_rebind_clears_stale_failed_status(
             :param url: Runner URL path, e.g. ``"/v1/sessions"``.
             :param json: Request body sent to the runner.
             :param timeout: HTTP timeout in seconds, e.g. ``10.0``.
-            :returns: HTTP 200 response.
+            :param extensions: Runner tunnel generation metadata.
+            :returns: The simulated parent or child initialization response.
             """
+            nonlocal elapsed
             self.posts.append({"url": url, "json": json, "timeout": timeout})
-            return httpx.Response(200, request=httpx.Request("POST", url))
+            if json["session_id"] == child_id:
+                child_started.set()
+                await release_child.wait()
+                elapsed += 30
+                status = 500 if child_init_fails else 200
+            else:
+                elapsed += 100
+                status = 200
+            return httpx.Response(status, request=httpx.Request("POST", url))
 
     def _registered_runner_id(
         _runner_router: Any,
@@ -5945,17 +5966,22 @@ async def test_patch_runner_rebind_clears_stale_failed_status(
     # creation. This test targets the later PATCH rebind path only.
     runner_client.posts.clear()
     relay_bindings.clear()
-    if child_lookup_fails:
-        from sqlalchemy.exc import OperationalError
-
-        async def fail_child_restore(*_args: Any) -> None:
-            assert sessions_module._session_status_cache.get(sid) == "idle"
-            assert relay_bindings == [(sid, "runner_recovered")]
-            raise OperationalError("child lookup", {}, RuntimeError("database unavailable"))
-
-        monkeypatch.setattr(
-            "omnigent.server.child_session_recovery.restore_active_children", fail_child_restore
-        )
+    elapsed = 0
+    store = SqlAlchemyConversationStore(db_uri)
+    child = store.create_conversation(
+        kind="sub_agent",
+        parent_conversation_id=sid,
+        agent_id=agent["id"],
+        runner_id="runner_previous",
+    )
+    child_id = child.id
+    store.set_session_live_status(child_id, "running")
+    restored_children: list[str] = []
+    monkeypatch.setattr(
+        sessions_module,
+        "_ensure_runner_relay",
+        lambda session_id, *_args, **_kwargs: restored_children.append(session_id),
+    )
     sessions_module._session_status_cache.pop(sid, None)
     try:
         sessions_module._publish_status(
@@ -5967,16 +5993,44 @@ async def test_patch_runner_rebind_clears_stale_failed_status(
             ),
         )
 
-        resp = await client.patch(
-            f"/v1/sessions/{sid}",
-            json={"runner_id": "runner_recovered"},
+        resp = await asyncio.wait_for(
+            client.patch(
+                f"/v1/sessions/{sid}",
+                json={"runner_id": "runner_recovered"},
+            ),
+            timeout=5,
         )
+        assert resp.status_code == 200, resp.text
+        assert elapsed == 100 < 120
         cache_after = sessions_module._session_status_cache.get(sid)
+        await asyncio.wait_for(child_started.wait(), timeout=5)
+        assert not release_child.is_set()
+        assert restored_children == []
     finally:
+        release_child.set()
+        await asyncio.wait_for(
+            asyncio.gather(
+                *[
+                    task
+                    for key, task in child_session_recovery._restoration_tasks.items()
+                    if key[0] == sid
+                ]
+            ),
+            timeout=5,
+        )
         sessions_module._session_status_cache.pop(sid, None)
 
-    assert resp.status_code == (500 if child_lookup_fails else 200), resp.text
-    assert len(runner_client.posts) == 1
+    assert elapsed == 130
+    assert store.get_conversation(child_id).runner_id == "runner_recovered"
+    if child_init_fails:
+        assert restored_children == []
+        assert f"Failed to restore child session {child_id}" in caplog.text
+    else:
+        assert restored_children == [child_id]
+    assert len(runner_client.posts) == 2
+    assert runner_client.posts[1]["json"]["session_id"] == child_id
+    assert runner_client.posts[1]["json"]["session_init"]["resume_interrupted_turn"] is True
+    assert runner_client.posts[1]["timeout"] == NATIVE_STARTUP_REQUEST_TIMEOUT_S
     init_post = runner_client.posts[0]
     assert init_post["url"] == "/v1/sessions"
     assert init_post["timeout"] == NATIVE_STARTUP_REQUEST_TIMEOUT_S

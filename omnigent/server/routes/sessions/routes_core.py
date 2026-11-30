@@ -4292,9 +4292,9 @@ def register_core_routes(
                 if parent_initialized:
                     assert conv is not None and _runner_client is not None
                     await _publish_runner_recovered_status(session_id, conversation_store)
-                    from omnigent.server.child_session_recovery import restore_active_children
+                    from omnigent.server.child_session_recovery import schedule_child_restoration
 
-                    await restore_active_children(
+                    schedule_child_restoration(
                         conv,
                         _runner_client,
                         conversation_store,
