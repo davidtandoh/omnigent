@@ -15,6 +15,7 @@ import pytest
 
 from omnigent._runner_startup import RunnerStartupProgress
 from omnigent.harnesses.codex_native import main as codex_native
+from omnigent.native.native_terminal import bind_session_runner
 from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
 from tests.harnesses.codex_native.session._support import (
     _write_source_rollout,
@@ -818,6 +819,102 @@ async def test_prepare_codex_terminal_via_daemon_overlaps_create_and_host_wait(
     assert prepared.session_id == "conv_new"
     assert order.index("host:start") < order.index("create:end")
     assert host_waits == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_phase", ["host_online", "session_binding", "init_budget"])
+async def test_prepare_codex_terminal_via_daemon_announces_created_session_before_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failing_phase: str,
+) -> None:
+    """
+    A fresh launch prints its session identity before a later startup step fails.
+
+    The server creates the session first; host-online, binding and terminal
+    readiness can still fail. The launcher must learn the created session from
+    stderr anyway, or it leaves an untracked idle session behind.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param capsys: Pytest capture fixture.
+    :param failing_phase: Startup step that raises after session creation.
+    :returns: None.
+    """
+    session_id = "0123456789abcdef0123456789abcdef"
+    failure = httpx.ReadTimeout("startup step timed out")
+    bind_calls: list[str] = []
+
+    async def fake_create(
+        client: object,
+        bundle: bytes,
+        *,
+        bridge_id: str | None,
+        terminal_launch_args: list[str] | None = None,
+    ) -> str:
+        """Create the session immediately."""
+        del client, bundle, bridge_id, terminal_launch_args
+        return session_id
+
+    async def fake_host_online(client: object, host_id: str, *, timeout_s: float) -> None:
+        """Fail the host wait only after the create has returned."""
+        del client, host_id, timeout_s
+        await asyncio.sleep(0)
+        if failing_phase == "host_online":
+            raise failure
+
+    async def fake_launch(client: object, **kwargs: object) -> str:
+        """Stand in for the runner launch."""
+        del client, kwargs
+        return "runner_new"
+
+    async def fake_runner_online(client: object, runner_id: str, *, timeout_s: float) -> None:
+        """Pretend the runner connected."""
+        del client, runner_id, timeout_s
+
+    async def fake_bind(client: object, bound_session_id: str, runner_id: str) -> None:
+        """Fail the session-binding PATCH, or return the server's over-budget error."""
+        del client
+        bind_calls.append(bound_session_id)
+        if failing_phase != "init_budget":
+            raise failure
+        over_budget = httpx.Response(
+            503,
+            json={
+                "error": {
+                    "code": "runner_unavailable",
+                    "message": "The runner did not finish starting this session "
+                    "within 110 seconds",
+                }
+            },
+        )
+        transport = httpx.MockTransport(lambda _request: over_budget)
+        async with httpx.AsyncClient(base_url="https://example.com", transport=transport) as api:
+            await bind_session_runner(api, bound_session_id, runner_id)
+
+    monkeypatch.setattr(codex_native, "_create_codex_session", fake_create)
+    monkeypatch.setattr(codex_native, "wait_for_host_online", fake_host_online)
+    monkeypatch.setattr(codex_native, "launch_or_reuse_daemon_runner", fake_launch)
+    monkeypatch.setattr(codex_native, "wait_for_runner_online", fake_runner_online)
+    monkeypatch.setattr(codex_native, "_bind_session_runner", fake_bind)
+
+    expected_error = click.ClickException if failing_phase == "init_budget" else httpx.ReadTimeout
+    with pytest.raises(expected_error):
+        await codex_native._prepare_codex_terminal_via_daemon(
+            base_url="https://example.com/",
+            headers={},
+            session_id=None,
+            session_bundle=b"bundle",
+            codex_args=(),
+            model=None,
+            host_id="host_local",
+            workspace="/repo",
+        )
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"Launch session: https://example.com/c/{session_id}\n" in captured.err
+    assert "Web UI:" not in captured.err
+    assert bind_calls == ([] if failing_phase == "host_online" else [session_id])
 
 
 @pytest.mark.asyncio

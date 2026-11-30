@@ -11,6 +11,7 @@ import asyncio
 import httpx
 import pytest
 
+from omnigent.runner.session_init_protocol import NATIVE_STARTUP_REQUEST_TIMEOUT_S
 from omnigent.runner.transports.ws_tunnel.frames import (
     HelloFrame,
     ResponseBodyFrame,
@@ -318,3 +319,131 @@ async def test_failing_work_dispatched_hook_does_not_fail_the_request() -> None:
     reg.route_response_frame("r1", ResponseHeadFrame(id=req_id, status=202, headers=[]))
     reg.route_response_frame("r1", ResponseEndFrame(id=req_id))
     assert (await task).status_code == 202
+
+
+# ── handle_async_request: response-head read timeout ───
+
+
+def _timed_request(read_timeout: float | None) -> httpx.Request:
+    """Build a request carrying the timeout extension that ``httpx.AsyncClient`` sets."""
+    return httpx.Request(
+        "POST",
+        "http://runner/v1/sessions",
+        extensions={"timeout": httpx.Timeout(5.0, read=read_timeout).as_dict()},
+    )
+
+
+async def _start_head_wait(
+    reg: TunnelRegistry, request: httpx.Request
+) -> tuple[asyncio.Task[httpx.Response], str]:
+    """Start a tunneled request and return it once its head wait is open."""
+    task = asyncio.create_task(WSTunnelTransport(reg, "r1").handle_async_request(request))
+    async with asyncio.timeout(1):
+        while not (session := reg.get("r1")) or not session.in_flight:
+            await asyncio.sleep(0)
+    # The slot opens before the frame is sent; let the task reach the head wait.
+    for _ in range(10):
+        await asyncio.sleep(0)
+    return task, next(iter(session.in_flight))
+
+
+@pytest.mark.asyncio
+async def test_response_head_wait_raises_read_timeout_and_releases_slot() -> None:
+    """A runner that never sends a head fails at the caller's read timeout."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    task, req_id = await _start_head_wait(reg, _timed_request(0.05))
+
+    with pytest.raises(httpx.ReadTimeout, match="no response head"):
+        await asyncio.wait_for(task, timeout=1)
+    assert not session.in_flight
+    # A head that arrives after the deadline is dropped, not delivered.
+    assert reg.route_response_frame("r1", ResponseHeadFrame(id=req_id, status=200)) is False
+
+
+@pytest.mark.asyncio
+async def test_response_head_wait_without_read_timeout_waits_for_head() -> None:
+    """``read=None`` keeps waiting past any short deadline until the head arrives."""
+    reg = TunnelRegistry()
+    reg.register("r1", _NoopWS(), _hello())
+    task, req_id = await _start_head_wait(reg, _timed_request(None))
+
+    await asyncio.sleep(0.1)
+    assert not task.done()
+    reg.route_response_frame("r1", ResponseHeadFrame(id=req_id, status=200))
+    reg.route_response_frame("r1", ResponseEndFrame(id=req_id))
+    assert (await asyncio.wait_for(task, timeout=1)).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close", ["disconnect", "superseded"])
+async def test_tunnel_close_during_head_wait_is_not_a_timeout(close: str) -> None:
+    """Closing the tunnel aborts the head wait with its own error before the deadline."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    task, _req_id = await _start_head_wait(reg, _timed_request(30.0))
+
+    if close == "disconnect":
+        reg.deregister("r1")
+    else:
+        replacement = reg.register("r1", _NoopWS(), _hello())
+        assert replacement.generation != session.generation
+
+    with pytest.raises(ConnectionError):
+        await asyncio.wait_for(task, timeout=1)
+    assert not session.in_flight
+    current = reg.get("r1")
+    assert current is None or not current.in_flight
+
+
+@pytest.mark.asyncio
+async def test_cancelled_head_wait_propagates_and_releases_slot() -> None:
+    """Caller cancellation stays a cancellation, not a read timeout."""
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    task, _req_id = await _start_head_wait(reg, _timed_request(30.0))
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not session.in_flight
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("head_after_s", "succeeds"),
+    [
+        pytest.param(100.0, True, id="slow-native-startup"),
+        pytest.param(NATIVE_STARTUP_REQUEST_TIMEOUT_S + 1.0, False, id="over-budget"),
+    ],
+)
+async def test_native_startup_budget_covers_slow_session_init(
+    monkeypatch: pytest.MonkeyPatch, head_after_s: float, succeeds: bool
+) -> None:
+    """
+    Session init with the native-startup budget survives a ~100 s head, not one past it.
+
+    The loop clock is advanced instead of sleeping, so the real budget is tested.
+    """
+    assert 100.0 < NATIVE_STARTUP_REQUEST_TIMEOUT_S < 120.0
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    skipped_s = 0.0
+    monkeypatch.setattr(loop, "time", lambda: real_time() + skipped_s)
+    reg = TunnelRegistry()
+    session = reg.register("r1", _NoopWS(), _hello())
+    task, req_id = await _start_head_wait(reg, _timed_request(NATIVE_STARTUP_REQUEST_TIMEOUT_S))
+
+    skipped_s = head_after_s
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert task.done() is not succeeds
+
+    if succeeds:
+        reg.route_response_frame("r1", ResponseHeadFrame(id=req_id, status=201))
+        reg.route_response_frame("r1", ResponseEndFrame(id=req_id))
+        assert (await task).status_code == 201
+    else:
+        with pytest.raises(httpx.ReadTimeout):
+            await task
+        assert not session.in_flight

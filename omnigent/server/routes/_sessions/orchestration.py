@@ -105,7 +105,10 @@ from omnigent.runner.mcp_execution_registry import (
     RUNNER_MCP_EXECUTION_DETACHED_MESSAGE,
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id
-from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+from omnigent.runner.session_init_protocol import (
+    NATIVE_STARTUP_REQUEST_TIMEOUT_S,
+    build_runner_session_init_payload,
+)
 from omnigent.runner.subagent_routing import (
     ROUTING_DECISION_LABEL_KEY,
     auto_harness_session,
@@ -222,7 +225,6 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _PI_NATIVE_WRAPPER_LABEL_VALUE,
     _RUNNER_FORWARD_TIMEOUT,
     _RUNNER_RELAY_READY_TIMEOUT_S,
-    _RUNNER_SESSION_INIT_TIMEOUT_S,
     _SUBAGENT_FORWARD_RECONNECT_WAIT_S,
     _TERMINAL_RESPONSE_EVENT_TYPES,
     _TURN_ACTOR_LABEL,
@@ -1077,7 +1079,7 @@ async def _archive_stop(
             session_id, runner_router, conversation=conv, for_control=True
         )
         if runner_client is not None:
-            # Tunnel transports ignore HTTPX timeouts; bound headers and body consumption.
+            # Bound the complete teardown, including response-body consumption.
             response = await asyncio.wait_for(
                 runner_client.delete(
                     f"/v1/sessions/{session_id}", timeout=_ARCHIVE_SESSION_TEARDOWN_TIMEOUT_S
@@ -6834,7 +6836,7 @@ async def _ensure_runner_session_initialized(
             resp = await initializer.initialize(
                 conv,
                 runner_client,
-                timeout=_RUNNER_SESSION_INIT_TIMEOUT_S,
+                timeout=NATIVE_STARTUP_REQUEST_TIMEOUT_S,
                 suppress_recovery_turn=suppress_recovery_turn,
                 trigger=trigger,
             )
@@ -6848,7 +6850,7 @@ async def _ensure_runner_session_initialized(
                     server_version=VERSION,
                     suppress_recovery_turn=suppress_recovery_turn,
                 ),
-                timeout=_RUNNER_SESSION_INIT_TIMEOUT_S,
+                timeout=NATIVE_STARTUP_REQUEST_TIMEOUT_S,
             )
         from omnigent.server.runner_session_init import (
             is_session_agent_removed,
@@ -7005,7 +7007,7 @@ async def _ensure_native_terminal_ready(
                 "ensure_native_terminal": True,
                 "persist_resource_event": persist_resource_event,
             },
-            timeout=10.0,
+            timeout=NATIVE_STARTUP_REQUEST_TIMEOUT_S,
         )
 
     def _is_tunnel_loss(exc: httpx.HTTPError | ConnectionError) -> bool:
@@ -14644,10 +14646,9 @@ async def _load_acp_model_options(
     return options
 
 
-# The tunnel transport does not enforce httpx timeouts, so the runner status
-# probe below is bounded here. Healthy runners answer from memory (99.85% of
-# production probes finish inside 5 s), and the runner's own launch-config
-# read of this snapshot has a 10 s budget the bound must leave room for.
+# Bound the complete status probe to leave room within the runner's 10 s
+# launch-config snapshot read. Healthy runners answer from memory;
+# 99.85% of production probes finish inside 5 s.
 _RUNNER_STATUS_PROBE_TIMEOUT_S: float = 5.0
 # A non-200 that arrives within this is a prompt answer from a responsive
 # runner (a freshly bound one answers 404 until session init lands) and is

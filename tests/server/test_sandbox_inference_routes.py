@@ -15,10 +15,11 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient, MockTransport, Request, Response
+from httpx import ASGITransport, AsyncClient, MockTransport, ReadTimeout, Request, Response
 
 from omnigent.db.utils import generate_agent_id
 from omnigent.models import model_catalog
+from omnigent.runner.session_init_protocol import NATIVE_STARTUP_REQUEST_TIMEOUT_S
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.managed_hosts import (
@@ -906,12 +907,12 @@ async def test_unavailable_saved_provider_rejects_input_before_dispatch_or_items
     assert snapshot.json()["inference_error"] == unavailable["error"]
 
 
-@pytest.mark.parametrize("runner_status", [409, 200])
+@pytest.mark.parametrize("runner_status", [409, 200, "timeout"])
 @pytest.mark.parametrize("previous_runner", [None, "runner_previous"])
 async def test_configured_rebind_rejection_restores_previous_runner(
     env: _Env,
     monkeypatch: pytest.MonkeyPatch,
-    runner_status: int,
+    runner_status: int | str,
     previous_runner: str | None,
 ):
     created = await _json_create(env, title="Original")
@@ -919,13 +920,17 @@ async def test_configured_rebind_rejection_restores_previous_runner(
     session_id = created.json()["id"]
     if previous_runner is not None:
         env.store.replace_runner_id(session_id, previous_runner)
-    runner_post = AsyncMock(
-        return_value=Response(
-            runner_status,
-            json={"error": "configuration rejected"} if runner_status == 409 else {},
-            request=Request("POST", "/v1/sessions"),
+    if runner_status == "timeout":
+        # The runner is still starting its native terminal when the budget ends.
+        runner_post = AsyncMock(side_effect=ReadTimeout("no response head"))
+    else:
+        runner_post = AsyncMock(
+            return_value=Response(
+                runner_status,
+                json={"error": "configuration rejected"} if runner_status == 409 else {},
+                request=Request("POST", "/v1/sessions"),
+            )
         )
-    )
     monkeypatch.setattr(
         sessions_module,
         "_registered_runner_id",
@@ -943,12 +948,17 @@ async def test_configured_rebind_rejection_restores_previous_runner(
         json={"runner_id": "runner_replacement", "title": "Must not apply"},
     )
     assert response.status_code == 503, response.text
-    assert "did not accept" in response.text
+    if runner_status == "timeout":
+        assert response.json()["error"]["code"] == "runner_unavailable", response.text
+        assert "did not finish starting this session within 110 seconds" in response.text
+    else:
+        assert "did not accept" in response.text
     saved = env.store.get_conversation(session_id)
     assert saved is not None
     assert saved.runner_id == previous_runner
     assert saved.title == "Original"
     runner_post.assert_awaited_once()
+    assert runner_post.call_args.kwargs["timeout"] == NATIVE_STARTUP_REQUEST_TIMEOUT_S
     init = runner_post.call_args.kwargs["json"]["session_init"]["snapshot"]
     assert init["inference_config"] == saved.inference_snapshot["runtime_config"]
     relay.assert_not_called()

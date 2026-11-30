@@ -75,7 +75,10 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
-from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+from omnigent.runner.session_init_protocol import (
+    NATIVE_STARTUP_REQUEST_TIMEOUT_S,
+    build_runner_session_init_payload,
+)
 from omnigent.runtime import (
     pending_elicitations,
     user_session_stream,
@@ -1783,7 +1786,9 @@ def register_core_routes(
                         exc_info=True,
                     )
             try:
-                await _rc.post("/v1/sessions", json=init_body, timeout=10.0)
+                await _rc.post(
+                    "/v1/sessions", json=init_body, timeout=NATIVE_STARTUP_REQUEST_TIMEOUT_S
+                )
             except (httpx.HTTPError, ConnectionError):
                 _logger.warning(
                     "Failed to notify runner about session %s",
@@ -4177,6 +4182,7 @@ def register_core_routes(
                     session_id,
                 )
                 parent_initialized = False
+                init_timed_out = False
                 if _runner_client is not None and conv is not None and conv.agent_id is not None:
                     # The versioned snapshot keeps harness_override on rebind.
                     # Recovery runs the pending kickoff, except a side chat's copied turn.
@@ -4191,11 +4197,12 @@ def register_core_routes(
                                     or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
                                 ),
                             ),
-                            timeout=10.0,
+                            timeout=NATIVE_STARTUP_REQUEST_TIMEOUT_S,
                         )
-                    except (httpx.HTTPError, ConnectionError):
+                    except (httpx.HTTPError, ConnectionError) as exc:
                         # ConnectionError covers a tunnel close mid-POST
                         # (same source as the relay's except clause).
+                        init_timed_out = isinstance(exc, httpx.TimeoutException)
                         _logger.warning(
                             "Failed to notify runner about session %s",
                             session_id,
@@ -4254,7 +4261,13 @@ def register_core_routes(
                         except ValueError:
                             _logger.info("Retaining a newer runner/host binding")
                     raise OmnigentError(
-                        "The runner did not accept this session's saved inference configuration",
+                        (
+                            "The runner did not finish starting this session within "
+                            f"{NATIVE_STARTUP_REQUEST_TIMEOUT_S:g} seconds"
+                        )
+                        if init_timed_out
+                        else "The runner did not accept this session's saved inference "
+                        "configuration",
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     )
                 if _runner_client is None:
@@ -4279,9 +4292,9 @@ def register_core_routes(
                 if parent_initialized:
                     assert conv is not None and _runner_client is not None
                     await _publish_runner_recovered_status(session_id, conversation_store)
-                    from omnigent.server.child_session_recovery import restore_active_children
+                    from omnigent.server.child_session_recovery import schedule_child_restoration
 
-                    await restore_active_children(
+                    schedule_child_restoration(
                         conv,
                         _runner_client,
                         conversation_store,

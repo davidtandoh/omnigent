@@ -73,3 +73,37 @@ The isolated CLI test in `tests/e2e/test_launch_contract_e2e.py` verifies receip
 availability during a synthetic trace outage. The separate custody end-to-end
 test is skipped until a harness is admitted. Neither test authorizes deployment
 or primary migration.
+
+## Launch session identity
+
+A fresh daemon-backed `omnigent codex` launch writes one line to stderr as soon
+as session creation returns:
+
+```text
+Launch session: <endpoint>/c/<session_id>
+```
+
+The URL has the same form as the later `Web UI:` line. The CLI writes the
+identity without waiting for host readiness, runner binding or terminal
+readiness. Host readiness runs concurrently with creation; a failure before
+creation returns does not guarantee an identity line. Once emitted, the line
+lets a launcher find and clean up the session if later startup fails. The line
+contains no credentials. A resumed launch does not write it, because the caller
+already knows the session. A successful interactive launch also writes the
+`Web UI:` line later; `--binding-json` returns the binding instead. Parse the
+prefix exactly. Do not treat this line as proof that the native terminal is ready.
+
+## Launch readiness
+
+Server requests that initialize a runner session or start a native terminal use
+the shared `NATIVE_STARTUP_REQUEST_TIMEOUT_S` budget in
+[`session_init_protocol.py`](../omnigent/runner/session_init_protocol.py).
+The budget leaves time for the server to respond before the native wrapper's
+client read timeout. For response-header timeout behavior and response-body
+streaming limits, see the
+[transport contract](../omnigent/runner/transports/ws_tunnel/transport.py).
+
+Runner binding waits for the parent's initialization. After the parent is ready,
+the server schedules interrupted child restoration in the background. Binding
+does not wait for those children, and a child restoration failure does not fail
+the binding response. A successful parent binding does not establish child readiness.

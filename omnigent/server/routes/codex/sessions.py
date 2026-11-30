@@ -50,7 +50,7 @@ _logger = logging.getLogger(__name__)
 
 _CODEX_NATIVE_GOAL_ERROR = "codex_native_goal_failed"
 _CODEX_GOAL_READ_HEADER = "X-Omnigent-Codex-Goal-Read"
-# Include runner recovery and RPC time, including transports that ignore HTTPX timeouts.
+# Bound the complete operation, including runner recovery and RPC time.
 _CODEX_GOAL_READ_TIMEOUT_SECONDS = 50.0
 _CODEX_GOAL_MUTATION_TIMEOUT_SECONDS = 180.0
 

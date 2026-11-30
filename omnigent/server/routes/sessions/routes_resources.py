@@ -44,6 +44,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_terminal_name,
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
+from omnigent.runner.session_init_protocol import NATIVE_STARTUP_REQUEST_TIMEOUT_S
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
@@ -452,10 +453,8 @@ def register_resources_routes(
             raise _session_not_found()
         return conv
 
-    # Per-chunk read budget for a direct HTTP runner client; no total timeout,
-    # since a large file legitimately outlives any. The WebSocket tunnel
-    # transport ignores httpx timeouts: there, a runner that drops aborts the
-    # body iterator once the tunnel closes.
+    # No total timeout: large files can outlive the direct HTTP per-chunk budget.
+    # Tunnel streaming follows WSTunnelTransport's contract.
     _download_timeout = httpx.Timeout(connect=5.0, read=45.0, write=None, pool=None)
 
     async def _stream_download_from_runner(
@@ -1698,6 +1697,8 @@ def register_resources_routes(
             path,
             body,
             conv,
+            # A native bootstrap can wait for the native terminal to start.
+            timeout=NATIVE_STARTUP_REQUEST_TIMEOUT_S if is_native_bootstrap else 10.0,
         )
         timings.mark("runner_launch")
         _logger.info(
