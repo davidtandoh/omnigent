@@ -265,6 +265,194 @@ the original refusal limit. HTTP 401/403 remain explicit authentication denial;
 the launch receipt reports `auth_denied`. A network outage is not authorization
 to discard or replace credentials.
 
+## Stop a disconnected session's owner
+
+A session can lose its runner connection while its native process still runs.
+The session snapshot cannot prove that the native process ended. This operation
+gives a caller that proof, or a named refusal.
+
+```text
+Caller → POST /v1/sessions/{id}/stop-owner → API server
+                                               │ host.stop_session_owner
+                                               ▼
+                                   host that launched the runner
+                                     ├─ owner record (runner-owners/)
+                                     ├─ exact runner process
+                                     ├─ tmux servers the runner claimed
+                                     └─ pane process trees of those servers
+```
+
+The host that launched the runner is the only authority. The API server only
+routes the request and stores the result.
+
+### Owner record
+
+When a host launches a runner for a session, the host writes one owner record
+under `<data>/runner-owners/`. The record holds:
+
+- the session ID, runner ID, host ID and server endpoint;
+- the harness;
+- the runner process identity: PID, start time, PID namespace and boot ID;
+- a start stamp that a stepped wall clock does not change, where the platform
+  offers one;
+- the snapshotted owned processes (PID and start stamp) that are not yet
+  proven gone, and the names of the terminals whose pane trees were
+  snapshotted. The owner stop and the orphan sweep write these entries.
+
+The host and a runner start can both run the orphan sweep, so more than one
+process writes the record. Every write holds the record's file lock
+(`<record>.lock`).
+
+The record survives a host restart. A session launched by a host build that
+does not write this record has no record, and the operation refuses.
+
+### What the host stops or proves absent
+
+The receipt covers three things:
+
+1. The runner process that the record names.
+2. Every terminal tmux server whose owner claim names that runner process.
+   Each terminal directory already carries this claim (`owner.pid`); the
+   orphan sweep uses the same claim.
+3. Each pane process of those servers, and all of its descendants. The host
+   snapshots them by PID and start stamp before it stops anything. A process
+   that later holds a snapshotted PID with another start stamp is not owned.
+
+### Orphan sweep first
+
+When a runner dies, the host's orphan sweep can reap its terminals before any
+stop request. The sweep keeps its policy: it kills only the tmux server of a
+terminal whose owner is proven dead. When exactly one unended owner record
+names that owner's PID, PID namespace and boot, the sweep also does this:
+
+1. It takes the record's lock. If the lock is busy, it keeps the terminal for a
+   later sweep.
+2. It snapshots the terminal's pane process trees and adds them, with the
+   terminal name, to the record. If tmux cannot list the panes, it keeps the
+   terminal for a later sweep.
+3. It kills the tmux server and removes the terminal directory.
+4. It drops the snapshotted processes that are proven gone from the record.
+
+A later stop verifies the processes that remain. A terminal whose claim
+matches no record, or more than one record, is reaped as before.
+
+This is the owner contract of the wrappers whose native agent runs only inside
+a runner-owned terminal: `claude-native`, `kiro-native` and
+`antigravity-native`.
+
+### Codex: the app-server process group
+
+A Codex session is owned by its app-server, not by a terminal. The app-server
+leads its own process group, so a runner that dies leaves it running. Codex
+already registers each app-server in its process registry for crash cleanup.
+At that same point the runner records the app-server in its owner record: the
+group leader's PID and start stamp.
+
+For `codex-native` the receipt covers:
+
+1. The runner process.
+2. Every recorded app-server process group. While the recorded leader runs,
+   each process in its group is owned, snapshotted, stopped and verified.
+3. Each terminal the runner still claims, such as the Codex TUI, with its pane
+   process tree. The TUI is a replaceable view of the app-server. A TUI that
+   the runner closed earlier is not part of the receipt.
+
+The kernel reuses a PID only when no process uses it as a group id. If another
+process now holds the recorded leader's PID, the recorded group is gone, and
+the host signals nothing in it. If the leader has exited but processes remain
+in its group, the host cannot tell them from a later group with the same id.
+It reports them as `incomplete` and does not signal them.
+
+A Codex session whose runner closed its app-server and exited is proven
+`already_absent` from the recorded group. A Codex runner with no recorded
+app-server and no claimed terminal is `unproven`.
+
+OpenCode also keeps a server outside any terminal, but that server does not
+lead its own process group and has no registry entry. The operation refuses
+`opencode-native`, and every harness not named here, with
+`unsupported_harness`.
+
+A host without POSIX process groups, such as a Windows host, cannot verify an
+app-server group. The runner records no group there, and the host refuses
+`codex-native` with `unsupported_harness` before it signals anything.
+
+### Procedure
+
+1. The API server refuses `ownership_unknown` when the session has no host and
+   runner binding of its own. A sub-agent on its parent's runner has none.
+2. The API server refuses `runner_connected` while the runner connection is
+   live. Stop a live session with the `stop_session` event. A `codex-native`
+   session is the exception. The API server asks the connected runner for the
+   session's open terminals. If the runner lists one, such as a Codex TUI, the
+   API server refuses `native_view_attached`. If the runner cannot answer, the
+   API server refuses `runner_connected`. If the runner lists none, the API
+   server sends the runner the `stop_session` event and marks the runner's
+   sessions as intentionally stopped, so the disconnect is not reported as a
+   crash. It then continues with step 3. The host stops the live runner in
+   step 5, so the receipt is `stopped`.
+3. The host reads the owner record for the exact runner ID. A missing or
+   invalid record refuses `ownership_unknown`. A record for another session,
+   host or endpoint refuses `scope_mismatch`.
+4. The host takes the record's lock; if an orphan sweep holds it for 30
+   seconds, the host refuses `owner_busy`. The host snapshots the pane
+   process trees of the claimed tmux servers. It adds the snapshot to the
+   entries that the orphan sweep or an earlier incomplete stop kept, and
+   writes them into the owner record. If tmux cannot list the panes of a
+   server that is still there, the host refuses `process_pending` and
+   signals nothing.
+5. If the recorded runner process is live, the host stops it. A runner that
+   the host still tracks goes through the same stop as `host.stop_runner`,
+   including the custody check and recorded grace of a durable owner. Other
+   runners get SIGTERM, a bounded wait, then SIGKILL. If the process is still
+   live, the host refuses `process_pending`.
+6. The host ends each terminal tmux server that the runner claimed. If a
+   server cannot be ended, the host refuses `process_pending`. Servers ended
+   before it stay ended.
+7. The host sends SIGTERM, then SIGKILL, to each snapshotted process that is
+   still running with its snapshotted start stamp. If one still runs, the
+   host keeps it in the owner record and returns `incomplete` with its PID.
+8. If the record names no terminal of the runner, the host returns
+   `unproven`. Nothing shows what happened to the runner's pane processes.
+9. The host writes the receipt into the owner record and returns it.
+
+The result is `stopped` when step 5, 6 or 7 ended a live process. The result
+is `already_absent` when nothing was live. An `incomplete` or `unproven`
+result is not a receipt: the API server does not record an ended state for
+it.
+
+Which terminal endings can reach a receipt:
+
+| How the terminal ended | Result |
+|---|---|
+| The terminal is still there when the stop runs | `stopped` or `already_absent` |
+| The orphan sweep reaped it for a recorded runner | `already_absent`, or `incomplete` while a snapshotted process runs |
+| The runner closed it: the native CLI exited, a session stop, or a runner shutdown | `unproven` |
+| A host build without the sweep record reaped it | `unproven` |
+
+The runner does not record a terminal that it closes itself. If the record
+names another terminal of the same runner, a terminal that the runner closed
+earlier is not part of the receipt. A repeated
+request returns the stored receipt and signals nothing.
+
+Only a missing process, or an exited process not yet reaped, proves the runner
+gone. If a live process holds the recorded PID with another start stamp, the
+PID was reused or the clock moved. The host cannot tell these apart, so it
+refuses `record_mismatch` and signals nothing. A record from another PID
+namespace or boot refuses `unavailable_probe`.
+
+A refusal before step 5 signals nothing. A `process_pending` or
+`unavailable_probe` refusal at step 5 or later can follow a partial stop: the
+host may already have signalled the runner or ended some terminals. Retry
+it. The owner record keeps the snapshot, so a retry checks every owned
+process again.
+
+The operation signals only the recorded runner and the snapshotted pane
+process trees of terminals that runner claimed. It does not search for
+processes by name, and it does not restart the host or the API server.
+
+See [Stop Session Owner](../omnigent/server/API.md#stop-session-owner) for the
+request and the response fields.
+
 ## Refusal categories
 
 Custody commands use `owner_busy`, `scope_mismatch`, `config_mismatch`,
@@ -273,11 +461,17 @@ Custody commands use `owner_busy`, `scope_mismatch`, `config_mismatch`,
 Host relaunch adds `binding_mismatch` and `harness_mismatch`. API maintenance
 uses `record_mismatch`, `config_mismatch`, `occupied_port`, `process_pending`
 and `unavailable_probe`, plus `unsupported_restart` for unqualified launch
-recipes. Errors do not include raw process output or environment values.
+recipes. A session owner stop uses `ownership_unknown`, `scope_mismatch`,
+`runner_connected`, `native_view_attached`, `host_unavailable`, `unsupported_harness`,
+`record_mismatch`, `unavailable_probe`, `process_pending` and `owner_busy`. Errors do not include raw process output or environment values.
 Refusals do not authorize further destructive cleanup. See
 [exact end](#exact-end) for refusals after an authorized SIGTERM.
 
 ## Evidence and next steps
+
+`tests/host/test_runner_owner.py`, `tests/host/test_stop_session_owner.py` and
+`tests/server/integration/test_session_owner_stop.py` cover the session owner
+stop with real child processes as runners and a fake host.
 
 Unit and integration suites cover the custody records, locks, receipts, exact
 end, launch receipt, API maintenance and host retention:

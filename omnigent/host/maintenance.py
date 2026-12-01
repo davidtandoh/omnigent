@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import os
 import time
@@ -133,9 +134,15 @@ class HostMaintenanceJanitor:
             return await _run_sync_stage(reconcile_codex_native_process_registry)
 
         async def _reap_terminals() -> object:
+            from omnigent.host.runner_owner import reap_owned_terminal
             from omnigent.inner.terminal import reap_orphaned_terminals
+            from omnigent.process_logging import data_dir
 
-            return await _run_sync_stage(reap_orphaned_terminals)
+            return await _run_sync_stage(
+                functools.partial(
+                    reap_orphaned_terminals, functools.partial(reap_owned_terminal, data_dir())
+                )
+            )
 
         async def _reap_native_bridge_dirs() -> object:
             from omnigent.native.native_bridge_common import reap_orphaned_native_bridge_dirs

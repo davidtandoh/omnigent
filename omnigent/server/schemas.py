@@ -873,6 +873,46 @@ class ConversationObject(BaseModel):
     labels: dict[str, str] = Field(default_factory=dict)
 
 
+class SessionOwnerStopResponse(BaseModel):
+    """
+    Result of ``POST /v1/sessions/{id}/stop-owner``.
+
+    :param schema_version: Always ``1``; reject other values.
+    :param session_id: The session the request named.
+    :param runner_id: The runner bound to that session, if any.
+    :param host_id: The host that owns that runner, if any.
+    :param result: ``"stopped"`` when a live owned process was ended,
+        ``"already_absent"`` when every owned process was already gone,
+        ``"incomplete"`` when an owned process outlived the stop (not a
+        proof; retry), ``"unproven"`` when the host has no record of the
+        runner's terminals to verify (not a proof), ``"refused"`` when
+        ownership could not be established.
+    :param reason: Refusal category, e.g. ``"ownership_unknown"``; ``None``
+        unless ``result`` is ``"refused"``.
+    :param ended_at: Unix seconds at which the host proved absence.
+    :param runner: ``"stopped"`` or ``"absent"`` for the runner process.
+    :param terminals_stopped: Runner-claimed terminal servers the host ended.
+    :param terminals_absent: Runner-claimed terminals with no live server.
+    :param owner: Exact runner process identity the host verified:
+        ``pid``, ``started_at``, ``pid_ns`` and ``boot_id``.
+    :param surviving_pids: Owned processes still running; set only when
+        ``result`` is ``"incomplete"``.
+    """
+
+    schema_version: Literal[1] = 1
+    session_id: str
+    runner_id: str | None = None
+    host_id: str | None = None
+    result: Literal["stopped", "already_absent", "incomplete", "unproven", "refused"]
+    reason: str | None = None
+    ended_at: int | None = None
+    runner: Literal["stopped", "absent"] | None = None
+    terminals_stopped: int | None = None
+    terminals_absent: int | None = None
+    owner: dict[str, Any] | None = None
+    surviving_pids: list[int] | None = None
+
+
 class ConversationDeleted(BaseModel):
     """
     Confirmation payload returned after deleting a conversation.
@@ -2606,6 +2646,9 @@ class SessionResponse(BaseModel):
     :param todos: Current native Plan items reported by a harness. Each has
         ``content``, ``status``, and ``activeForm``. Persisted in conversation
         metadata; empty before the first report or after an explicit clear.
+    :param native_terminal_state: ``"ended"`` once the session's required
+        native terminal ended with no replacement; ``None`` otherwise.
+    :param native_terminal_ended_at: Unix seconds of that end; ``None`` otherwise.
     :param model_options: Runner-owned model-picker options for native
         sessions. Claude supplies launch-time gateway aliases; Codex includes
         each model's supported reasoning efforts. Empty while unavailable.
@@ -2695,6 +2738,8 @@ class SessionResponse(BaseModel):
     git_branch: str | None = None
     archived: bool = False
     todos: list[dict[str, Any]] = Field(default_factory=list)
+    native_terminal_state: Literal["ended"] | None = None
+    native_terminal_ended_at: int | None = None
     model_options: list[NativeModelOption] = Field(default_factory=list)
     inference_configured: bool = False
     inference_error: str | None = None

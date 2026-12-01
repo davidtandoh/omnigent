@@ -204,6 +204,18 @@ class _CapturingResourceRegistry:
         """
         self._terminal_exit_publisher = publisher
 
+    def set_required_terminal_state_publisher(
+        self,
+        publisher: Callable[[Any], None],
+    ) -> None:
+        """
+        Accept the required-terminal state publisher installed by the runner app.
+
+        :param publisher: Callable receiving a required-terminal state.
+        :returns: None.
+        """
+        self._required_terminal_state_publisher = publisher
+
     def compute_default_env_root(self, session_id: str, agent_spec: Any) -> str | None:
         """Return the runner workspace as the default cwd, or None.
 

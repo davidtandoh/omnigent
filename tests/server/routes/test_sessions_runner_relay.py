@@ -295,6 +295,86 @@ class _ScriptedRunnerClient:
         return _ScriptedStreamResponse(self._release, self._events)
 
 
+@pytest.mark.asyncio
+async def test_relay_records_and_clears_the_native_terminal_ended_state(db_uri: str) -> None:
+    """
+    The runner's native-terminal state becomes the session's durable ended record.
+
+    ``ended`` stores the exit time; a later ``live`` (a replacement terminal)
+    clears it, so a restarted session never reads as ended.
+    """
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation()
+    release = asyncio.Event()
+    release.set()
+    exited = [
+        {"type": "session.status", "status": "running"},
+        {
+            "type": "session.native_terminal",
+            "state": "ended",
+            "ended_at": 1_796_030_868,
+            "exit_status": 0,
+        },
+        {"type": "session.status", "status": "idle"},
+    ]
+    try:
+        await _relay_runner_stream_once(
+            conv.id,
+            _ScriptedRunnerClient(release, exited),
+            store,  # type: ignore[arg-type]
+        )
+        ended = store.get_conversation(conv.id)
+        assert ended is not None and ended.native_terminal_ended_at == 1_796_030_868
+        assert sessions_module._session_status_cache.get(conv.id) == "idle"
+
+        relaunched = [{"type": "session.native_terminal", "state": "live", "ended_at": None}]
+        await _relay_runner_stream_once(
+            conv.id,
+            _ScriptedRunnerClient(release, relaunched),
+            store,  # type: ignore[arg-type]
+        )
+        live = store.get_conversation(conv.id)
+        assert live is not None and live.native_terminal_ended_at is None
+    finally:
+        sessions_module._session_status_cache.pop(conv.id, None)
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"type": "session.native_terminal", "state": "ended"},
+        {"type": "session.native_terminal", "state": "ended", "ended_at": "1796030868"},
+        {"type": "session.native_terminal", "state": "ended", "ended_at": True},
+        {"type": "session.native_terminal", "state": "ended", "ended_at": -1},
+        {"type": "session.native_terminal", "state": "stopped", "ended_at": 1_796_030_868},
+    ],
+    ids=["no-time", "string-time", "bool-time", "negative-time", "unknown-state"],
+)
+@pytest.mark.asyncio
+async def test_relay_ignores_a_malformed_native_terminal_state(
+    db_uri: str, event: dict[str, Any]
+) -> None:
+    """A frame that does not state a valid exit time never records an ended state."""
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation()
+    release = asyncio.Event()
+    release.set()
+
+    await _relay_runner_stream_once(
+        conv.id,
+        _ScriptedRunnerClient(release, [event]),
+        store,  # type: ignore[arg-type]
+    )
+
+    loaded = store.get_conversation(conv.id)
+    assert loaded is not None and loaded.native_terminal_ended_at is None
+
+
 @pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled"])
 @pytest.mark.asyncio
 async def test_subagent_activity_waits_for_final_idle_after_buffered_turns(

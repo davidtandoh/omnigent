@@ -1137,6 +1137,56 @@ async def test_readiness_failure_records_app_server_state_before_cleanup(
     assert "--listen" not in repr(snapshot)
 
 
+@pytest.mark.parametrize("recorded", [True, False], ids=["host-launched", "no-owner-record"])
+async def test_spawned_app_server_group_is_recorded_for_its_runner_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recorded: bool
+) -> None:
+    """
+    The runner records its app-server process group for the host's owner stop.
+
+    The app-server leads its own process group, so a runner crash leaves it
+    running. The host can end and verify only what the runner recorded. A
+    runner the host did not launch has no owner record, and none is created.
+    """
+    from omnigent.host.runner_owner import read_runner_owner, write_runner_owner
+    from omnigent.process_logging import DATA_DIR_ENV_VAR
+    from omnigent.runner.identity import RUNNER_ID_ENV_VAR
+
+    data = tmp_path / "data"
+    data.mkdir()
+    runner_id = "runner_token_codex_owner_record"
+    monkeypatch.setenv(DATA_DIR_ENV_VAR, str(data))
+    monkeypatch.setenv(RUNNER_ID_ENV_VAR, runner_id)
+    if recorded:
+        # The host writes the record when it launches the runner: this process.
+        write_runner_owner(
+            data,
+            session_id="conv_codex_owner",
+            runner_id=runner_id,
+            host_id="host_codex_owner",
+            endpoint="http://localhost:8000",
+            harness="codex-native",
+            pid=os.getpid(),
+        )
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    server = _test_app_server(tmp_path, tmp_path / "codex-home", tmp_path / "bridge", workspace)
+    # A real process standing in for the Codex app-server.
+    server.app_server_command = ("sh", "-c", "sleep 300", "codex")
+
+    await server._spawn_app_server_process("unix:///tmp/codex.sock")
+    try:
+        assert server.proc is not None
+        assert os.getpgid(server.proc.pid) == server.proc.pid
+        if recorded:
+            groups = read_runner_owner(data, runner_id).process_groups
+            assert [group.pid for group in groups] == [server.proc.pid]
+        else:
+            assert not (data / "runner-owners").exists()
+    finally:
+        await server.close()
+
+
 async def test_session_app_server_launches_through_the_configured_wrapper(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

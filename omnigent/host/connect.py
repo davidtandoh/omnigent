@@ -143,6 +143,8 @@ from omnigent.host.frames import (
     HostStatResultFrame,
     HostStopRunnerFrame,
     HostStopRunnerResultFrame,
+    HostStopSessionOwnerFrame,
+    HostStopSessionOwnerResultFrame,
     HostStoreSecretFrame,
     HostStoreSecretResultFrame,
     HostWorkspaceCallFrame,
@@ -163,6 +165,15 @@ from omnigent.host.git_worktree import (
 )
 from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.maintenance import HostMaintenanceJanitor
+from omnigent.host.runner_owner import (
+    OwnerStopIncomplete,
+    OwnerStopUnproven,
+    RunnerOwnerError,
+    end_runner_owner,
+    read_runner_owner,
+    stop_exact_process,
+    write_runner_owner,
+)
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.host.session_env import consume_session_env_handoff
 from omnigent.inner import _proc
@@ -1487,6 +1498,8 @@ class HostProcess:
         # Strong refs to detached runner stops (supersede / abandoned spawn),
         # for the same GC reason.
         self._runner_stop_tasks: set[asyncio.Task[None]] = set()
+        # Runner ids with a session-owner stop in progress.
+        self._owner_stops: set[str] = set()
         # Strong ref to the orphan-reaper task (see :meth:`_orphan_reaper_loop`).
         self._reaper_task: asyncio.Task[None] | None = None
         # Host-owned machine-global cleanup. Runner exits trigger background
@@ -2492,6 +2505,8 @@ class HostProcess:
             environment_digest=environment_digest,
             create_time=_proc.process_create_time(proc.pid),
         )
+        if frame.session_id:
+            self._record_runner_owner(runner_id, frame.session_id, frame.harness, proc.pid)
         launch_context = current_scheduled_run()
         with scheduled_run_scope(None, session_id=frame.session_id):
             watcher = asyncio.create_task(
@@ -2900,6 +2915,159 @@ class HostProcess:
             # window, then move on.
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=5.0)
+
+    def _record_runner_owner(
+        self, runner_id: str, session_id: str, harness: str | None, pid: int
+    ) -> None:
+        """Record the launched runner's exact process for a later owner stop.
+
+        A launch never fails for a missing record. A later
+        ``host.stop_session_owner`` for this runner then refuses.
+        """
+        try:
+            write_runner_owner(
+                data_dir(),
+                session_id=session_id,
+                runner_id=runner_id,
+                host_id=self._identity.host_id,
+                endpoint=self._server_url,
+                harness=harness,
+                pid=pid,
+            )
+        except (OSError, ValueError, psutil.Error):
+            _logger.warning(
+                "Could not record the owner of runner %s for session %s",
+                runner_id,
+                session_id,
+                exc_info=True,
+            )
+
+    async def _stop_owner_runner(
+        self, frame: HostStopRunnerFrame, process: psutil.Process
+    ) -> None:
+        """Stop a session owner's verified live runner process.
+
+        A runner this host still tracks goes through the same claim and finish
+        as ``host.stop_runner``: custody verification and the recorded grace
+        for a durable owner, custody detach and the maintenance trigger. It
+        stays tracked when that stop refuses or the process outlives it.
+
+        :param frame: A stop naming the owner's session and runner.
+        :param process: The runner process the owner record verified.
+        :raises RunnerOwnerError: The custody refusal of a tracked runner.
+        """
+        stop_result: HostStopRunnerResultFrame | None = None
+        async with self._runner_lifecycle_lock:
+            handle = self._runners.get(frame.runner_id)
+            if handle is not None and handle.proc.pid == process.pid:
+                self._claim_runner_for_stop(frame)
+                if self._stop_needs_custody(frame, handle):
+                    stop_result = await self._finish_stop(frame, handle)
+            else:
+                handle = None
+        if handle is None:
+            await asyncio.to_thread(stop_exact_process, process)
+            return
+        if stop_result is None:
+            stop_result = await self._finish_stop(frame, handle)
+        if stop_result.status != "stopped":
+            raise RunnerOwnerError(stop_result.error or "process_pending")
+        if await asyncio.to_thread(handle.proc.poll) is None:
+            self._runners.setdefault(frame.runner_id, handle)
+            handle.stop_requested = False
+
+    async def _handle_stop_session_owner(
+        self, frame: HostStopSessionOwnerFrame
+    ) -> HostStopSessionOwnerResultFrame:
+        """Stop, or prove absent, the runner this host recorded for one session.
+
+        The owner record is the only authority. A missing record, another
+        session, host or server, or an unverifiable process each refuse
+        before any signal. ``process_pending`` and ``unavailable_probe`` can
+        also follow a partial stop.
+
+        :param frame: The request, naming the exact session and runner.
+        :returns: The durable receipt, a named refusal, ``incomplete`` with
+            the owned processes that outlived the stop, or ``unproven`` when
+            the owner record holds no terminal of the runner.
+        """
+        if frame.runner_id in self._owner_stops:
+            return HostStopSessionOwnerResultFrame(
+                request_id=frame.request_id, status="refused", reason="owner_busy"
+            )
+        self._owner_stops.add(frame.runner_id)
+        loop = asyncio.get_running_loop()
+        stop_frame = HostStopRunnerFrame(
+            request_id=frame.request_id,
+            runner_id=frame.runner_id,
+            session_id=frame.session_id,
+        )
+
+        def stop_runner(process: psutil.Process) -> None:
+            asyncio.run_coroutine_threadsafe(
+                self._stop_owner_runner(stop_frame, process), loop
+            ).result()
+
+        try:
+            record = await asyncio.to_thread(read_runner_owner, data_dir(), frame.runner_id)
+            if (record.session_id, record.host_id, record.endpoint) != (
+                frame.session_id,
+                self._identity.host_id,
+                self._server_url,
+            ):
+                raise RunnerOwnerError("scope_mismatch")
+            try:
+                receipt = await asyncio.to_thread(
+                    end_runner_owner, data_dir(), record, stop_runner=stop_runner
+                )
+            except OwnerStopIncomplete as exc:
+                _logger.warning(
+                    "Session owner stop for runner %s incomplete: %s", frame.runner_id, exc
+                )
+                return HostStopSessionOwnerResultFrame(
+                    request_id=frame.request_id,
+                    status="incomplete",
+                    surviving_pids=exc.surviving_pids,
+                    owner=record.owner.as_dict(),
+                )
+            except OwnerStopUnproven as exc:
+                _logger.warning(
+                    "Session owner stop for runner %s unproven: %s", frame.runner_id, exc
+                )
+                return HostStopSessionOwnerResultFrame(
+                    request_id=frame.request_id,
+                    status="unproven",
+                    runner=exc.runner,
+                    owner=record.owner.as_dict(),
+                )
+        except RunnerOwnerError as exc:
+            return HostStopSessionOwnerResultFrame(
+                request_id=frame.request_id, status="refused", reason=str(exc)
+            )
+        except psutil.Error:
+            _logger.warning("Session owner stop for runner %s: probe failed", frame.runner_id)
+            return HostStopSessionOwnerResultFrame(
+                request_id=frame.request_id, status="refused", reason="unavailable_probe"
+            )
+        except OSError:
+            _logger.warning(
+                "Session owner stop for runner %s: owner record not written", frame.runner_id
+            )
+            return HostStopSessionOwnerResultFrame(
+                request_id=frame.request_id, status="refused", reason="process_pending"
+            )
+        finally:
+            self._owner_stops.discard(frame.runner_id)
+        _logger.info("Session owner stop for runner %s: %s", frame.runner_id, receipt.result)
+        return HostStopSessionOwnerResultFrame(
+            request_id=frame.request_id,
+            status=receipt.result,
+            ended_at=receipt.ended_at,
+            runner=receipt.runner,
+            terminals_stopped=receipt.terminals_stopped,
+            terminals_absent=receipt.terminals_absent,
+            owner=record.owner.as_dict(),
+        )
 
     def _track_pending_runner_launch(
         self, runner_id: str, completion: asyncio.Future[None]
@@ -6680,6 +6848,10 @@ class HostProcess:
             await self._send_text(ws, self._encode_frame(stop_result))
         elif isinstance(frame, HostRunnerStatusFrame):
             await self._send_text(ws, self._encode_frame(await self._handle_runner_status(frame)))
+        elif isinstance(frame, HostStopSessionOwnerFrame):
+            await self._send_text(
+                ws, self._encode_frame(await self._handle_stop_session_owner(frame))
+            )
         elif isinstance(frame, HostStatFrame):
             # Even a single metadata lookup can block on a mounted filesystem.
             stat_result = await asyncio.to_thread(self._handle_stat, frame)

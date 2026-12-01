@@ -158,6 +158,9 @@ class Conversation:
         dict when no LLM calls have been recorded yet.
     :param session_todos: Latest native Plan display snapshot, restored after
         Server restart without invoking the harness or replaying task work.
+    :param native_terminal_ended_at: Unix seconds at which the session's
+        required native terminal ended with no replacement; ``None`` while one
+        is live or none was ever reported.
     :param reasoning_effort: Per-session reasoning-effort hint,
         e.g. ``"high"``. ``None`` means use the agent default.
         Set at session creation via ``POST /v1/sessions`` metadata
@@ -308,6 +311,7 @@ class Conversation:
     session_state: dict[str, Any] = field(default_factory=dict)
     session_usage: dict[str, Any] = field(default_factory=dict)
     session_todos: list[dict[str, Any]] = field(default_factory=list)
+    native_terminal_ended_at: int | None = None
     reasoning_effort: str | None = None
     model_override: str | None = None
     inference_snapshot: dict[str, Any] | None = None

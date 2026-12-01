@@ -948,9 +948,12 @@ def register_resource_routes(
         session_id: str,
         terminal_id: str,
     ) -> JSONResponse:
+        # A terminal whose process already exited is reported as that exit
+        # and reads as not found, as when the exit watcher wins the race.
         closed = await resource_registry.close_terminal(
             session_id,
             terminal_id,
+            report_prior_exit=True,
         )
         if not closed:
             return JSONResponse(

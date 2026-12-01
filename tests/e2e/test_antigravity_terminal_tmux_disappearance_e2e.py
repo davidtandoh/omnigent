@@ -237,6 +237,10 @@ async def test_runner_keeps_required_terminal_resource_during_probe_outage(
             async with asyncio.timeout(_TIMEOUT_S):
                 while "ready" not in (terminal.last_pane_text() or ""):
                     await asyncio.sleep(0.02)
+            # Launching a required terminal reports it live; only that event is expected.
+            launched = events.get_nowait()
+            assert (launched["type"], launched["state"]) == ("session.native_terminal", "live")
+            assert events.empty()
             outage_flag.touch()
             required_probes = 2 * (terminal_mod._IDLE_EXIT_FAILURE_THRESHOLD + 1)
             async with asyncio.timeout(_TIMEOUT_S):

@@ -112,6 +112,8 @@ CAP_WORKSPACE_API = "workspace_api"
 # The host's runners accept session messages up to ``SESSION_MESSAGE_MAX_CHARS``
 # (32,000) instead of 8,000, so automations can send long instructions:
 CAP_LONG_SESSION_MESSAGES = "long_session_messages"
+# The host records each runner it launches and answers ``host.stop_session_owner``.
+CAP_STOP_SESSION_OWNER = "stop_session_owner"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -138,6 +140,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_HARNESS_LOGIN,
     CAP_CLONE_REPOSITORY,
     CAP_LONG_SESSION_MESSAGES,
+    CAP_STOP_SESSION_OWNER,
 ]
 # The workspace API needs the optional `omnigent[workspace-api]` extra.
 if importlib.util.find_spec("connectrpc") is not None:
@@ -258,6 +261,8 @@ class HostFrameKind(str, Enum):
     RUNNER_EXITED = "host.runner_exited"
     RUNNER_STATUS = "host.runner_status"
     RUNNER_STATUS_RESULT = "host.runner_status_result"
+    STOP_SESSION_OWNER = "host.stop_session_owner"
+    STOP_SESSION_OWNER_RESULT = "host.stop_session_owner_result"
     STAT = "host.stat"
     STAT_RESULT = "host.stat_result"
     LIST_DIR = "host.list_dir"
@@ -613,6 +618,56 @@ class HostRunnerStatusResultFrame:
 
     request_id: str
     status: str
+
+
+@dataclass
+class HostStopSessionOwnerFrame:
+    """Server → host: stop, or prove absent, the runner owning one session.
+
+    The host acts only on the runner it recorded for this exact session and
+    runner id. See :mod:`omnigent.host.runner_owner`.
+
+    :param request_id: Unique id for correlating the result, e.g. ``"req_so_1"``.
+    :param session_id: Exact session scope, e.g. ``"conv_abc123"``.
+    :param runner_id: Runner bound to that session, e.g. ``"runner_token_abc..."``.
+    """
+
+    request_id: str
+    session_id: str
+    runner_id: str
+
+
+@dataclass
+class HostStopSessionOwnerResultFrame:
+    """Host → server: the durable result of a session-owner stop.
+
+    :param request_id: Correlates to the :class:`HostStopSessionOwnerFrame`.
+    :param status: ``"stopped"`` when a live owned process was ended,
+        ``"already_absent"`` when every owned process was already gone,
+        ``"incomplete"`` when an owned process outlived the stop,
+        ``"unproven"`` when the owner record holds no terminal to verify, or
+        ``"refused"`` when ownership could not be established.
+    :param reason: Refusal category, e.g. ``"ownership_unknown"``; ``None``
+        unless ``status`` is ``"refused"``.
+    :param ended_at: Unix seconds at which absence was proven.
+    :param runner: ``"stopped"`` or ``"absent"`` for the runner process itself.
+    :param terminals_stopped: Claimed terminal tmux servers this stop ended.
+    :param terminals_absent: Claimed terminal directories with no live server.
+    :param owner: Exact identity of the runner process: ``pid``, ``started_at``,
+        ``pid_ns`` and ``boot_id``.
+    :param surviving_pids: Owned processes still running; set only when
+        ``status`` is ``"incomplete"``.
+    """
+
+    request_id: str
+    status: str
+    reason: str | None = None
+    ended_at: int | None = None
+    runner: str | None = None
+    terminals_stopped: int | None = None
+    terminals_absent: int | None = None
+    owner: dict[str, object] | None = None
+    surviving_pids: list[int] | None = None
 
 
 @dataclass
@@ -1724,6 +1779,8 @@ HostFrame = (
     | HostRunnerExitedFrame
     | HostRunnerStatusFrame
     | HostRunnerStatusResultFrame
+    | HostStopSessionOwnerFrame
+    | HostStopSessionOwnerResultFrame
     | HostStatFrame
     | HostStatResultFrame
     | HostListDirFrame
@@ -1972,6 +2029,30 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "kind": HostFrameKind.RUNNER_STATUS_RESULT.value,
                 "request_id": frame.request_id,
                 "status": frame.status,
+            }
+        )
+    if isinstance(frame, HostStopSessionOwnerFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.STOP_SESSION_OWNER.value,
+                "request_id": frame.request_id,
+                "session_id": frame.session_id,
+                "runner_id": frame.runner_id,
+            }
+        )
+    if isinstance(frame, HostStopSessionOwnerResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.STOP_SESSION_OWNER_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "reason": frame.reason,
+                "ended_at": frame.ended_at,
+                "runner": frame.runner,
+                "terminals_stopped": frame.terminals_stopped,
+                "terminals_absent": frame.terminals_absent,
+                "owner": frame.owner,
+                "surviving_pids": frame.surviving_pids,
             }
         )
     if isinstance(frame, HostStatFrame):
@@ -2835,6 +2916,14 @@ def _decode_known_host_frame(
             return _decode_runner_status(msg)
         case HostFrameKind.RUNNER_STATUS_RESULT:
             return _decode_runner_status_result(msg)
+        case HostFrameKind.STOP_SESSION_OWNER:
+            return HostStopSessionOwnerFrame(
+                request_id=_required_str(msg, "request_id"),
+                session_id=_required_str(msg, "session_id"),
+                runner_id=_required_str(msg, "runner_id"),
+            )
+        case HostFrameKind.STOP_SESSION_OWNER_RESULT:
+            return _decode_stop_session_owner_result(msg)
         case HostFrameKind.STAT:
             return _decode_stat(msg)
         case HostFrameKind.STAT_RESULT:
@@ -3267,6 +3356,34 @@ def _decode_runner_status_result(
     return HostRunnerStatusResultFrame(
         request_id=_required_str(msg, "request_id"),
         status=_required_str(msg, "status"),
+    )
+
+
+def _decode_stop_session_owner_result(msg: _JsonObject) -> HostStopSessionOwnerResultFrame:
+    """Decode a host.stop_session_owner_result frame.
+
+    :param msg: Decoded frame object.
+    :returns: Typed result frame.
+    """
+    owner = msg.get("owner")
+    if owner is not None and not isinstance(owner, dict):
+        raise ValueError("stop_session_owner_result owner must be an object")
+    surviving_pids = msg.get("surviving_pids")
+    if surviving_pids is not None and (
+        not isinstance(surviving_pids, list)
+        or not all(isinstance(pid, int) and not isinstance(pid, bool) for pid in surviving_pids)
+    ):
+        raise ValueError("stop_session_owner_result surviving_pids must be a list of integers")
+    return HostStopSessionOwnerResultFrame(
+        request_id=_required_str(msg, "request_id"),
+        status=_required_str(msg, "status"),
+        reason=_optional_nullable_str(msg, "reason"),
+        ended_at=_optional_nullable_int(msg, "ended_at"),
+        runner=_optional_nullable_str(msg, "runner"),
+        terminals_stopped=_optional_nullable_int(msg, "terminals_stopped"),
+        terminals_absent=_optional_nullable_int(msg, "terminals_absent"),
+        owner=owner,
+        surviving_pids=surviving_pids,
     )
 
 

@@ -165,6 +165,7 @@ from omnigent.runner.native_controls import build_native_controls
 from omnigent.runner.policy_proxy import _evaluate_policy_via_omnigent
 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.runner.resource_registry import (
+    RequiredTerminalState,
     SessionResourceRegistry,
     TerminalExitEvent,
     TerminalLifecycle,
@@ -2609,6 +2610,20 @@ def create_runner_app(
         _release_required_terminal_session(event)
 
     resource_registry.set_terminal_exit_publisher(_publish_terminal_exit)
+
+    def _publish_required_terminal_state(state: RequiredTerminalState) -> None:
+        # The server stores this as the session's native-terminal ended record.
+        _publish_event(
+            state.session_id,
+            {
+                "type": "session.native_terminal",
+                "state": state.state,
+                "ended_at": state.ended_at,
+                "exit_status": state.exit_status,
+            },
+        )
+
+    resource_registry.set_required_terminal_state_publisher(_publish_required_terminal_state)
 
     from omnigent.runtime.filesystem_registry import (
         FilesystemRegistry,

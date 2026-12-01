@@ -25,7 +25,7 @@ from fastapi import (
     WebSocketException,
     status,
 )
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
@@ -189,6 +189,7 @@ from omnigent.server.routes._sessions.helpers import (
     _forward_session_change_to_runner,
     _get_runner_client,
     _grant_default_public,
+    _HostRunnerStopAttempt,
     _is_codex_native_subagent,
     _live_settings_change,
     _LiveSettingsChange,
@@ -223,6 +224,7 @@ from omnigent.server.routes._sessions.helpers import (
     _session_status_from_cache,
     _set_read_state,
     _start_managed_launch_task,
+    _stop_session_via_runner,
     _surface_model_change_forward_failure,
     _title_content_from_item,
     _validate_terminal_launch_args,
@@ -246,6 +248,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _is_native_terminal_session,
     _labels_for_viewer,
     _mark_session_moving,
+    _owns_host_runner,
     _persist_external_conversation_item,
     _persist_model_change_note,
     _publish_runner_recovered_status,
@@ -255,6 +258,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _session_is_starting,
     _settle_orphaned_running_rows,
     _spawn_archive_stop,
+    _stop_host_runner_intentionally,
     _validate_session_model_selection,
     ensure_runner_connected,
 )
@@ -276,6 +280,7 @@ from omnigent.server.schemas import (
     SessionList,
     SessionListItem,
     SessionManagedHostRequest,
+    SessionOwnerStopResponse,
     SessionProjectSummary,
     SessionPullRequestSummary,
     SessionResponse,
@@ -290,6 +295,7 @@ from omnigent.server.session_orchestration import (
     require_named_source_private,
     require_orchestration_source,
 )
+from omnigent.server.session_owner_stop import refused_owner_stop, stop_session_owner
 from omnigent.server.snapshot_reads import run_snapshot_read
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
@@ -5677,6 +5683,111 @@ def register_core_routes(
         return response
 
     # ── POST /sessions/{session_id}/managed-host ────────────────
+
+    @router.post(
+        "/sessions/{session_id}/stop-owner",
+        response_model=None,
+        responses={
+            200: {"model": SessionOwnerStopResponse},
+            409: {"model": SessionOwnerStopResponse},
+        },
+    )
+    async def stop_session_owner_route(request: Request, session_id: str) -> JSONResponse:
+        """
+        Stop, or prove absent, a disconnected session's runner and its native processes.
+
+        The host that launched the runner does the work from its own owner
+        record, and refuses when it cannot establish ownership. A live session
+        is stopped with the ``stop_session`` event instead, except a Codex
+        session with no terminal left open: its runner is stopped here.
+
+        :param request: The incoming FastAPI request (for auth).
+        :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+        :returns: 200 with the durable receipt, or 409 with a named refusal,
+            an ``incomplete`` result naming the owned processes still
+            running, or an ``unproven`` result; each body is a
+            :class:`SessionOwnerStopResponse`.
+        :raises OmnigentError: 403/404 unless the caller owns the session.
+        """
+        user_id = _get_user_id(request, auth_provider)
+        await _require_access(
+            user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+        )
+        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conv is None:
+            raise _session_not_found()
+        host_registry = getattr(request.app.state, "host_registry", None)
+        native = _native_coding_agent_for_session(conv)
+
+        async def stop_codex_runner_without_view(
+            owner_stop: Callable[[], Awaitable[SessionOwnerStopResponse]],
+        ) -> SessionOwnerStopResponse:
+            # The Codex app-server owns the session; an open terminal is a view still on it.
+            runner_client = await _get_runner_client(
+                session_id, runner_router, conversation=conv, for_control=True
+            )
+            if runner_client is None:
+                return refused_owner_stop(conv, "runner_connected")
+            try:
+                terminals = await runner_client.get(
+                    f"/v1/sessions/{session_id}/resources/terminals",
+                    params={"limit": "1000"},
+                    timeout=30.0,
+                )
+            except httpx.HTTPError:
+                return refused_owner_stop(conv, "runner_connected")
+            if terminals.status_code != 200:
+                return refused_owner_stop(conv, "runner_connected")
+            if terminals.json().get("data"):
+                return refused_owner_stop(conv, "native_view_attached")
+            try:
+                await _stop_session_via_runner(session_id, runner_router)
+            except OmnigentError:
+                return refused_owner_stop(conv, "runner_connected")
+            results: list[SessionOwnerStopResponse] = []
+
+            async def stop_through_owner(attempt: _HostRunnerStopAttempt) -> bool:
+                attempt.dispatched = True
+                result = await owner_stop()
+                results.append(result)
+                attempt.rejected = result.result == "refused"
+                return result.result in ("stopped", "already_absent")
+
+            assert conv.host_id is not None and conv.runner_id is not None
+            await _stop_host_runner_intentionally(
+                session_id,
+                conv.host_id,
+                conv.runner_id,
+                host_registry,
+                conversation_store,
+                stop=stop_through_owner,
+            )
+            return results[0]
+
+        result = await stop_session_owner(
+            conv,
+            owns_runner=await _owns_host_runner(conv, conversation_store),
+            conversation_store=conversation_store,
+            host_registry=host_registry,
+            stop_connected_runner=(
+                stop_codex_runner_without_view
+                if native is not None and native.harness == "codex-native"
+                else None
+            ),
+        )
+        proven = result.result in ("stopped", "already_absent")
+        if proven:
+            # No runner is left to end a turn that still reads running.
+            await asyncio.to_thread(
+                reconcile_orphaned_running_status,
+                session_id,
+                conversation_store,
+                int(time.time()) - RUNNER_LIVENESS_TTL_S,
+            )
+        return JSONResponse(
+            status_code=200 if proven else 409,
+            content=result.model_dump(mode="json"),
+        )
 
     @router.post(
         "/sessions/{session_id}/managed-host",

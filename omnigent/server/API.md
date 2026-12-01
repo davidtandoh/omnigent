@@ -545,6 +545,34 @@ Fields:
     key in the existing compressed session-state metadata and updated by
     `external_session_todos` events. Empty before the first Plan update.
 
+  native_terminal_state (string or null)
+    `"ended"` after the session's native agent terminal ended and no
+    replacement terminal is running. `null` while a native terminal is
+    live, and for a session that never reported one. The terminal ends
+    when the native CLI exits (for example the user types `/exit`), or
+    when Omnigent closes it (a session stop, or an idle-pane reap). The
+    field describes the native process only: the runner can stay online,
+    and a new message starts a replacement terminal, which sets the field
+    back to `null`. It covers the wrappers whose native agent runs in a
+    required terminal (Claude, Kiro, Antigravity, Cursor, Pi, Goose,
+    Hermes, Devin, Qwen, Kimi).
+
+    A Codex session follows its app-server instead, because the
+    app-server owns that session and its TUI terminal is a replaceable
+    view. The field is `null` while the runner holds an app-server for
+    the session, and `"ended"` once the runner has torn that app-server
+    down (a session delete or reset, a model relaunch, or runner
+    shutdown). Closing the Codex TUI alone does not end the session. After
+    the last Codex TUI closes, call `POST /v1/sessions/{id}/stop-owner`:
+    it stops the runner and its app-server, and records the end. An
+    OpenCode session never sets the field.
+
+  native_terminal_ended_at (integer or null)
+    Unix timestamp (seconds) at which the runner observed that end.
+    `null` whenever `native_terminal_state` is `null`. When the native
+    CLI exits by itself, `status` also leaves `"running"` at this point:
+    it becomes `"idle"` for a normal exit and `"failed"` for a crash.
+
   terminal_pending (boolean, default `false`)
     `true` while the runner is auto-creating the terminal for a
     terminal-first session (claude-native / codex-native), so the Web UI
@@ -900,6 +928,151 @@ files, and the conversation row.
     with 409 rather than a misleading 404; a host-reported git
     failure is still logged and does not block the delete. See
     `designs/SESSION_GIT_WORKTREE.md`.
+
+### Stop Session Owner
+
+```
+POST /v1/sessions/{session_id}/stop-owner
+
+200 OK — the owner is stopped or proven absent; body below
+409 Conflict — refused (`result: "refused"` and a `reason`),
+               incomplete (`result: "incomplete"` and `surviving_pids`),
+               or unproven (`result: "unproven"`)
+404 Not Found — no session with that id
+403 Forbidden — caller is not the session owner
+```
+
+Stops, or proves absent, the runner of a **disconnected** session and the
+native processes that runner owns. The request has no body. The host that
+launched the runner does the work from its own owner record, and refuses when
+it cannot establish ownership. The operation never searches for processes by
+name and never restarts a shared service. See
+[session custody](../../docs/session-custody.md#stop-a-disconnected-sessions-owner)
+for the owner contract and the procedure.
+
+Stop a session whose runner is still connected with the `stop_session` event
+instead; this endpoint refuses it with `runner_connected`. A `codex-native`
+session is the exception, because its app-server, not a terminal, is the
+native owner. If its runner is connected and the runner lists no open terminal
+for the session, for example after `/exit` closed the last Codex TUI, the
+server sends the runner the `stop_session` event and then asks the host for
+the owner stop. The host stops the runner itself, proves the runner and its
+app-server gone, and returns `stopped`. While a terminal is still open, the
+endpoint refuses `native_view_attached`.
+
+```json
+{
+  "schema_version": 1,
+  "session_id": "conv_abc123",
+  "runner_id": "runner_token_abc123",
+  "host_id": "host_abc123",
+  "result": "already_absent",
+  "reason": null,
+  "ended_at": 1796030868,
+  "runner": "absent",
+  "terminals_stopped": 0,
+  "terminals_absent": 1,
+  "owner": {"pid": 4242, "started_at": 1796030000.25,
+            "pid_ns": "pid:[4026531836]", "boot_id": "0b1c..."}
+}
+```
+
+Fields:
+
+  schema_version (integer, required)
+    Always `1`. Reject other values.
+
+  session_id, runner_id, host_id (string; the last two can be null)
+    The session, the runner bound to it, and the host that owns that
+    runner. Together with `owner` they identify the exact owner the
+    result is about.
+
+  result (string, required)
+    One of five receipt states:
+
+    | `result` | HTTP | Proof | Meaning |
+    |---|---|---|---|
+    | `stopped` | 200 | Yes | The host ended a live owned process and proved every owned process gone. |
+    | `already_absent` | 200 | Yes | Every owned process was already gone, including the processes the orphan sweep recorded. |
+    | `incomplete` | 409 | No | An owned process still runs after the stop. `surviving_pids` names it. Retry. |
+    | `unproven` | 409 | No | The owner record holds no terminal of the runner, so the host cannot verify the pane processes. A live runner is still stopped. |
+    | `refused` | 409 | No | The host did not establish ownership, or could not finish the stop. See `reason`. |
+
+    `unproven` is the result when the runner's terminal ended without a
+    record of its pane processes: the runner closed its own terminal (the
+    native CLI exited, a session stop, a runner shutdown), or a host build
+    without this record reaped it. A retry returns `unproven` again.
+
+    The owned processes are the runner process, each terminal tmux server
+    the runner claimed, and each pane process of those servers with all of
+    its descendants. The host snapshots the pane processes and descendants
+    by PID and start time before it stops anything. If the host's orphan
+    sweep reaps a terminal of a recorded runner first, the sweep writes the
+    same snapshot into the owner record, and the stop verifies it.
+
+    For a Codex session the receipt also covers each app-server process
+    group that the runner recorded: the group leader and, while the leader
+    runs, every process in its group. A Codex session whose runner closed
+    its app-server is proven `already_absent` from that record, so it does
+    not return `unproven`. The operation supports `claude-native`,
+    `kiro-native`, `antigravity-native` and `codex-native`; any other
+    harness, OpenCode included, is refused with `unsupported_harness`.
+    A host without POSIX process groups, such as a Windows host, records
+    no app-server group and refuses `codex-native` with
+    `unsupported_harness` before it signals anything.
+
+  reason (string or null)
+    Refusal category when `result` is `"refused"`: `ownership_unknown`,
+    `runner_connected`, `native_view_attached`, `host_unavailable`, `scope_mismatch`,
+    `unsupported_harness`, `record_mismatch`, `unavailable_probe`,
+    `process_pending` or `owner_busy`. `host_unavailable` also covers a
+    host that is offline, too old to answer, or did not answer in time;
+    retry it. `null` otherwise.
+
+    A refusal before any signal leaves every process as it was. These are
+    `ownership_unknown`, `runner_connected`, `native_view_attached`, `scope_mismatch`,
+    `unsupported_harness`, `record_mismatch`, `owner_busy`, and
+    `host_unavailable` when the host never received the request.
+    `process_pending` and `unavailable_probe` can also follow a partial
+    stop: the host may already have signalled the runner or ended some
+    terminals. Retry them; a retry checks every owned process again.
+    For a connected `codex-native` session, the server sends the runner
+    the `stop_session` event before it asks the host, so a host refusal
+    can follow that session stop.
+
+  ended_at (integer or null)
+    Unix timestamp (seconds) at which the host proved absence. `null`
+    for a refusal or an incomplete result.
+
+  runner (string or null)
+    `"stopped"` or `"absent"` for the runner process itself. Also set
+    when `result` is `"unproven"`.
+
+  terminals_stopped, terminals_absent (integer or null)
+    Recorded terminals of the runner: the number the host ended, and the
+    number that had no live server left, including the terminals the orphan
+    sweep reaped.
+
+  owner (object or null)
+    The runner process the host verified: `pid`, `started_at`, `pid_ns`
+    and `boot_id`.
+
+  surviving_pids (array of integers or null)
+    Owned processes still running when `result` is `"incomplete"`. `null`
+    otherwise.
+
+A `stopped` or `already_absent` result is durable. The host keeps it with
+the owner record, so a repeated request returns the same result and signals
+nothing. The server also records it on the session: `native_terminal_state`
+becomes `"ended"`, and `native_terminal_ended_at` becomes `ended_at` unless
+the runner already reported an earlier exit. A `status` that still reads
+`"running"` becomes `"idle"`, because no runner is left to end that turn.
+
+An `incomplete` or `unproven` result is not durable and is not recorded on
+the session.
+The host keeps the snapshot entries that are not yet proven gone with the
+owner record. A repeated request checks those entries again, including a
+descendant that a new parent process adopted, before it returns a receipt.
 
 ### Bind Session Runner
 

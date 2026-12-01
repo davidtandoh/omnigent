@@ -36,6 +36,7 @@ from omnigent.host.frames import (
     HostPluginsResultFrame,
     HostSkillContentFrame,
     HostSkillContentResultFrame,
+    HostStopSessionOwnerResultFrame,
     decode_host_frame,
     encode_host_frame,
     encode_import_local_session_frames,
@@ -1194,6 +1195,58 @@ async def test_host_tunnel_routes_launch_result_to_future(
     assert result["status"] == "launched"
     assert result["runner_id"] == "runner_token_xyz"
     assert result["error"] is None
+
+
+async def test_host_tunnel_routes_owner_stop_result_and_fails_it_on_disconnect(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+) -> None:
+    """
+    The owner-stop receipt reaches its waiter unchanged, and a host that
+    disconnects first fails the waiter instead of leaving it to time out.
+    """
+    app, registry, _store = host_app
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await _send_hello_and_wait(comm, registry)
+    conn = registry.get(_HOST_ID)
+    assert conn is not None
+    loop = asyncio.get_event_loop()
+    answered: asyncio.Future[dict[str, object]] = loop.create_future()
+    unanswered: asyncio.Future[dict[str, object]] = loop.create_future()
+    conn.pending_owner_stops["req_answered"] = answered
+    conn.pending_owner_stops["req_unanswered"] = unanswered
+    owner = {"pid": 4242, "started_at": 1796030000.25, "pid_ns": "pid:[1]", "boot_id": "boot"}
+
+    await comm.send_input(
+        {
+            "type": "websocket.receive",
+            "text": encode_host_frame(
+                HostStopSessionOwnerResultFrame(
+                    request_id="req_answered",
+                    status="already_absent",
+                    ended_at=1_796_030_868,
+                    runner="absent",
+                    terminals_stopped=0,
+                    terminals_absent=1,
+                    owner=owner,
+                )
+            ),
+        },
+    )
+
+    assert await asyncio.wait_for(answered, timeout=budget(2.0)) == {
+        "status": "already_absent",
+        "reason": None,
+        "ended_at": 1_796_030_868,
+        "runner": "absent",
+        "terminals_stopped": 0,
+        "terminals_absent": 1,
+        "owner": owner,
+        "surviving_pids": None,
+    }
+
+    await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+    with pytest.raises(ConnectionError):
+        await asyncio.wait_for(unanswered, timeout=budget(5.0))
 
 
 async def test_host_tunnel_reassembles_chunked_import_session(

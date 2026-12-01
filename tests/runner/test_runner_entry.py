@@ -3270,7 +3270,7 @@ def test_runner_shutdown_closes_terminal_registry(
         monkeypatch.delenv("OMNIGENT_RUNNER_HOST_OWNS_GLOBAL_CLEANUP", raising=False)
     monkeypatch.setattr(
         "omnigent.inner.terminal.reap_orphaned_terminals",
-        lambda: terminal_sweeps.append(1) or 0,
+        lambda _reap_owned: terminal_sweeps.append(1) or 0,
     )
     monkeypatch.setattr(
         "omnigent.native.native_bridge_common.reap_orphaned_native_bridge_dirs",

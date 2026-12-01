@@ -75,6 +75,7 @@ from omnigent.host.frames import (
     HostSkillsResultFrame,
     HostStatResultFrame,
     HostStopRunnerResultFrame,
+    HostStopSessionOwnerResultFrame,
     HostStoreSecretResultFrame,
     HostWorkspaceReplyFrame,
     ImportLocalSessionChunkAssembler,
@@ -968,6 +969,23 @@ async def _receive_loop(
             status_future = conn.pending_runner_status.pop(frame.request_id, None)
             if status_future is not None and not status_future.done():
                 status_future.set_result({"status": frame.status})
+            continue
+
+        if isinstance(frame, HostStopSessionOwnerResultFrame):
+            owner_stop_future = conn.pending_owner_stops.pop(frame.request_id, None)
+            if owner_stop_future is not None and not owner_stop_future.done():
+                owner_stop_future.set_result(
+                    {
+                        "status": frame.status,
+                        "reason": frame.reason,
+                        "ended_at": frame.ended_at,
+                        "runner": frame.runner,
+                        "terminals_stopped": frame.terminals_stopped,
+                        "terminals_absent": frame.terminals_absent,
+                        "owner": frame.owner,
+                        "surviving_pids": frame.surviving_pids,
+                    }
+                )
             continue
 
         if isinstance(frame, HostStatResultFrame):

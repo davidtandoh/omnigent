@@ -12125,6 +12125,162 @@
         "title": "SessionNativeToolItem",
         "type": "object"
       },
+      "SessionOwnerStopResponse": {
+        "description": "Result of `POST /v1/sessions/{id}/stop-owner`.",
+        "properties": {
+          "ended_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Unix seconds at which the host proved absence.",
+            "title": "Ended At"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The host that owns that runner, if any.",
+            "title": "Host Id"
+          },
+          "owner": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Exact runner process identity the host verified: `pid`, `started_at`, `pid_ns` and `boot_id`.",
+            "title": "Owner"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Refusal category, e.g. `\"ownership_unknown\"`; `None` unless `result` is `\"refused\"`.",
+            "title": "Reason"
+          },
+          "result": {
+            "description": "`\"stopped\"` when a live owned process was ended, `\"already_absent\"` when every owned process was already gone, `\"incomplete\"` when an owned process outlived the stop (not a proof; retry), `\"unproven\"` when the host has no record of the runner's terminals to verify (not a proof), `\"refused\"` when ownership could not be established.",
+            "enum": [
+              "stopped",
+              "already_absent",
+              "incomplete",
+              "unproven",
+              "refused"
+            ],
+            "title": "Result",
+            "type": "string"
+          },
+          "runner": {
+            "anyOf": [
+              {
+                "enum": [
+                  "stopped",
+                  "absent"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`\"stopped\"` or `\"absent\"` for the runner process.",
+            "title": "Runner"
+          },
+          "runner_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The runner bound to that session, if any.",
+            "title": "Runner Id"
+          },
+          "schema_version": {
+            "const": 1,
+            "default": 1,
+            "description": "Always `1`; reject other values.",
+            "format": "int64",
+            "title": "Schema Version",
+            "type": "integer"
+          },
+          "session_id": {
+            "description": "The session the request named.",
+            "title": "Session Id",
+            "type": "string"
+          },
+          "surviving_pids": {
+            "anyOf": [
+              {
+                "items": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Owned processes still running; set only when `result` is `\"incomplete\"`.",
+            "title": "Surviving Pids"
+          },
+          "terminals_absent": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Runner-claimed terminals with no live server.",
+            "title": "Terminals Absent"
+          },
+          "terminals_stopped": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Runner-claimed terminal servers the host ended.",
+            "title": "Terminals Stopped"
+          }
+        },
+        "required": [
+          "session_id",
+          "result"
+        ],
+        "title": "SessionOwnerStopResponse",
+        "type": "object"
+      },
       "SessionPageBoundary": {
         "description": "Last visible primary-page row, before family context is appended.",
         "properties": {
@@ -13328,6 +13484,32 @@
             ],
             "description": "Per-session LLM model override, e.g. `\"claude-opus-4-7\"`. `None` means no override is active (the agent's `llm_model` applies). Set via `PATCH /v1/sessions/{id}` or the REPL's `/model` command; both write the same column so the web UI and the TUI stay in sync.",
             "title": "Model Override"
+          },
+          "native_terminal_ended_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Unix seconds of that end; `None` otherwise.",
+            "title": "Native Terminal Ended At"
+          },
+          "native_terminal_state": {
+            "anyOf": [
+              {
+                "const": "ended",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`\"ended\"` once the session's required native terminal ended with no replacement; `None` otherwise.",
+            "title": "Native Terminal State"
           },
           "native_usage_baseline": {
             "anyOf": [
@@ -28368,6 +28550,60 @@
           }
         },
         "summary": "Get Session Sign In Link",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/stop-owner": {
+      "post": {
+        "description": "Stop, or prove absent, a disconnected session's runner and its native processes.\n\nThe host that launched the runner does the work from its own owner\nrecord, and refuses when it cannot establish ownership. A live session\nis stopped with the `stop_session` event instead, except a Codex\nsession with no terminal left open: its runner is stopped here.\n\n**Returns:** 200 with the durable receipt, or 409 with a named refusal, an `incomplete` result naming the owned processes still running, or an `unproven` result; each body is a `SessionOwnerStopResponse`.\n\n**Raises**\n\n- `OmnigentError` \u2014 403/404 unless the caller owns the session.",
+        "operationId": "stop_session_owner_route_v1_sessions__session_id__stop_owner_post",
+        "parameters": [
+          {
+            "description": "Session/conversation identifier, e.g. `\"conv_abc123\"`.",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionOwnerStopResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionOwnerStopResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stop Session Owner Route",
         "tags": [
           "sessions"
         ]
