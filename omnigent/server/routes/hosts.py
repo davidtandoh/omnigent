@@ -95,6 +95,7 @@ from omnigent.server.routes._host_launch import (
     host_absent_error,
     resolve_host_launch,
     resolve_launch_timeout_s,
+    runner_idle_timeout_s,
 )
 from omnigent.server.routes._workspace_validation import (
     _is_windows_absolute_path,
@@ -1671,6 +1672,7 @@ def create_hosts_router(
                 ),
                 account=target.conv.account,
                 session_env_handoff_id=body.session_env_handoff_id,
+                idle_timeout_s=runner_idle_timeout_s(target.conv),
             )
         )
         try:

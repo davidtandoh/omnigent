@@ -466,6 +466,8 @@ class HostLaunchRunnerFrame:
     :param session_env_handoff_id: Opaque ID of the launching CLI's local
         forwarded-environment handoff, e.g. ``"3qA0x_7Kp2..."``. ``None`` when
         no CLI handed values to this launch, as for a server-driven restart.
+    :param idle_timeout_s: Session override for the runner idle watchdog in seconds.
+        ``0`` disables the watchdog and ``None`` leaves the host default in effect.
     """
 
     request_id: str
@@ -480,6 +482,7 @@ class HostLaunchRunnerFrame:
     scheduled_run: ScheduledRunLogContext | None = None
     mcp_disabled_servers_active_harnesses: list[str] | None = None
     session_env_handoff_id: str | None = None
+    idle_timeout_s: float | None = None
 
 
 @dataclass
@@ -1974,6 +1977,8 @@ def encode_host_frame(frame: HostFrame) -> str:
             payload["superseded_runner_ids"] = list(frame.superseded_runner_ids)
         if frame.account is not None:
             payload["account"] = frame.account
+        if frame.idle_timeout_s is not None:
+            payload["idle_timeout_s"] = frame.idle_timeout_s
         return _encode_payload(payload)
     if isinstance(frame, HostLaunchRunnerResultFrame):
         return _encode_payload(
@@ -3266,6 +3271,7 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
         ),
         account=_optional_nullable_str(msg, "account"),
         session_env_handoff_id=_optional_nullable_str(msg, "session_env_handoff_id"),
+        idle_timeout_s=_optional_positive_float(msg, "idle_timeout_s", allow_zero=True),
     )
 
 
@@ -4278,14 +4284,17 @@ def _optional_nullable_str(msg: _JsonObject, key: str) -> str | None:
     return val
 
 
-def _optional_positive_float(msg: _JsonObject, key: str) -> float | None:
+def _optional_positive_float(
+    msg: _JsonObject, key: str, *, allow_zero: bool = False
+) -> float | None:
     """Return an optional positive number field as a float.
 
     :param msg: Decoded frame object.
     :param key: Field name, e.g. ``"timeout_s"``.
+    :param allow_zero: Whether zero is also valid.
     :returns: The value as a float, or ``None`` when absent or null.
-    :raises ValueError: If the field is present but not a positive,
-        finite number.
+    :raises ValueError: If the field is present but not a finite number
+        within the allowed range.
     """
     val = msg.get(key)
     if val is None:
@@ -4296,6 +4305,7 @@ def _optional_positive_float(msg: _JsonObject, key: str) -> float | None:
         number = float(val)
     except OverflowError:
         number = math.inf
-    if not math.isfinite(number) or number <= 0:
-        raise ValueError(f"frame field must be positive and finite: {key!r}")
+    if not math.isfinite(number) or number < 0 or (number == 0 and not allow_zero):
+        bound = "non-negative" if allow_zero else "positive"
+        raise ValueError(f"frame field must be {bound} and finite: {key!r}")
     return number

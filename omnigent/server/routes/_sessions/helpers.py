@@ -6693,7 +6693,7 @@ async def _launch_runner_on_host_locked(
     from omnigent.runner.identity import token_bound_runner_id
     from omnigent.scheduled_context import current_scheduled_run
     from omnigent.server.managed_hosts import is_move_claim
-    from omnigent.server.routes._host_launch import account_launch_refusal
+    from omnigent.server.routes._host_launch import account_launch_refusal, runner_idle_timeout_s
 
     if is_move_claim(conv.runner_id) and not replace_move_claim:
         # The session is moving onto a new sandbox; that launch starts its runner.
@@ -6817,6 +6817,7 @@ async def _launch_runner_on_host_locked(
                 # runner may now serve its /clear or /switch successor.
                 superseded_runner_ids=(superseded_runner_id,) if superseded_runner_id else (),
                 account=conv.account,
+                idle_timeout_s=runner_idle_timeout_s(conv),
             )
         )
         for enqueue_attempt in range(2):
@@ -10606,7 +10607,15 @@ def _parse_session_create_metadata(metadata: str) -> SessionCreateMetadata:
         return parsed.model_copy(
             update={"reasoning_effort": reasoning_effort, "model_override": model_override}
         )
-    except (ValidationError, ValueError) as exc:
+    except ValueError as exc:
+        if isinstance(exc, ValidationError):
+            timeout_errors = [
+                error
+                for error in exc.errors(include_context=False, include_input=False)
+                if error["loc"] == ("idle_timeout_s",)
+            ]
+            if timeout_errors:
+                raise HTTPException(status_code=422, detail=timeout_errors) from exc
         raise OmnigentError(
             f"invalid session metadata: {exc}",
             code=ErrorCode.INVALID_INPUT,
@@ -11413,6 +11422,7 @@ def _reject_server_reserved_label_seed(
             "MCP selection must be changed through the session MCP endpoint",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.server.routes._host_launch import RUNNER_IDLE_TIMEOUT_LABEL
     from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
     from omnigent.stores.conversation_store import (
         CREATED_BY_SESSION_LABEL_KEY,
@@ -11445,6 +11455,7 @@ def _reject_server_reserved_label_seed(
         # Launches from a session carrying it are shared with that automation's grantees.
         SCHEDULED_TASK_LAUNCH_LABEL_KEY,
         CREATED_BY_SESSION_LABEL_KEY,
+        RUNNER_IDLE_TIMEOUT_LABEL,
     ):
         if key in labels:
             raise OmnigentError(

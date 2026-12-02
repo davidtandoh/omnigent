@@ -1070,11 +1070,12 @@ def _cleanup_host(host: HostProcess) -> None:
         task.cancel()
 
 
-@pytest.mark.parametrize("with_claude_account", [False, True])
+@pytest.mark.parametrize(("with_claude_account", "idle_timeout_s"), [(False, None), (True, 0.0)])
 async def test_handle_launch_spawns_subprocess(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     with_claude_account: bool,
+    idle_timeout_s: float | None,
 ) -> None:
     """
     Verify that _handle_launch spawns a subprocess with the correct
@@ -1097,6 +1098,7 @@ async def test_handle_launch_spawns_subprocess(
         workspace=str(workspace),
         harness="codex-native" if with_claude_account else None,
         account="unconfigured-work" if with_claude_account else None,
+        idle_timeout_s=idle_timeout_s,
     )
 
     spawned_env: dict[str, str] = {}
@@ -1141,6 +1143,9 @@ async def test_handle_launch_spawns_subprocess(
     assert spawned_env.get("OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN") == "test_token_abc"
     assert spawned_env.get(RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR) == "host-bootstrap-bearer"
     assert spawned_env.get("OMNIGENT_RUNNER_WORKSPACE") == str(workspace)
+    assert spawned_env.get("OMNIGENT_RUNNER_IDLE_TIMEOUT_S") == (
+        str(idle_timeout_s) if idle_timeout_s is not None else None
+    )
 
     assert "CLAUDE_CONFIG_DIR" not in spawned_env
     assert "CLAUDE_CONFIG_DIR" not in json.loads(

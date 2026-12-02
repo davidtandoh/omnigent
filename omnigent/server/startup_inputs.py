@@ -165,13 +165,17 @@ StartupDispatch = Callable[
 _services: weakref.WeakSet[ManagedStartupInputs] = weakref.WeakSet()
 
 
-def wake_startup_worker(host_id: str) -> None:
-    """Prompt a running host worker to look for the next saved input now."""
-    key = (current_workspace_id(), host_id)
+def wake_startup_worker(host_id: str, *, session_id: str | None = None) -> None:
+    """Prompt a running startup worker to look for the next saved input now."""
+    workspace_id = current_workspace_id()
     for service in _services:
-        entry = service._workers.get(key)
+        entry = service._workers.get((workspace_id, host_id))
         if entry is not None:
             entry[2].set()
+        if session_id is not None:
+            runner_worker = service._runner_workers.get((workspace_id, session_id))
+            if runner_worker is not None:
+                runner_worker[1].set()
 
 
 class ManagedStartupInputs:
@@ -186,6 +190,7 @@ class ManagedStartupInputs:
             tuple[int, str], tuple[HostConnection, asyncio.Task[None], asyncio.Event]
         ] = {}
         self._deliveries: dict[tuple[int, str], asyncio.Task[Any]] = {}
+        self._runner_workers: dict[tuple[int, str], tuple[asyncio.Task[None], asyncio.Event]] = {}
         self._receipt_watches: set[asyncio.Task[None]] = set()
 
     async def enqueue(
@@ -420,6 +425,69 @@ class ManagedStartupInputs:
             (failed if item.status == "failed" else queued).append(entry)
         return queued, failed
 
+    def runner_connected(self, app: Any, conv: Conversation) -> None:
+        """Drain startup input for a connected external runner without scanning its host."""
+        session_id, host_id = conv.id, conv.host_id
+        if host_id is None or conv.runner_id is None or conv.archived:
+            return
+        if conv.labels.get(STARTUP_LABEL) not in ("pending", "ready"):
+            return
+        registry = app.state.tunnel_registry
+        if registry.get(conv.runner_id) is None:
+            return
+        host = self.hosts.get(host_id)
+        if host is not None and host.registered_with_managed_token:
+            return  # The managed host's worker already owns this queue.
+        key = (current_workspace_id(), session_id)
+        if worker := self._runner_workers.get(key):
+            worker[1].set()
+            return
+        wake = asyncio.Event()
+
+        async def drain() -> None:
+            delay = 0.25
+            try:
+                while True:
+                    wake.clear()
+                    current = await asyncio.to_thread(
+                        self.conversations.get_conversation, session_id
+                    )
+                    if (
+                        current is None
+                        or current.runner_id is None
+                        or current.host_id != host_id
+                        or current.archived
+                        or current.labels.get(STARTUP_LABEL)
+                        in ("cancelled", "failed", STARTUP_WITHDRAWN)
+                        or registry.get(current.runner_id) is None
+                    ):
+                        return
+                    items = await asyncio.to_thread(
+                        self.conversations.list_pending_inputs, session_id
+                    )
+                    head = next((item for item in items if item.status != "failed"), None)
+                    if head is None:
+                        if not items and STARTUP_LABEL in current.labels:
+                            if await self._finish(session_id):
+                                continue
+                        if wake.is_set():
+                            continue
+                        return
+                    if head.status == "in_progress" and key not in self._deliveries:
+                        await self._deliver(app, session_id, head)
+                        delay = 0.25
+                    else:  # A native turn may still be waiting for its transcript receipt.
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(wake.wait(), timeout=delay)
+                        delay = min(delay * 2, 30.0)
+            except Exception:
+                _logger.exception("Unable to recover startup messages for %s", session_id)
+            finally:
+                self._runner_workers.pop(key, None)
+
+        task = asyncio.create_task(drain(), name=f"startup-runner-{session_id}")
+        self._runner_workers[key] = task, wake
+
     def host_changed(self, app: Any, host_id: str) -> None:
         key = (current_workspace_id(), host_id)
         connection = self.hosts.get(host_id)
@@ -522,14 +590,16 @@ class ManagedStartupInputs:
             await self._finish(session_id)
         return False
 
-    async def _finish(self, session_id: str) -> None:
-        """Clear a drained session's startup state so later reads skip it."""
+    async def _finish(self, session_id: str) -> bool:
+        """Clear startup state and report whether another input arrived in the meantime."""
         await asyncio.to_thread(self.conversations.delete_label, session_id, STARTUP_LABEL)
         # An input saved while the label was being cleared must still be delivered.
         if await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
             await asyncio.to_thread(
                 self.conversations.set_labels, session_id, {STARTUP_LABEL: "ready"}
             )
+            return True
+        return False
 
     async def _deliver(self, app: Any, session_id: str, item: ConversationItem) -> None:
         options = (
@@ -723,7 +793,7 @@ class ManagedStartupInputs:
             session_id, f"unconfirmed_{item_id}", _UNCONFIRMED_INPUT_NOTE, publish_status=False
         )
         if conv.host_id is not None:
-            wake_startup_worker(conv.host_id)
+            wake_startup_worker(conv.host_id, session_id=session_id)
 
     async def retry(self, session_id: str) -> bool:
         changed = False
@@ -795,12 +865,14 @@ class ManagedStartupInputs:
             _publish_status(session_id, "failed", failure_origin="startup_input_failed")
 
     async def shutdown(self) -> None:
-        tasks = [
+        tasks = {
             *(task for _, task, _ in self._workers.values()),
+            *(task for task, _ in self._runner_workers.values()),
             *self._deliveries.values(),
             *self._receipt_watches,
-        ]
+        }
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._workers.clear()
+        self._runner_workers.clear()

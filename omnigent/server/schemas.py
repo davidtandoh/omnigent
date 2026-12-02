@@ -1846,6 +1846,7 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     project_id: str | None = None
     initial_items: list[SessionEventInput] = Field(default_factory=list)
     initial_input: SessionStartupInput | None = None
+    idle_timeout_s: float | None = Field(default=None, strict=True, ge=0, allow_inf_nan=False)
     workflow_id: str | None = None
     mcp_registry_services: list[McpRegistryServiceId] = Field(
         default_factory=list, max_length=MAX_MCP_REGISTRY_SERVICES
@@ -1881,11 +1882,11 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
 
     @model_validator(mode="after")
     def _check_startup_input(self) -> Self:
-        if self.initial_input is not None and (self.host_type != "managed" or self.initial_items):
-            raise ValueError(
-                "initial_input requires host_type=managed "
-                "and cannot be combined with initial_items"
-            )
+        if self.initial_input is not None:
+            if self.initial_items:
+                raise ValueError("initial_input cannot be combined with initial_items")
+            if self.host_type != "managed" and not self.host_id:
+                raise ValueError("initial_input requires host_type=managed or an external host_id")
         return self
 
     @model_validator(mode="after")
@@ -2138,11 +2139,12 @@ class SessionCreateMetadata(_SandboxProfileSelection):
         return _validated_account_name(value)
 
     initial_input: SessionStartupInput | None = None
+    idle_timeout_s: float | None = Field(default=None, strict=True, ge=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _check_startup_input(self) -> Self:
-        if self.initial_input is not None and self.host_type != "managed":
-            raise ValueError("initial_input requires host_type=managed")
+        if self.initial_input is not None and self.host_type != "managed" and not self.host_id:
+            raise ValueError("initial_input requires host_type=managed or an external host_id")
         return self
 
     @model_validator(mode="before")

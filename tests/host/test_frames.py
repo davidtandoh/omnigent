@@ -943,7 +943,8 @@ def test_hello_frame_empty_runners() -> None:
     assert decoded.runners == []
 
 
-def test_launch_runner_frame_round_trip() -> None:
+@pytest.mark.parametrize("idle_timeout_s", [None, 0.0, 1800.5])
+def test_launch_runner_frame_round_trip(idle_timeout_s: float | None) -> None:
     """
     Verify HostLaunchRunnerFrame survives encode → decode.
 
@@ -956,6 +957,7 @@ def test_launch_runner_frame_round_trip() -> None:
         workspace="/Users/corey/projects/frontend",
         session_id="conv_abc123",
         native_env={"FM_HOME": "/tmp/fm", "CLEAR_OVERRIDE": ""},
+        idle_timeout_s=idle_timeout_s,
     )
     decoded = decode_host_frame(encode_host_frame(original))
     assert isinstance(decoded, HostLaunchRunnerFrame)
@@ -964,6 +966,7 @@ def test_launch_runner_frame_round_trip() -> None:
     assert decoded.workspace == "/Users/corey/projects/frontend"
     assert decoded.session_id == "conv_abc123"
     assert decoded.native_env == {"FM_HOME": "/tmp/fm", "CLEAR_OVERRIDE": ""}
+    assert decoded.idle_timeout_s == idle_timeout_s
 
 
 def test_launch_runner_account_round_trips_and_is_absent_by_default() -> None:

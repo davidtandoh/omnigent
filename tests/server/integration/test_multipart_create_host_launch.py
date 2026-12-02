@@ -23,10 +23,12 @@ import json
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 import pytest_asyncio
+from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI
 
 from omnigent.harness_availability import HarnessAvailability
@@ -37,10 +39,13 @@ from omnigent.host.frames import (
     HostStatFrame,
     decode_host_frame,
 )
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.transports.ws_tunnel.frames import HelloFrame, encode_frame
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.host_registry import HostConnection
+from omnigent.server.routes.sessions import _launch_runner_on_host
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -49,13 +54,19 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
+from tests._helpers.polling import poll_until_async
 from tests.debug_log_helpers import capture_debug_rows
-from tests.server.helpers import build_agent_bundle, create_test_agent
+from tests.server.helpers import build_agent_bundle, create_test_agent, websocket_scope
+from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 
 pytestmark = pytest.mark.asyncio
 
 _HOST_ID = "7a2b1c9dfe310a4bb2cc56d1a0e47b3c"
 _WORKSPACE = "/Users/alice/projects/bundled"
+_INITIAL_INPUT = {
+    "type": "message",
+    "data": {"role": "user", "content": [{"type": "input_text", "text": "Review this."}]},
+}
 
 
 @pytest.fixture()
@@ -259,7 +270,9 @@ async def test_multipart_create_with_host_id_binds_and_launches(
     cap = register_host()
 
     with capture_debug_rows("server") as rows:
-        resp = await _multipart_create(client, {"host_id": _HOST_ID, "workspace": _WORKSPACE})
+        resp = await _multipart_create(
+            client, {"host_id": _HOST_ID, "workspace": _WORKSPACE, "idle_timeout_s": 1800}
+        )
     assert resp.status_code == 201, resp.text
     session_id = resp.json()["session_id"]
     accepted = next(row for row in rows if row["event_name"] == "session_creation_accepted")
@@ -279,11 +292,120 @@ async def test_multipart_create_with_host_id_binds_and_launches(
     assert len(cap.launch) == 1, f"expected one launch frame, got {len(cap.launch)}"
     assert cap.launch[0].session_id == session_id
     assert cap.launch[0].workspace == _WORKSPACE
+    assert cap.launch[0].idle_timeout_s == 1800
     assert cap.launch[0].mcp_disabled_servers_active_harnesses == (
         ["claude", "codex"] if request.node.callspec.params["app"] == "on" else None
     )
     # Workspace validation ran against the host (host.stat round-trip).
     assert any(frame.path == _WORKSPACE for frame in cap.stats)
+
+
+async def test_runner_relaunch_preserves_session_idle_timeout(
+    app: FastAPI,
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    conv_store: SqlAlchemyConversationStore,
+) -> None:
+    cap = register_host()
+    response = await _multipart_create(
+        client, {"host_id": _HOST_ID, "workspace": _WORKSPACE, "idle_timeout_s": 0}
+    )
+    assert response.status_code == 201, response.text
+    conv = conv_store.get_conversation(response.json()["session_id"])
+    assert conv is not None
+
+    hosts = app.state.host_registry
+    attempt = await _launch_runner_on_host(conv, conv_store, hosts, hosts.get(_HOST_ID))
+    assert attempt.error is None
+    assert len(cap.launch) == 2
+    assert cap.launch[1].idle_timeout_s == 0
+    assert cap.launch[1].binding_token != cap.launch[0].binding_token
+
+
+@pytest.mark.parametrize("timeout", [-1, True, float("nan"), float("inf")])
+@pytest.mark.parametrize("bundled", [False, True])
+async def test_create_rejects_invalid_idle_timeout(
+    client: httpx.AsyncClient, timeout: object, bundled: bool
+) -> None:
+    metadata = {"idle_timeout_s": timeout}
+    if bundled:
+        response = await _multipart_create(client, metadata)
+    else:
+        response = await client.post(
+            "/v1/sessions",
+            content=json.dumps({"agent_id": "agent", **metadata}),
+            headers={"content-type": "application/json"},
+        )
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"][0]["loc"][-1] == "idle_timeout_s"
+
+
+@pytest.mark.parametrize("options", [{}, {"host_id": _HOST_ID, "initial_items": [_INITIAL_INPUT]}])
+async def test_external_create_rejects_invalid_initial_input_placement(
+    client: httpx.AsyncClient, options: dict[str, object]
+) -> None:
+    response = await client.post(
+        "/v1/sessions",
+        json={"agent_id": "agent", "initial_input": _INITIAL_INPUT, **options},
+    )
+    assert response.status_code == 422, response.text
+    assert "initial_input" in response.text
+
+
+@pytest.mark.parametrize("bundled", [False, True])
+async def test_external_create_dispatches_saved_input_on_runner_connect(
+    app: FastAPI,
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    conv_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    bundled: bool,
+) -> None:
+    assert (await client.get("/v1/info")).json()["durable_initial_input"] is True
+    cap = register_host()
+    metadata = {
+        "host_type": "external",
+        "host_id": _HOST_ID,
+        "workspace": _WORKSPACE,
+        "initial_input": _INITIAL_INPUT,
+        "idle_timeout_s": None if bundled else 0,
+    }
+    if bundled:
+        response = await _multipart_create(client, metadata)
+    else:
+        agent = await create_test_agent(client)
+        response = await client.post("/v1/sessions", json={"agent_id": agent["id"], **metadata})
+    assert response.status_code == 201, response.text
+    session_id = response.json()["session_id" if bundled else "id"]
+    [launch] = cap.launch
+    assert launch.session_id == session_id
+    assert launch.idle_timeout_s == metadata["idle_timeout_s"]
+    [pending] = conv_store.list_pending_inputs(session_id)
+    assert pending.status == "in_progress"
+
+    conv = conv_store.get_conversation(session_id)
+    assert conv is not None and conv.runner_id is not None
+    scope = websocket_scope(f"/v1/runners/{conv.runner_id}/tunnel")
+    scope["headers"] = [
+        (RUNNER_TUNNEL_TOKEN_HEADER.lower().encode(), launch.binding_token.encode())
+    ]
+    socket = ApplicationCommunicator(app, scope)
+    forwarded: list[dict[str, object]] = []
+    fake_runner = _stub_runner(monkeypatch, forwarded)
+    monkeypatch.setattr("omnigent.server.routes.sessions._ensure_runner_relay_ready", AsyncMock())
+    try:
+        await socket.send_input({"type": "websocket.connect"})
+        assert (await socket.receive_output(timeout=5))["type"] == "websocket.accept"
+        hello = HelloFrame(runner_version="test", frame_protocol_version=1)
+        await socket.send_input({"type": "websocket.receive", "text": encode_frame(hello)})
+        await poll_until_async(lambda: not conv_store.list_pending_inputs(session_id), timeout_s=5)
+        turns = [event for event in forwarded if event.get("type") == "message"]
+        assert [event["persisted_item_id"] for event in turns] == [pending.id]
+    finally:
+        await socket.send_input({"type": "websocket.disconnect", "code": 1000})
+        await socket.wait(timeout=5)
+        await app.state.startup_inputs.shutdown()
+        await fake_runner.aclose()
 
 
 async def test_multipart_create_launch_failure_keeps_binding(
