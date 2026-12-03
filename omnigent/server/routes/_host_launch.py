@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -42,6 +43,7 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 LAUNCH_TIMEOUT_ENV_VAR = "OMNIGENT_HOST_LAUNCH_TIMEOUT_S"
+RUNNER_IDLE_TIMEOUT_LABEL = "omnigent.runner.idle_timeout_s"
 
 # How long a launch waits for the host's result frame before the session is
 # failed. A healthy launch only spawns a runner subprocess and answers in
@@ -118,6 +120,18 @@ class HostLaunchTarget:
     host: Host
     conn: HostConnection
     conv: Conversation
+
+
+def runner_idle_timeout_s(conv: Conversation) -> float | None:
+    """Read the create-time runner timeout for launches and relaunches."""
+    raw = conv.labels.get(RUNNER_IDLE_TIMEOUT_LABEL)
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
 
 
 def account_launch_refusal(account: str | None, conn: HostConnection) -> str | None:

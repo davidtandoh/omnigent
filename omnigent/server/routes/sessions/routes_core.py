@@ -150,7 +150,11 @@ from omnigent.server.routes._errors import (
     agent_removed,
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
-from omnigent.server.routes._host_launch import _deployment_is_sharded
+from omnigent.server.routes._host_launch import (
+    RUNNER_IDLE_TIMEOUT_LABEL,
+    _deployment_is_sharded,
+    runner_idle_timeout_s,
+)
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._sessions.common import (
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
@@ -1205,6 +1209,7 @@ def register_core_routes(
         host_id: str,
         workspace: str | None,
         harness: str | None,
+        initial_input: SessionEventInput | None = None,
         conversation: Conversation | None = None,
     ) -> tuple[str, bool] | None:
         """
@@ -1239,6 +1244,7 @@ def register_core_routes(
             requires it with ``host_id``) and raises.
         :param harness: Canonical harness for the host-side
             configuration check, or ``None`` to skip it.
+        :param initial_input: Checked first input to save before sending the launch.
         :param conversation: Optional authoritative row already returned by
             session creation, used to avoid re-reading it during launch
             authorization. Its id must match ``session_id``.
@@ -1307,6 +1313,9 @@ def register_core_routes(
                 raise
         set_current_runner_id(runner_id)
         add_audit_attrs(runner_id=runner_id)
+        await _accept_initial_input(request, session_id, initial_input, user_id)
+        if initial_input is not None:
+            _announce_session_added(user_id, session_id)
         _logger.info(
             "Session bound to runner",
             extra=debug_event(
@@ -1350,6 +1359,7 @@ def register_core_routes(
                 # The session had no runner bound, so nothing is superseded.
                 superseded_runner_ids=(),
                 account=target.conv.account,
+                idle_timeout_s=runner_idle_timeout_s(target.conv),
             )
         )
         launch_timeout_s = resolve_launch_timeout_s()
@@ -1547,7 +1557,11 @@ def register_core_routes(
             # JSONResponse cannot serialize — every model_validator 422
             # on this route 500'd as internal_error. The human-readable
             # message survives in each entry's `msg`.
-            raise HTTPException(status_code=422, detail=exc.errors(include_context=False)) from exc
+            details = exc.errors(include_context=False)
+            for error in details:
+                if error["type"] == "finite_number":
+                    error["input"] = None  # NaN and infinity cannot appear in a JSON response.
+            raise HTTPException(status_code=422, detail=details) from exc
 
         reject_proactive_agent_id(body.agent_id)
         explicit_host = request.url.path.endswith("/sessions/orchestrated/host")
@@ -1834,7 +1848,8 @@ def register_core_routes(
                 app_state=request.app.state,
                 host_registry=getattr(request.app.state, "host_registry", None),
             )
-        await _accept_initial_input(request, resp.id, body.initial_input, user_id)
+        if resolved_body.host_type == "managed":
+            await _accept_initial_input(request, resp.id, body.initial_input, user_id)
         # Managed host: schedule a BACKGROUND sandbox provision bound
         # to this session and return immediately — provisioning takes
         # tens of seconds and must not block the create POST. The
@@ -1862,7 +1877,8 @@ def register_core_routes(
             # are written, so a tab that lists it on this push sees the row the
             # create returns. Still pushed when the managed guard fails: the
             # owned row stays visible either way (see the grant above).
-            _announce_session_added(user_id, resp.id)
+            if resolved_body.host_type == "managed" or resolved_body.initial_input is None:
+                _announce_session_added(user_id, resp.id)
 
         # Host launch: if a host is targeted (caller-supplied or
         # managed) and no runner is bound yet, authorize (caller must
@@ -1880,6 +1896,7 @@ def register_core_routes(
                     workspace=resp.workspace,
                     # Already canonical (see _resolve_harness).
                     harness=resp.harness,
+                    initial_input=resolved_body.initial_input,
                     conversation=conv,
                 )
             if launched is not None:
@@ -2017,6 +2034,8 @@ def register_core_routes(
         _reject_server_reserved_label_seed(parsed_metadata.labels, at_creation=True)
         from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
+        if parsed_metadata.idle_timeout_s is not None:
+            parsed_metadata.labels[RUNNER_IDLE_TIMEOUT_LABEL] = str(parsed_metadata.idle_timeout_s)
         apply_browser_agent_tools_creation_labels(parsed_metadata.labels, request.headers)
 
         inherited_runner_id: str | None = None
@@ -2266,10 +2285,12 @@ def register_core_routes(
                 await asyncio.to_thread(
                     permission_store.grant, user_id, result.session_id, LEVEL_OWNER
                 )
-        await _accept_initial_input(
-            request, result.session_id, parsed_metadata.initial_input, user_id
-        )
-        _announce_session_added(user_id, result.session_id)
+        if parsed_metadata.host_type == "managed":
+            await _accept_initial_input(
+                request, result.session_id, parsed_metadata.initial_input, user_id
+            )
+        if parsed_metadata.host_type == "managed" or parsed_metadata.initial_input is None:
+            _announce_session_added(user_id, result.session_id)
         # Managed bundle create: provision a sandbox host for the
         # just-uploaded session-scoped agent (same background launch as
         # the JSON path). The managed runner fetches the uploaded bundle
@@ -2305,6 +2326,7 @@ def register_core_routes(
                     host_id=parsed_metadata.host_id,
                     workspace=parsed_metadata.workspace,
                     harness=canonicalize_harness(raw_harness) or raw_harness,
+                    initial_input=parsed_metadata.initial_input,
                 )
         # Default-public grant only after the launch steps were accepted (see the
         # JSON path). Sub-agent children follow their parent's grants, whether or

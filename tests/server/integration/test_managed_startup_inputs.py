@@ -1365,15 +1365,14 @@ async def test_native_receipt_wakes_the_host_worker(
     startup.dispatch = dispatch
     await startup._deliver(env.app, session_id, entry)
     assert env.conv_store.list_pending_inputs(session_id)[0].status == "incomplete"
-    woken: list[str] = []
-    monkeypatch.setattr(
-        "omnigent.server.routes._sessions.orchestration.wake_startup_worker", woken.append
-    )
+    wake = Mock()
+    monkeypatch.setattr("omnigent.server.routes._sessions.orchestration.wake_startup_worker", wake)
     pending_inputs.reset_for_tests()
     await _simulate_transcript_forwarder_echo(env.client, session_id, _TEXT)
     assert env.conv_store.list_pending_inputs(session_id) == []
     conv = env.conv_store.get_conversation(session_id)
-    assert conv is not None and woken == [conv.host_id]
+    assert conv is not None
+    wake.assert_called_once_with(conv.host_id, session_id=session_id)
 
 
 async def test_unconfirmed_native_submission_stops_holding_later_inputs(
@@ -1394,8 +1393,8 @@ async def test_unconfirmed_native_submission_stops_holding_later_inputs(
         return {"queued": True, "pending_id": pending_id}
 
     startup.dispatch = dispatch
-    woken: list[str] = []
-    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", woken.append)
+    wake = Mock()
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", wake)
     await startup._deliver(env.app, session_id, entry)
     await asyncio.gather(*startup._receipt_watches)
 
@@ -1406,7 +1405,8 @@ async def test_unconfirmed_native_submission_stops_holding_later_inputs(
     [notice] = env.conv_store.list_items(session_id).data
     assert isinstance(notice.data, ErrorData) and notice.data.code == "startup_input_failed"
     conv = env.conv_store.get_conversation(session_id)
-    assert conv is not None and woken == [conv.host_id]
+    assert conv is not None
+    wake.assert_called_once_with(conv.host_id, session_id=session_id)
 
 
 async def test_confirmed_native_submission_is_not_failed_by_its_receipt_watch(

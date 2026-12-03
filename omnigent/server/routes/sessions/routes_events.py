@@ -1778,8 +1778,10 @@ def register_events_routes(
                 permission_store=permission_store,
             )
             if startup is not None and await startup.retry(session_id):
-                if conv.host_id is not None:
-                    startup.host_changed(request.app, conv.host_id)
+                current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                if current is not None and current.host_id is not None:
+                    startup.host_changed(request.app, current.host_id)
+                    startup.runner_connected(request.app, current)
                 return {**result, "queued": True}
             return result
         # Refuse input the session's saved provider can't serve before saving it.
@@ -1822,6 +1824,7 @@ def register_events_routes(
             )
             if current.host_id is not None:
                 startup.host_changed(request.app, current.host_id)
+                startup.runner_connected(request.app, current)
             return {
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),

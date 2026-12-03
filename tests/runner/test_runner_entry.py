@@ -2026,7 +2026,7 @@ def test_load_runner_idle_timeout_defaults_when_config_missing(
     """
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
 
-    assert _load_runner_idle_timeout_s_from_config() == float(_DEFAULT_RUNNER_IDLE_TIMEOUT_S)
+    assert _load_runner_idle_timeout_s_from_config() == _DEFAULT_RUNNER_IDLE_TIMEOUT_S == 3600
 
 
 def test_load_runner_idle_timeout_reads_nested_runner_config(
@@ -2046,6 +2046,28 @@ def test_load_runner_idle_timeout_reads_nested_runner_config(
     )
 
     assert _load_runner_idle_timeout_s_from_config() == 12.5
+
+
+@pytest.mark.parametrize("timeout", [0.0, 1800.5])
+def test_load_runner_idle_timeout_prefers_environment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, timeout: float
+) -> None:
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text("runner:\n  idle_timeout_s: 12.5\n")
+    monkeypatch.setenv("OMNIGENT_RUNNER_IDLE_TIMEOUT_S", str(timeout))
+
+    assert _load_runner_idle_timeout_s_from_config() == timeout
+
+
+@pytest.mark.parametrize("value", ["-1", "true", "nan", "inf", ""])
+def test_load_runner_idle_timeout_rejects_invalid_environment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str
+) -> None:
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_RUNNER_IDLE_TIMEOUT_S", value)
+
+    with pytest.raises(RuntimeError, match="OMNIGENT_RUNNER_IDLE_TIMEOUT_S"):
+        _load_runner_idle_timeout_s_from_config()
 
 
 @pytest.mark.parametrize("timeout_s", [86400, 0])

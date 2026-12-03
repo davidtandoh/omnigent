@@ -34,7 +34,11 @@ from omnigent._platform import IS_WINDOWS, normalize_interactive_shells
 from omnigent.debug_logging import debug_event, runner_primary_session_id
 from omnigent.inner import _proc
 from omnigent.runner.busy_check import RunnerBusyCheck
-from omnigent.runner.identity import RUNNER_AUTH_REJECTED_EXIT_CODE, RUNNER_SLICE_KEY_ENV_VAR
+from omnigent.runner.identity import (
+    RUNNER_AUTH_REJECTED_EXIT_CODE,
+    RUNNER_IDLE_TIMEOUT_S_ENV_VAR,
+    RUNNER_SLICE_KEY_ENV_VAR,
+)
 from omnigent.runner.session_requests import remember_session_host
 from omnigent.runner.transports.ws_tunnel.serve import (
     RUNNER_TUNNEL_NO_CREDENTIAL_PREFIX,
@@ -161,9 +165,9 @@ def _runner_config_path() -> Path:
 
 
 def _load_runner_idle_timeout_s_from_config() -> float:
-    """Load the runner inactivity timeout from config.
+    """Load the runner inactivity timeout from the environment or config.
 
-    Reads ``runner.idle_timeout_s`` from the global config file. Missing
+    Checks ``OMNIGENT_RUNNER_IDLE_TIMEOUT_S`` before ``runner.idle_timeout_s``. Missing
     config or missing key defaults to 1 hour. A value of ``0`` disables the
     inactivity watchdog. Negative, boolean, or non-numeric values fail loud
     during runner startup so the user does not get silently different
@@ -171,8 +175,11 @@ def _load_runner_idle_timeout_s_from_config() -> float:
 
     :returns: Idle timeout in seconds, e.g. ``3600.0``. ``0.0`` disables
         the watchdog.
-    :raises RuntimeError: If ``runner.idle_timeout_s`` is invalid.
+    :raises RuntimeError: If the selected timeout is invalid.
     """
+    if (override := os.environ.get(RUNNER_IDLE_TIMEOUT_S_ENV_VAR)) is not None:
+        return _parse_runner_idle_timeout_s(override, RUNNER_IDLE_TIMEOUT_S_ENV_VAR)
+
     import yaml
 
     path = _runner_config_path()
@@ -194,9 +201,17 @@ def _load_runner_idle_timeout_s_from_config() -> float:
         return float(_DEFAULT_RUNNER_IDLE_TIMEOUT_S)
     if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
         raise RuntimeError("runner.idle_timeout_s must be a non-negative number of seconds")
-    timeout_s = float(raw_timeout)
-    if timeout_s < 0:
-        raise RuntimeError("runner.idle_timeout_s must be a non-negative number of seconds")
+    return _parse_runner_idle_timeout_s(raw_timeout, "runner.idle_timeout_s")
+
+
+def _parse_runner_idle_timeout_s(value: str | int | float, source: str) -> float:
+    error = f"{source} must be a finite, non-negative number of seconds"
+    try:
+        timeout_s = float(value)
+    except (ValueError, OverflowError) as exc:
+        raise RuntimeError(error) from exc
+    if not math.isfinite(timeout_s) or timeout_s < 0:
+        raise RuntimeError(error)
     return timeout_s
 
 

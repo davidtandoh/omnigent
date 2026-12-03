@@ -240,6 +240,7 @@ from omnigent.runner.identity import (
     RUNNER_FINISH_WORK_SIGNAL,
     RUNNER_HOST_OWNS_GLOBAL_CLEANUP_ENV_VAR,
     RUNNER_ID_ENV_VAR,
+    RUNNER_IDLE_TIMEOUT_S_ENV_VAR,
     RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR,
     RUNNER_INTERACTIVE_SHELLS_ENV_VAR,
     RUNNER_LAUNCH_HARNESS_ENV_VAR,
@@ -2367,6 +2368,8 @@ class HostProcess:
             native_env=frame.native_env,
             session_env=session_env,
         )
+        if frame.idle_timeout_s is not None:
+            env[RUNNER_IDLE_TIMEOUT_S_ENV_VAR] = str(frame.idle_timeout_s)
         if frame.inference_config is not None:
             try:
                 inference_path = await asyncio.to_thread(

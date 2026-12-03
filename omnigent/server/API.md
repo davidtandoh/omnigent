@@ -612,6 +612,7 @@ Request parts:
     `terminal_launch_args` carries native harness launch CLI args, e.g.
     `["--permission-mode", "bypassPermissions"]`
     (same field as the JSON create path below). Unknown fields fail with 400.
+    `idle_timeout_s` and `initial_input` follow the JSON create rules below.
 
   bundle (file, required)
     Agent tarball. The server validates it exactly like
@@ -659,13 +660,23 @@ This preserves the existing sessions API contract for clients that
 already uploaded or registered an agent. The response is the full
 `SessionResponse` shape with `id` set to the new conversation id.
 
+  idle_timeout_s (number or null)
+    Overrides the idle watchdog for the runner launched for this session.
+    A positive number sets the timeout in seconds. `0` disables the watchdog.
+    Omit the field or send `null` to use the host's `runner.idle_timeout_s`
+    setting, which defaults to 3600 seconds. Negative values, booleans, NaN,
+    and infinity return 422. The server applies the override on relaunch too.
+
   initial_input (object or null)
-    When `/v1/info` advertises `durable_initial_input: true`, managed creates
-    can include one user `message` or SDK skill `slash_command` event. For example:
+    When `/v1/info` advertises `durable_initial_input: true`, creates can
+    include one user `message` or SDK skill `slash_command` event. Use
+    `host_type: "managed"` or supply `host_id` and `workspace` for an external
+    host. For example:
     `{"type":"message","data":{"role":"user","content":[{"type":"input_text","text":"Run the tests"}]}}`.
     The server saves the input before accepting the create (a create whose input
     can't be saved is refused and leaves no session), then dispatches it
-    through the normal event handler on the replica holding the new host.
+    through the normal event handler. For an external host, dispatch starts
+    when the bound runner connects.
     Closing the creating browser after acceptance does not cancel delivery.
     Do not also POST that input to `/events`. `initial_items` keeps its existing
     history-seeding behavior and cannot be combined with `initial_input`.
@@ -689,7 +700,7 @@ already uploaded or registered an agent. The response is the full
     To include files, send `multipart/form-data` with the same JSON request in a
     `metadata` part and repeated `initial_files` file parts. Upload validation,
     quotas and session file ownership match the ordinary file upload endpoint.
-    Bundled managed creates can also include `initial_input` in their metadata
+    Bundled creates can also include `initial_input` in their metadata
     and `initial_files` alongside the agent bundle.
 
   host_type (string, "external" | "managed", default "external")

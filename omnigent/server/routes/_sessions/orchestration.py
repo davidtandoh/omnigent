@@ -3645,7 +3645,7 @@ async def _persist_external_conversation_item_unlocked(
     _restore_drained_inputs(session_id, held_older, None)
     if item.replaces_pending_id is not None and conv.host_id is not None:
         # A saved startup input's receipt frees the next one queued behind it.
-        wake_startup_worker(conv.host_id)
+        wake_startup_worker(conv.host_id, session_id=session_id)
     # Not a duplicate: publish side effects for each skipped pair. Items are
     # [user0, error0, user1, error1, ...]; 2 per skipped entry. The consumed
     # event names each skipped entry so clients settle those bubbles in order
@@ -12714,8 +12714,11 @@ async def _create_session_from_existing_agent(
 
     _reject_reserved_cost_control_label_seed(body.labels)
     _reject_server_reserved_label_seed(body.labels, at_creation=True)
+    from omnigent.server.routes._host_launch import RUNNER_IDLE_TIMEOUT_LABEL
     from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
+    if body.idle_timeout_s is not None:
+        body.labels[RUNNER_IDLE_TIMEOUT_LABEL] = str(body.idle_timeout_s)
     apply_browser_agent_tools_creation_labels(body.labels, request.headers)
 
     agent = await validate_session_agent(
