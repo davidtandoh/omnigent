@@ -8514,6 +8514,11 @@
             "title": "Session Claude Sdk Clear",
             "type": "boolean"
           },
+          "session_create_account": {
+            "default": true,
+            "title": "Session Create Account",
+            "type": "boolean"
+          },
           "session_create_permission_modes": {
             "default": true,
             "title": "Session Create Permission Modes",

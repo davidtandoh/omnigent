@@ -1175,6 +1175,17 @@ class SysSessionCreateTool(Tool):
                                 "are refused. Omit to use the agent's default."
                             ),
                         },
+                        "account": {
+                            "type": "string",
+                            "description": (
+                                "Optional named Claude Code account on the target host "
+                                "(e.g. 'guidex'; lowercase letters, digits, single hyphens, "
+                                "up to 32 chars, never 'default' or 'subscription') for a "
+                                "claude-native agent (agent_id only). Omit to inherit the "
+                                "parent's account (child placement) or use the host's "
+                                "default login (independent placement)."
+                            ),
+                        },
                         "workflow_id": {
                             "type": "string",
                             "description": (
