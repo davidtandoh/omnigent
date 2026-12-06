@@ -302,25 +302,44 @@ def _build_sys_session_send_schema(
         if harness_opt_in
         else {}
     )
+    has_sub_agents = bool(sub_specs)
+    workspace_property = (
+        {
+            "workspace": {
+                "type": "string",
+                "description": (
+                    "Optional absolute working directory "
+                    "path on this host for the sub-agent "
+                    "session (e.g. a target repository or "
+                    "git worktree). Applies only when this "
+                    "send CREATES the sub-agent session; "
+                    "omitted = inherit the parent session's "
+                    "workspace."
+                ),
+            }
+        }
+        if has_sub_agents
+        else {}
+    )
+    object_fields = ["input", "purpose", "model"]
+    object_uses = [
+        "explicit dispatch metadata",
+        "a per-dispatch model override",
+    ]
+    if harness_opt_in:
+        object_fields.append("harness")
+        object_uses.append("an allowlisted harness override")
+    if has_sub_agents:
+        object_fields.append("workspace")
+        object_uses.append("an explicit working directory on this host")
+    object_fields.append("cost_budget")
+    object_uses.append("a per-subagent cost budget")
     args_description = (
-        (
-            "The user-input message to send to the sub-agent. The sub-agent "
-            "treats this as the first user turn in its conversation. Pass a "
-            "plain string for the normal contract, or pass "
-            "{input, purpose, model, harness, cost_budget} when a spec-level "
-            "policy requires explicit dispatch metadata, a per-dispatch model "
-            "override, an allowlisted harness override, or a per-subagent "
-            "cost budget."
-        )
-        if harness_opt_in
-        else (
-            "The user-input message to send to the sub-agent. The sub-agent "
-            "treats this as the first user turn in its conversation. Pass a "
-            "plain string for the normal contract, or pass "
-            "{input, purpose, model, cost_budget} when a spec-level policy "
-            "requires explicit dispatch metadata, a per-dispatch model "
-            "override, or a per-subagent cost budget."
-        )
+        "The user-input message to send to the sub-agent. The sub-agent "
+        "treats this as the first user turn in its conversation. Pass a "
+        "plain string for the normal contract, or pass "
+        f"{{{', '.join(object_fields)}}} when a spec-level policy requires "
+        f"{', '.join(object_uses[:-1])}, or {object_uses[-1]}."
     )
     return {
         "type": "function",
@@ -413,6 +432,7 @@ def _build_sys_session_send_schema(
                                         ),
                                     },
                                     **harness_property,
+                                    **workspace_property,
                                     "cost_budget": {
                                         "type": "object",
                                         "properties": {

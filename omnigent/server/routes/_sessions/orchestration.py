@@ -13082,6 +13082,13 @@ async def _create_session_from_existing_agent(
 
     # Validate the host workspace before creating a session or worktree.
     canonical_workspace: str | None = body.workspace
+    if (
+        canonical_workspace is None
+        and body.host_id is None
+        and _parent_for_routing is not None
+        and _parent_for_routing.workspace is not None
+    ):
+        canonical_workspace = _parent_for_routing.workspace
     if body.host_id is not None:
         canonical_workspace = await _validate_session_workspace(
             user_id=user_id,
