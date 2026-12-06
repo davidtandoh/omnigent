@@ -44,8 +44,127 @@ def test_create_schema_exposes_project_name_and_permission_mode():
     assert schema["parameters"]["additionalProperties"] is False
     assert schema["parameters"]["properties"]["project_name"]["type"] == "string"
     assert schema["parameters"]["properties"]["permission_mode"]["type"] == "string"
+    assert schema["parameters"]["properties"]["account"]["type"] == "string"
     assert schema["parameters"]["properties"]["project_id"]["type"] == "string"
     assert schema["parameters"]["properties"]["workflow_id"]["type"] == "string"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("advertised", [True, False, None])
+async def test_create_sends_account_only_to_a_server_that_applies_it(advertised):
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if request.url.path == "/v1/info":
+            info = {"scripted_sessions": True}
+            if advertised is not None:
+                info["session_create_account"] = advertised
+            return httpx.Response(200, json=info)
+        return httpx.Response(
+            201, json={"id": "conv_k8", "agent_id": "firstmate", "account": "guidex"}
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps(
+                    {
+                        "agent_id": "firstmate",
+                        "placement": "host",
+                        "host_id": "host_k8",
+                        "workspace": "/home/fm/workspace/firstmate-k8",
+                        "account": "guidex",
+                    }
+                ),
+                server_client=client,
+                conversation_id="manager",
+            )
+        )
+
+    posts = [request for request in requests if request.method == "POST"]
+    if advertised:
+        assert result["conversation_id"] == "conv_k8", result
+        body = json.loads(posts[0].content)
+        assert body["account"] == "guidex"
+        assert body["host_id"] == "host_k8"
+    else:
+        assert "can't set a new session's account" in result["error"]
+        assert posts == []
+
+
+@pytest.mark.asyncio
+async def test_create_stops_before_initial_message_when_server_drops_account():
+    posts = []
+
+    def respond(request):
+        if request.url.path == "/v1/info":
+            return httpx.Response(
+                200, json={"scripted_sessions": True, "session_create_account": True}
+            )
+        posts.append(request.url.path)
+        return httpx.Response(
+            201, json={"id": "conv_k8", "agent_id": "firstmate", "account": None}
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps(
+                    {
+                        "agent_id": "firstmate",
+                        "placement": "host",
+                        "host_id": "host_k8",
+                        "workspace": "/home/fm/workspace/firstmate-k8",
+                        "account": "guidex",
+                        "message": "hello",
+                    }
+                ),
+                server_client=client,
+                conversation_id="manager",
+            )
+        )
+    assert result["status"] == "created_account_mismatch"
+    assert "did not confirm requested account" in result["error"]
+    assert posts == ["/v1/sessions/orchestrated/host"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "error"),
+    [
+        ({"agent_id": "worker", "account": ""}, "invalid account"),
+        ({"agent_id": "worker", "account": "default"}, "reserved"),
+        ({"agent_id": "worker", "account": "GuideX"}, "lowercase"),
+        ({"agent_id": "worker", "account": " guidex"}, "lowercase"),
+        ({"agent_id": "worker", "account": "guidex\n"}, "lowercase"),
+        ({"agent_id": "worker", "account": "a" * 33}, "at most 32"),
+        ({"agent_id": "worker", "account": 1}, "must be a string"),
+        ({"config_path": "agent.yaml", "account": "guidex"}, "requires agent_id"),
+    ],
+)
+async def test_create_refuses_unusable_account(arguments, error):
+    def unexpected(request):
+        raise AssertionError(f"unexpected request {request.method} {request.url}")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(unexpected), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps(arguments),
+                server_client=client,
+                conversation_id="manager",
+            )
+        )
+    assert error in result["error"]
 
 
 @pytest.mark.asyncio

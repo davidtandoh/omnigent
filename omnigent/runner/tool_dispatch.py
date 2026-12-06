@@ -3648,6 +3648,7 @@ _SESSION_CREATE_FIELDS = (
     ("model", "model_override"),
     ("reasoning_effort", "reasoning_effort"),
     ("permission_mode", "permission_mode"),
+    ("account", "account"),
 )
 
 
@@ -3674,6 +3675,7 @@ def _build_session_create_body(
     model: object = None,
     reasoning_effort: object = None,
     permission_mode: object = None,
+    account: object = None,
 ) -> _JsonObject:
     """
     Build the JSON ``POST /v1/sessions`` body for ``sys_session_create``.
@@ -3700,6 +3702,8 @@ def _build_session_create_body(
         written as ``reasoning_effort`` on the session.
     :param permission_mode: Optional native permission mode, e.g.
         ``"approve-for-me"``; the server maps it to the harness's launch args.
+    :param account: Optional Claude account name on the target host, e.g.
+        ``"guidex"``; the server validates harness and host readiness.
     :returns: The JSON request body.
     """
     return {
@@ -3711,6 +3715,7 @@ def _build_session_create_body(
                 "model": model,
                 "reasoning_effort": reasoning_effort,
                 "permission_mode": permission_mode,
+                "account": account,
             }
         ),
     }
@@ -4022,6 +4027,17 @@ async def _execute_session_create(
         if has_config_path:
             # A new agent's own config sets its permission mode.
             return json.dumps({"error": "permission_mode requires agent_id"})
+    account = args.get("account")
+    if account is not None:
+        from omnigent.onboarding.claude_accounts import account_name_format_error
+
+        if not isinstance(account, str):
+            return json.dumps({"error": "account must be a string"})
+        account_error = account_name_format_error(account)
+        if account_error is not None:
+            return json.dumps({"error": f"invalid account: {account_error}"})
+        if has_config_path:
+            return json.dumps({"error": "account requires agent_id"})
     workflow_id = args.get("workflow_id")
     if workflow_id is not None:
         if not isinstance(workflow_id, str) or not workflow_id.strip():
@@ -4046,6 +4062,7 @@ async def _execute_session_create(
         model=args.get("model"),
         reasoning_effort=args.get("reasoning_effort"),
         permission_mode=permission_mode,
+        account=account,
     )
     if workflow_id is not None:
         body["workflow_id"] = workflow_id
@@ -4096,6 +4113,7 @@ async def _execute_session_create(
             or args.get("project_id") is not None
             or args.get("project_name") is not None
             or permission_mode is not None
+            or account is not None
             or workflow_id is not None
         ):
             info = await server_client.get("/v1/info", timeout=30.0)
@@ -4134,6 +4152,14 @@ async def _execute_session_create(
                 {
                     "error": "This Omnigent server can't set a new session's permission_mode; "
                     "no session was created. Omit permission_mode to use the agent's default."
+                }
+            )
+        # An older server ignores unknown fields and would launch on the default login.
+        if account is not None and info_data.get("session_create_account") is not True:
+            return json.dumps(
+                {
+                    "error": "This Omnigent server can't set a new session's account; "
+                    "no session was created. Omit account to use the host's default account."
                 }
             )
         if workflow_id is not None:
@@ -4238,6 +4264,17 @@ async def _execute_session_create(
         return json.dumps({"error": "server did not return a child session id"})
     # A managed create is addressed to host_id; the session stays there, so cache it now.
     remember_session_host(data["id"], _optional_string(data.get("host_id")) or host_id)
+    if account is not None and data.get("account") != account:
+        return json.dumps(
+            {
+                "conversation_id": data["id"],
+                "status": "created_account_mismatch",
+                "error": (
+                    f"Session created, but the server did not confirm requested account "
+                    f"{account!r} (got {data.get('account')!r}); initial message was not sent."
+                ),
+            }
+        )
     if placement != "child":
         handle: dict[str, object] = {
             "conversation_id": data["id"],
