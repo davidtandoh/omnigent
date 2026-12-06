@@ -249,23 +249,83 @@ def _protected_paths(targets: set[Path]) -> bool:
     return any(_protected_checkout(root) for root in roots)
 
 
+_PATCH_PATH_RE = re.compile(
+    r"^[ \t]*\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+?)\s*$"
+)
+_PATCH_MARKERS = frozenset({"*** Begin Patch", "*** End Patch", "*** End of File"})
+_INLINE_SCRIPT_BINS = frozenset({"python", "python3", "node", "ruby", "perl"})
+_NON_PATH_ECHO_BINS = frozenset({"echo", "printf"})
+_AGENT_QUOTA_PROVIDER: dict[str, tuple[str, ...]] = {
+    "claude_code": ("claude",),
+    "claude": ("claude",),
+    "codex": ("codex",),
+    "gpt": ("codex",),
+    "agy": ("agy", "antigravity"),
+    "gemini": ("agy", "antigravity"),
+    "cursor": ("cursor",),
+    "opencode": ("opencode-go", "opencode"),
+    "kiro": ("kiro",),
+}
+
+
+def _extract_patch_text_paths(patch_text: object) -> list[str]:
+    if not isinstance(patch_text, str) or not patch_text.strip():
+        raise ValueError("Unidentified patch targets")
+    found: list[str] = []
+    for raw_line in patch_text.splitlines():
+        stripped = raw_line.lstrip(" \t").rstrip("\r")
+        if not stripped.startswith("***"):
+            continue
+        match = _PATCH_PATH_RE.match(raw_line)
+        if match is not None:
+            found.append(match.group(1))
+        elif stripped.strip() not in _PATCH_MARKERS:
+            raise ValueError("Unrecognized patch header")
+    if not found or len(found) > _MAX_SCOPE_PATHS:
+        raise ValueError("Unidentified patch targets")
+    return found
+
+
 def _write_paths(tool: str, args: dict[str, object]) -> Iterator[str]:
     paths = args.get("paths", [])
     if not isinstance(paths, list) or len(paths) > _MAX_SCOPE_PATHS:
         raise ValueError("Invalid write path list")
     fields = ("path", "file_path", "notebook_path", "filePath", "TargetFile")
-    values = [*paths, *(args[key] for key in fields if key in args)]
+    values: list[object] = [*paths, *(args[key] for key in fields if key in args)]
     if tool == "apply_patch":
-        changes = args.get("changes")
-        if not isinstance(changes, list) or not 0 < len(changes) <= _MAX_SCOPE_PATHS:
+        parsed_any = False
+        if "changes" in args and args["changes"] is not None:
+            changes = args["changes"]
+            if isinstance(changes, list) and 0 < len(changes) <= _MAX_SCOPE_PATHS:
+                for change in changes:
+                    if not isinstance(change, dict) or not isinstance(change.get("kind"), dict):
+                        raise ValueError("Invalid patch change")
+                    values.append(change.get("path"))
+                    for key in ("move_path", "movePath"):
+                        if change["kind"].get(key) is not None:
+                            values.append(change["kind"][key])
+                parsed_any = True
+            elif isinstance(changes, dict) and 0 < len(changes) <= _MAX_SCOPE_PATHS:
+                for change_path, detail in changes.items():
+                    if not isinstance(detail, dict):
+                        raise ValueError("Invalid patch change detail")
+                    values.append(change_path)
+                    kind = detail.get("kind")
+                    if kind is not None and not isinstance(kind, dict):
+                        raise ValueError("Invalid patch change kind")
+                    for container in (detail, kind if isinstance(kind, dict) else {}):
+                        for key in ("move_path", "movePath"):
+                            if container.get(key) is not None:
+                                values.append(container[key])
+                parsed_any = True
+            else:
+                raise ValueError("Invalid patch changes")
+        for text_key in ("input", "patch"):
+            if text_key in args and args[text_key] is not None:
+                values.extend(_extract_patch_text_paths(args[text_key]))
+                parsed_any = True
+        if not parsed_any:
             raise ValueError("Unidentified patch targets")
-        for change in changes:
-            if not isinstance(change, dict) or not isinstance(change.get("kind"), dict):
-                raise ValueError("Invalid patch change")
-            values.append(change.get("path"))
-            for key in ("move_path", "movePath"):
-                if change["kind"].get(key) is not None:
-                    values.append(change["kind"][key])
     if not values:
         raise ValueError("Unknown write target")
     for value in values:
@@ -274,36 +334,119 @@ def _write_paths(tool: str, args: dict[str, object]) -> Iterator[str]:
         yield value
 
 
-def _shell_scope(command: str) -> tuple[list[str], str | None]:
-    """Include redirection targets and the base of relative command operands."""
-    words: list[str] = []
-    directories: list[str] = []
+_REDIR_OPS = frozenset({"<", ">", ">>", "<>", ">|", "&>", "&>>"})
+
+
+def _classify_segment_tokens(tokens: list[str]) -> tuple[list[str], list[str]]:
+    """Separate filesystem operands from explicit non-path arguments."""
+    path_tokens: list[str] = []
+    non_path_tokens: list[str] = []
+    cmd_tokens: list[str] = []
+    expect_redir = False
+    for token in tokens:
+        if expect_redir:
+            path_tokens.append(token)
+            expect_redir = False
+            continue
+        if token in _REDIR_OPS:
+            path_tokens.append(token)
+            expect_redir = True
+            continue
+        cmd_tokens.append(token)
+    if not cmd_tokens:
+        return path_tokens, non_path_tokens
+    idx = 0
+    while idx < len(cmd_tokens) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", cmd_tokens[idx]):
+        path_tokens.append(cmd_tokens[idx])
+        idx += 1
+    if idx >= len(cmd_tokens):
+        return path_tokens, non_path_tokens
+    program = os.path.basename(cmd_tokens[idx])
+    path_tokens.append(cmd_tokens[idx])
+    rest = cmd_tokens[idx + 1 :]
+    if program in _NON_PATH_ECHO_BINS:
+        non_path_tokens.extend(rest)
+        return path_tokens, non_path_tokens
+    if program in _INLINE_SCRIPT_BINS:
+        expect_script = False
+        for token in rest:
+            if expect_script:
+                non_path_tokens.append(token)
+                expect_script = False
+            elif token in {"-c", "-e"}:
+                path_tokens.append(token)
+                expect_script = True
+            else:
+                path_tokens.append(token)
+        return path_tokens, non_path_tokens
+    if program == "git":
+        git_argv = cmd_tokens[idx:]
+        sub_idx = _git_subcommand_index(git_argv)
+        subcmd = git_argv[sub_idx] if sub_idx is not None and sub_idx < len(git_argv) else ""
+        if sub_idx is not None and subcmd in {"commit", "tag"}:
+            # Keep pre-subcommand git flags + subcommand itself as path tokens.
+            path_tokens.extend(git_argv[1 : sub_idx + 1])
+            expect_msg = False
+            after_double_dash = False
+            for token in git_argv[sub_idx + 1 :]:
+                if after_double_dash:
+                    path_tokens.append(token)
+                elif expect_msg:
+                    non_path_tokens.append(token)
+                    expect_msg = False
+                elif token == "--":
+                    path_tokens.append(token)
+                    after_double_dash = True
+                elif token in {"-m", "--message"}:
+                    path_tokens.append(token)
+                    expect_msg = True
+                elif token.startswith("--message=") or (token.startswith("-m") and len(token) > 2):
+                    non_path_tokens.append(token)
+                else:
+                    path_tokens.append(token)
+            return path_tokens, non_path_tokens
+    path_tokens.extend(rest)
+    return path_tokens, non_path_tokens
+
+
+def _shell_scope(command: str) -> tuple[list[str], list[str], list[tuple[str, tuple[str, ...]]]]:
+    """Include redirection targets, explicit non-path args, and ordered directory ops."""
+    path_words: list[str] = []
+    non_path_words: list[str] = []
+    dir_ops: list[tuple[str, tuple[str, ...]]] = []
     for segment in split_command_segments(command):
         lexer = shlex.shlex(segment, posix=True, punctuation_chars="<>")
         lexer.whitespace_split = True
         lexer.commenters = ""
-        words.extend(lexer)
+        seg_paths, seg_non_paths = _classify_segment_tokens(list(lexer))
+        path_words.extend(seg_paths)
+        non_path_words.extend(seg_non_paths)
     for argv in _invocations(command):
-        words.extend(argv)
+        seg_paths, seg_non_paths = _classify_segment_tokens(argv)
+        path_words.extend(seg_paths)
+        non_path_words.extend(seg_non_paths)
         program = os.path.basename(argv[0])
         if program == "cd":
             args = argv[1:] if argv[1:2] != ["--"] else argv[2:]
             if len(args) != 1 or args[0].startswith("-"):
                 raise ValueError("Use an explicit directory")
-            directories.append(args[0])
+            dir_ops.append(("cd", (args[0],)))
         elif program in {"pushd", "popd"}:
             raise ValueError("Cannot inspect the shell directory stack")
         elif program == "git":
             end = _git_subcommand_index(argv)
             flags = iter(argv[1:end])
+            git_dirs: list[str] = []
             for flag in flags:
                 if flag == "-C":
-                    directories.append(next(flags, ""))
+                    git_dirs.append(next(flags, ""))
                 elif flag.startswith("-C"):
-                    directories.append(flag[2:])
-    if len(directories) > 1:
-        raise ValueError("Use one explicit working directory per shell call")
-    return words, next(iter(directories), None)
+                    git_dirs.append(flag[2:])
+            if git_dirs:
+                dir_ops.append(("git_c", tuple(git_dirs)))
+    if sum(len(dirs) for _, dirs in dir_ops) > 8:
+        raise ValueError("Too many working directories in one shell call")
+    return path_words, non_path_words, dir_ops
 
 
 def _targets_protected_station(words: list[str]) -> bool:
@@ -352,21 +495,49 @@ def protected_scope_guard(event: PolicyEvent) -> PolicyResponse:
             raise ValueError("Invalid working directory")
         base = workspace / Path(cwd).expanduser()
         bases = {workspace, base}
+        non_path_words: list[str] = []
         if shell:
-            words, directory = _shell_scope(_command(tool, args))
-            if directory is not None:
-                directory = directory.replace("${HOME}/", "~/").replace("$HOME/", "~/")
-                bases.add(base / Path(directory).expanduser())
+            words, non_path_words, dir_ops = _shell_scope(_command(tool, args))
+            possible_cwds = {base}
+            for kind, dirs in dir_ops:
+                if kind == "cd":
+                    expanded = dirs[0].replace("${HOME}/", "~/").replace("$HOME/", "~/")
+                    if not expanded or "$" in expanded or any(c in expanded for c in "*?["):
+                        raise ValueError("Unresolved working directory")
+                    target_path = Path(expanded).expanduser()
+                    next_cwds = {cwd_base / target_path for cwd_base in possible_cwds}
+                    # Keep prior cwds too so a failed or skipped cd cannot hide the real target.
+                    possible_cwds |= next_cwds
+                    if len(possible_cwds) > 16:
+                        raise ValueError("Too many possible working directories")
+                    bases |= possible_cwds
+                else:
+                    for cwd_base in possible_cwds:
+                        git_dir = cwd_base
+                        for directory in dirs:
+                            expanded = directory.replace("${HOME}/", "~/").replace("$HOME/", "~/")
+                            if (
+                                not expanded
+                                or "$" in expanded
+                                or any(c in expanded for c in "*?[")
+                            ):
+                                raise ValueError("Unresolved git directory")
+                            git_dir = git_dir / Path(expanded).expanduser()
+                            bases.add(git_dir)
+                    if len(bases) > 32:
+                        raise ValueError("Too many working directory bases")
         else:
             words = list(_write_paths(tool, args))
+        all_words = [*words, *non_path_words]
         targets = set(bases)
-        if len(words) > 4 * _MAX_SCOPE_PATHS:
+        if len(all_words) > 4 * _MAX_SCOPE_PATHS:
             raise ValueError("Too many operands")
-        if _targets_protected_station([cwd, *words]):
+        if _targets_protected_station([cwd, *all_words]):
             return _deny("Remote scope includes the protected station workspace or shell.")
-        for word in words:
+        for word in all_words:
             if _ORG.search(word) or (shell and _ORG.search(word.removeprefix("-R"))):
                 return _deny("The repository belongs to a protected organization.")
+        for word in words:
             value = word
             if shell:
                 value = word.removeprefix("-R").removeprefix("-C")
@@ -375,12 +546,7 @@ def protected_scope_guard(event: PolicyEvent) -> PolicyResponse:
                 value = value.replace("${HOME}/", "~/").replace("$HOME/", "~/")
                 if "$" in value or any(char in value for char in "*?["):
                     raise ValueError("Unresolved shell operand")
-                if (
-                    not value
-                    or value.startswith("-")
-                    or value in {"<", ">", ">>"}
-                    or "://" in value
-                ):
+                if not value or value.startswith("-") or value in _REDIR_OPS or "://" in value:
                     continue
             path = Path(value).expanduser()
             targets.update(directory / path for directory in bases)
@@ -414,8 +580,10 @@ def _status_report(path: str) -> dict[str, object]:
 def admission_preflight_guard(event: PolicyEvent) -> PolicyResponse:
     """Check operator-published evidence at every dispatch, including session creation."""
     try:
-        if _tool_call(event, _DISPATCH) is None:
+        call = _tool_call(event, _DISPATCH)
+        if call is None:
             return _ALLOW
+        _, call_args = call
         keel_path = os.environ.get("FIRSTMATE_KEEL_STATUS_FILE")
         quota_path = os.environ.get("FIRSTMATE_QUOTA_FILE")
         require_admission = os.environ.get("FIRSTMATE_REQUIRE_ADMISSION", "").strip().lower() in {
@@ -434,16 +602,54 @@ def admission_preflight_guard(event: PolicyEvent) -> PolicyResponse:
             providers = _status_report(quota_path).get("providers")
             if not isinstance(providers, list) or not providers:
                 return _deny("quota-axi did not report any providers.")
+            by_provider: dict[str, dict[str, object]] = {}
             for row in providers:
                 if not isinstance(row, dict) or not isinstance(row.get("state"), dict):
                     return _deny("Invalid quota-axi provider record.")
                 provider = row.get("provider")
                 if not isinstance(provider, str) or not re.fullmatch(r"[\w.-]{1,64}", provider):
                     return _deny("Invalid quota-axi provider name.")
-                status = row["state"].get("status")
+                if provider in by_provider:
+                    return _deny(f"Duplicate quota-axi provider record: {provider}.")
+                by_provider[provider] = row
+            claude_row = by_provider.get("claude")
+            if (
+                claude_row is not None
+                and isinstance(claude_row.get("state"), dict)
+                and claude_row["state"].get("status") == "auth_required"
+            ):
+                return _deny("claude: auth_required. Restore authentication before dispatch.")
+            raw_agent = call_args.get("agent") or call_args.get("agent_id")
+            target_candidates = (
+                _AGENT_QUOTA_PROVIDER.get(raw_agent) if isinstance(raw_agent, str) else None
+            )
+            if target_candidates is not None:
+                matched = next(
+                    (by_provider[c] for c in target_candidates if c in by_provider), None
+                )
+                if matched is None:
+                    return _deny(
+                        f"{target_candidates[0]}: quota status unavailable. "
+                        "Refresh the quota-axi report."
+                    )
+                rows_to_check = [(str(matched["provider"]), matched)]
+            else:
+                return _deny(
+                    "Cannot determine target provider for quota admission. Specify a known agent."
+                )
+            for provider, row in rows_to_check:
+                state = row["state"]
+                if not isinstance(state, dict):
+                    return _deny("Invalid quota-axi provider record.")
+                status = state.get("status")
                 if status == "auth_required":
                     return _deny(
                         f"{provider}: auth_required. Restore authentication before dispatch."
+                    )
+                if row.get("notSetUp") is True:
+                    return _deny(
+                        f"{provider}: provider is not set up. "
+                        "Configure authentication before dispatch."
                     )
                 if status != "fresh":
                     return _deny(
