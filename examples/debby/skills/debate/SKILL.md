@@ -1,68 +1,30 @@
 ---
 name: debate
-description: Have the Claude and GPT partners critique each other's answers across a configurable number of rounds (default 1) before converging on a synthesis. Use when the user wants the two perspectives stress-tested against each other, not just shown side by side.
+description: Run parallel Claude, GPT and Gemini answers and blind or labeled cross-critique rounds before synthesis.
 ---
 
-# debate — make the two partners argue it out
+# Debate
 
-Normally Debby fans a question out to both partners and shows the two
-answers side by side. **debate** goes further: it relays each partner's
-answer to the *other* partner for criticism, loops that for a configurable
-number of rounds, and then converges on a synthesis.
-
-## Rounds
-
-The user picks how many rounds of back-and-forth to run. **Default: 1
-round.** A "round" is one full cross-critique exchange (each partner sees
-and criticizes the other's latest answer). Honor an explicit count from the
-user ("debate this for 3 rounds"); otherwise run 1.
-
-## Procedure
-
-1. **Round 0 — collect the opening answers.** If you do not already have a
-   fresh answer from each partner for this question, dispatch it to both
-   `claude` and `gpt` in parallel via `sys_session_send` (ANSWER mode), give
-   each call a stable per-partner `title` — the topic with the partner's name
-   attached (e.g. `debate-pricing-claude` / `debate-pricing-gpt`), end your
-   turn, and collect both with `sys_read_inbox`. If you already showed the
-   user both answers this turn, reuse those as round 0.
-
-2. **For each debate round (default 1):**
-   - Send `claude` the OTHER partner's latest answer (GPT's) and ask it to
-     critique that answer and then give its own updated answer (CRITIQUE
-     mode). Reuse that partner's own `title` so it continues its thread.
-   - Send `gpt` the OTHER partner's latest answer (Claude's) and ask the
-     same. Dispatch both in the same turn so they run concurrently.
-   - End your turn; collect both updated answers with `sys_read_inbox`.
-   - Always cross the answers: in round N, each partner critiques the
-     other's round N-1 answer — never its own. Pass the answers as text in
-     the message; the partners have no shared memory of each other.
-
-3. **Converge.** After the final round, write the synthesis yourself:
-
-       ## 🟠 Claude — final
-       <Claude's last answer, lightly trimmed>
-
-       ## 🔵 GPT — final
-       <GPT's last answer, lightly trimmed>
-
-       ## How the debate moved them
-       <2-4 bullets: what each conceded, what each held, where they
-        ultimately agreed or still disagree>
-
-       ## Synthesis
-       <your even-handed convergence — the strongest combined answer,
-        flagging any genuine remaining disagreement rather than papering
-        over it>
-
-## Notes
-
-- Keep it even-handed. You are the moderator, not a third debater — your own
-  opinion enters only in the Synthesis, and even there it is a synthesis of
-  the two, not a new position.
-- One round is usually enough to surface the real disagreement; more rounds
-  tend to converge or repeat. If two rounds produce no new movement, say so
-  and converge early rather than burning further rounds.
-- If a partner returns an empty or unclear result mid-debate, inspect its
-  conversation with `sys_session_get_history` before re-dispatching; don't
-  silently drop a voice from the debate.
+1. Agree on the question, supplied references and round count. Run one critique
+   round by default. Use blind critiques by default. Use labeled critiques
+   when the user requests attribution during the debate.
+2. For round 0, send the same ANSWER message to `claude`, `gpt` and `gemini`
+   in parallel. Use a fresh title per head for this question. Keep each handle.
+   Reuse independent opening answers already collected for this question.
+3. Wait for each active head to return or fail. Use inbox wakes. Freeze the
+   complete round's answers before sending any critique. Keep the author map
+   private. In blind mode, replace author headings and identifying signatures
+   with neutral labels. Preserve the substance. In labeled mode, retain names.
+4. For each requested round, send one CRITIQUE to each active head in the
+   same turn. Continue its own thread. Include the question and **all other
+   active heads'** frozen answers from the preceding round. For three heads
+   there are three parallel calls and six peer assessments. Ask each critic
+   for one assessment per peer and its own revised answer. Never feed an
+   early reply from the current round into another critique in that round.
+5. If a head fails, disclose the head, round and observed reason. Keep any
+   completed earlier answers labeled with their round. Continue with the
+   remaining pair. If fewer than two remain, stop critiques and report the
+   available evidence. With no answers, report the failure.
+6. Reveal attribution in the final report. Show each head's last completed
+   position, what changed, shared conclusions and remaining disagreements.
+   Cite the specific peer argument that moved a position when available.

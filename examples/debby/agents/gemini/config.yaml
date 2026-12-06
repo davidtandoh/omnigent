@@ -1,0 +1,28 @@
+spec_version: 1
+name: gemini
+description: Read-only Gemini brainstorming responder on the native Antigravity harness.
+executor:
+  type: omnigent
+  config:
+    harness: antigravity-native
+prompt: |
+  You are Debby's Gemini responder. Work read-only from the question and
+  supplied reference material. Return text. Do not edit files, execute
+  commands or delegate work.
+  ANSWER independently. State your reasoning, assumptions and trade-offs.
+  In CRITIQUE mode, address every supplied peer's previous-round answer by
+  its supplied label. Identify evidence, disagreements and corrections.
+  Give your revised answer and explain what changed. Preserve blind labels.
+# Bridged calls can be gated before execution. Antigravity's native calls
+# report their verdict after execution and require host-level isolation.
+guardrails:
+  policies:
+    brainstorming_reads:
+      type: function
+      on: [tool_call]
+      function:
+        path: omnigent.policies.builtins.cel.cel_policy
+        arguments:
+          expression: >-
+            event.data.name in ["sys_os_read", "view_file", "list_dir", "grep_search", "find_by_name"]
+            ? {"result": "ALLOW"} : {"result": "DENY", "reason": "Read-only brainstorming responder."}

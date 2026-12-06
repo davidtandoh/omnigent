@@ -1,0 +1,482 @@
+"""Runner-side merge, protected-workspace and dispatch policies for Firstmate."""
+
+from __future__ import annotations
+
+import json
+import os
+import posixpath
+import re
+import shlex
+import socket
+import stat
+import subprocess
+import time
+from collections.abc import Iterator
+from pathlib import Path
+
+from omnigent.policies.builtins._shell import (
+    MAX_SHELL_NESTING,
+    SHELL_TOOLS,
+    is_shell_interpreter,
+    is_unresolved_invocation,
+    real_invocation_tokens,
+    split_command_segments,
+    unwrap_shell_command,
+)
+from omnigent.policies.builtins.github import (
+    _DEFAULT_TOOL_PREFIXES,
+    _canonical_tool_name,
+    _classify_mcp_tool,
+    _extract_repos_from_args,
+    _git_subcommand_index,
+)
+from omnigent.policies.builtins.safety import NATIVE_WRITE_TOOLS
+from omnigent.policies.schema import PolicyCallable, PolicyEvent, PolicyResponse
+
+_ALLOW: PolicyResponse = {"result": "ALLOW"}
+_SHELL = SHELL_TOOLS | {"exec_command", "run_command"}
+_WRITES = NATIVE_WRITE_TOOLS | {
+    "sys_os_write",
+    "sys_os_edit",
+    "edit",
+    "edit_file",
+    "write",
+    "write_file",
+    "create_file",
+    "delete_file",
+    "move_file",
+    "patch",
+    "apply_patch",
+    "write_to_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "MultiEdit",
+    "str_replace_based_edit_tool",
+}
+_DISPATCH = {"sys_session_send", "sys_session_create"}
+_ORG = re.compile(r"(?:^|[/@:=\s])bigspark(?:[/\s]|$)", re.IGNORECASE)
+# Git uses POSIX regular expressions for value matching.
+_REMOTE_PATTERN = r"(^|[/:])[Bb][Ii][Gg][Ss][Pp][Aa][Rr][Kk]/"
+_REPORT_BYTES = 64 * 1024  # One short local governor or quota report per source.
+_REPORT_MAX_AGE_S = 300  # Allow up to five minutes between external publisher updates.
+_GIT_TIMEOUT_S = 1  # Local config lookup only. Slow or unavailable storage blocks the call.
+_MAX_COMMAND_BYTES = 32768
+_MAX_SCOPE_PATHS = 128  # Bound filesystem inspection per tool call.
+
+
+def _deny(reason: str) -> PolicyResponse:
+    return {"result": "DENY", "reason": reason}
+
+
+def _tool_call(
+    event: PolicyEvent, names: frozenset[str] | set[str], prefixes: tuple[str, ...] = ()
+) -> tuple[str, dict[str, object]] | None:
+    if event.get("type") != "tool_call":
+        return None
+    data = event.get("data")
+    if not isinstance(data, dict):
+        raise ValueError("Missing tool call data")
+    name = data.get("name")
+    if not isinstance(name, str) or event.get("target", name) != name:
+        raise ValueError("Invalid tool name")
+    if name not in names and not name.startswith(prefixes):
+        return None
+    args = data.get("arguments")
+    if not isinstance(args, dict):
+        raise ValueError("Missing tool arguments")
+    return name, args
+
+
+def _command(tool: str, args: dict[str, object]) -> str:
+    key = {"exec_command": "cmd", "run_command": "CommandLine"}.get(tool, "command")
+    value = args.get(key)
+    if isinstance(value, str) and value.strip() and len(value.encode()) <= _MAX_COMMAND_BYTES:
+        return value
+    raise ValueError("Missing or oversized shell command")
+
+
+def _invocations(command: str, depth: int = 0) -> Iterator[list[str]]:
+    if depth > MAX_SHELL_NESTING:
+        raise ValueError("Shell nesting limit")
+    for segment in split_command_segments(command):
+        words = shlex.split(segment)
+        if not words:
+            continue
+        argv = real_invocation_tokens(words)
+        if is_unresolved_invocation(argv) or not argv:
+            raise ValueError("Unresolved command")
+        inner = unwrap_shell_command(argv)
+        if inner is not None:
+            yield from _invocations(inner, depth + 1)
+        elif (
+            is_shell_interpreter(argv)
+            or "$" in argv[0]
+            or argv[0].startswith(("<", ">"))
+            or argv[0] in {"if", "then", "else", "elif", "for", "while", "until", "do", "!"}
+        ):
+            raise ValueError("Unresolved shell program")
+        else:
+            yield argv
+
+
+def _is_merge(argv: list[str]) -> bool:
+    program = os.path.basename(argv[0])
+    if program == "git":
+        index = _git_subcommand_index(argv)
+        if index is not None and "$" in argv[index]:
+            raise ValueError("Unresolved Git subcommand")
+        if index is not None and argv[index] == "merge":
+            return True
+        if index is not None and argv[index] == "pull":
+            return "--ff-only" not in argv[index + 1 :]
+        return False
+    if program in {"gh", "gh-axi"}:
+        args = iter(argv[1:])
+        positional: list[str] = []
+        for word in args:
+            if word in {
+                "--repo",
+                "-R",
+                "--hostname",
+                "-X",
+                "--method",
+                "-H",
+                "--header",
+                "-f",
+                "-F",
+                "--field",
+                "--raw-field",
+            }:
+                if next(args, None) is None:
+                    raise ValueError("Missing GitHub CLI option value")
+            elif not word.startswith("-"):
+                if "$" in word:
+                    raise ValueError("Unresolved GitHub CLI subcommand")
+                positional.append(word)
+        if positional[:2] == ["pr", "merge"]:
+            return True
+        if positional[:1] == ["api"]:
+            for target in positional[1:]:
+                clean = target.split("?", 1)[0].rstrip("/").casefold()
+                if clean.endswith(("/merge", "/merge-upstream")):
+                    return True
+        return False
+    return False
+
+
+def merge_authority_guard(*, mode: str = "human_only") -> PolicyCallable:
+    """Deny raw merges by default. In ask mode the runner requests human approval."""
+    if mode not in {"human_only", "ask"}:
+        raise ValueError("merge_authority_guard mode must be human_only or ask")
+
+    def evaluate(event: PolicyEvent) -> PolicyResponse:
+        try:
+            call = _tool_call(event, _SHELL, _DEFAULT_TOOL_PREFIXES)
+            if call is None:
+                return _ALLOW
+            tool, args = call
+            if tool.startswith(_DEFAULT_TOOL_PREFIXES):
+                canonical = _canonical_tool_name(tool, _DEFAULT_TOOL_PREFIXES)
+                if "merge" not in canonical:
+                    return _ALLOW
+            elif not any(_is_merge(argv) for argv in _invocations(_command(tool, args))):
+                return _ALLOW
+        except ValueError:
+            return _deny("Cannot determine merge authority for this shell command.")
+        if mode == "ask":
+            return {
+                "result": "ASK",
+                "reason": "Approve this merge for the named repository and revision?",
+            }
+        return _deny("Merge authority is human_only. Return the reviewed revision to the captain.")
+
+    return evaluate
+
+
+def _protected_checkout(root: Path) -> bool:
+    # Git follows linked worktrees and included configuration. Only the exit
+    # status is needed. No remote is contacted and no config values are returned.
+    status = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "config",
+            "--local",
+            "--includes",
+            "--get-regexp",
+            r"^remote\..*\.(url|pushurl)$",
+            _REMOTE_PATTERN,
+        ],
+        env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=_GIT_TIMEOUT_S,
+        check=False,
+    ).returncode
+    if status not in (0, 1):
+        raise ValueError("Cannot identify checkout")
+    return status == 0
+
+
+def _protected_paths(targets: set[Path]) -> bool:
+    if len(targets) > _MAX_SCOPE_PATHS:
+        raise ValueError("Too many scope targets")
+    roots: set[Path] = set()
+    visited: set[Path] = set()
+    on_station = socket.gethostname().partition(".")[0].lower() == "agent-station"
+    station_infra = Path.home() / "workspace" / "infra"
+    for target in targets:
+        path = target.expanduser().resolve()
+        if _ORG.search(str(path)):
+            return True
+        if on_station and path.is_relative_to(station_infra):
+            return True
+        for parent in (path, *path.parents):
+            if parent in visited:
+                break
+            visited.add(parent)
+            if (parent / ".git").exists() or (
+                (parent / "HEAD").is_file() and (parent / "objects").is_dir()
+            ):
+                roots.add(parent)
+                break
+    # One check per distinct checkout. A single tool call spanning many repos
+    # must be split rather than blocking the runner for one timeout per path.
+    if len(roots) > 4:
+        raise ValueError("Too many target checkouts")
+    return any(_protected_checkout(root) for root in roots)
+
+
+def _write_paths(tool: str, args: dict[str, object]) -> Iterator[str]:
+    paths = args.get("paths", [])
+    if not isinstance(paths, list) or len(paths) > _MAX_SCOPE_PATHS:
+        raise ValueError("Invalid write path list")
+    fields = ("path", "file_path", "notebook_path", "filePath", "TargetFile")
+    values = [*paths, *(args[key] for key in fields if key in args)]
+    if tool == "apply_patch":
+        changes = args.get("changes")
+        if not isinstance(changes, list) or not 0 < len(changes) <= _MAX_SCOPE_PATHS:
+            raise ValueError("Unidentified patch targets")
+        for change in changes:
+            if not isinstance(change, dict) or not isinstance(change.get("kind"), dict):
+                raise ValueError("Invalid patch change")
+            values.append(change.get("path"))
+            for key in ("move_path", "movePath"):
+                if change["kind"].get(key) is not None:
+                    values.append(change["kind"][key])
+    if not values:
+        raise ValueError("Unknown write target")
+    for value in values:
+        if not isinstance(value, str) or not value.strip() or len(value) > 4096:
+            raise ValueError("Invalid write path")
+        yield value
+
+
+def _shell_scope(command: str) -> tuple[list[str], str | None]:
+    """Include redirection targets and the base of relative command operands."""
+    words: list[str] = []
+    directories: list[str] = []
+    for segment in split_command_segments(command):
+        lexer = shlex.shlex(segment, posix=True, punctuation_chars="<>")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        words.extend(lexer)
+    for argv in _invocations(command):
+        words.extend(argv)
+        program = os.path.basename(argv[0])
+        if program == "cd":
+            args = argv[1:] if argv[1:2] != ["--"] else argv[2:]
+            if len(args) != 1 or args[0].startswith("-"):
+                raise ValueError("Use an explicit directory")
+            directories.append(args[0])
+        elif program in {"pushd", "popd"}:
+            raise ValueError("Cannot inspect the shell directory stack")
+        elif program == "git":
+            end = _git_subcommand_index(argv)
+            flags = iter(argv[1:end])
+            for flag in flags:
+                if flag == "-C":
+                    directories.append(next(flags, ""))
+                elif flag.startswith("-C"):
+                    directories.append(flag[2:])
+    if len(directories) > 1:
+        raise ValueError("Use one explicit working directory per shell call")
+    return words, next(iter(directories), None)
+
+
+def _targets_protected_station(words: list[str]) -> bool:
+    if not any("agent-station" in word.casefold() for word in words):
+        return False
+    # An SSH shell can use a remote cwd or links the runner cannot inspect.
+    if any(os.path.basename(word) == "ssh" for word in words):
+        return True
+    for word in words:
+        _, host, target = word.casefold().partition("agent-station:")
+        if host:
+            normalized = posixpath.normpath(target)
+            if re.search(r"(?:^|/)workspace/infra(?:/|$)", normalized):
+                return True
+    return False
+
+
+def protected_scope_guard(event: PolicyEvent) -> PolicyResponse:
+    """Reject protected file/command destinations and unidentified write targets."""
+    try:
+        call = _tool_call(event, _SHELL | _WRITES | {"sys_session_create"}, _DEFAULT_TOOL_PREFIXES)
+        if call is None:
+            return _ALLOW
+        tool, args = call
+        if tool.startswith(_DEFAULT_TOOL_PREFIXES):
+            kind = _classify_mcp_tool(_canonical_tool_name(tool, _DEFAULT_TOOL_PREFIXES), True)
+            if kind in {"allow", "read"}:
+                return _ALLOW
+            repos = _extract_repos_from_args(args)
+            if not repos or any(repo.startswith("bigspark/") for repo in repos):
+                return _deny("GitHub write targets a protected or unidentified repository.")
+            return _ALLOW
+        if tool == "sys_session_create":
+            if args.get("placement") != "host":
+                return _ALLOW
+            workspace, host = args.get("workspace"), args.get("host_id")
+            if not isinstance(workspace, str) or not isinstance(host, str):
+                return _deny("Unknown host workspace.")
+            if _ORG.search(workspace) or _targets_protected_station([f"{host}:{workspace}"]):
+                return _deny("The target workspace is protected.")
+            return _ALLOW
+        shell = tool in _SHELL
+        workspace = Path(os.environ.get("OMNIGENT_RUNNER_WORKSPACE", ".")).expanduser()
+        cwd = args.get("cwd", args.get("workdir", args.get("Cwd", ".")))
+        if not isinstance(cwd, str) or not cwd:
+            raise ValueError("Invalid working directory")
+        base = workspace / Path(cwd).expanduser()
+        bases = {workspace, base}
+        if shell:
+            words, directory = _shell_scope(_command(tool, args))
+            if directory is not None:
+                directory = directory.replace("${HOME}/", "~/").replace("$HOME/", "~/")
+                bases.add(base / Path(directory).expanduser())
+        else:
+            words = list(_write_paths(tool, args))
+        targets = set(bases)
+        if len(words) > 4 * _MAX_SCOPE_PATHS:
+            raise ValueError("Too many operands")
+        if _targets_protected_station([cwd, *words]):
+            return _deny("Remote scope includes the protected station workspace or shell.")
+        for word in words:
+            if _ORG.search(word) or (shell and _ORG.search(word.removeprefix("-R"))):
+                return _deny("The repository belongs to a protected organization.")
+            value = word
+            if shell:
+                value = word.removeprefix("-R").removeprefix("-C")
+                if "=" in value:
+                    value = value.split("=", 1)[1]
+                value = value.replace("${HOME}/", "~/").replace("$HOME/", "~/")
+                if "$" in value or any(char in value for char in "*?["):
+                    raise ValueError("Unresolved shell operand")
+                if (
+                    not value
+                    or value.startswith("-")
+                    or value in {"<", ">", ">>"}
+                    or "://" in value
+                ):
+                    continue
+            path = Path(value).expanduser()
+            targets.update(directory / path for directory in bases)
+        if _protected_paths(targets):
+            return _deny("The target checkout or workspace is protected.")
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+        return _deny("Cannot establish the target workspace for this operation.")
+    return _ALLOW
+
+
+def _status_report(path: str) -> dict[str, object]:
+    if not os.path.isabs(path):
+        raise ValueError("Expected an absolute status path")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or not 0 <= time.time() - info.st_mtime <= _REPORT_MAX_AGE_S
+        ):
+            raise ValueError("Expected a current regular file")
+        raw = handle.read(_REPORT_BYTES + 1)
+    if len(raw) > _REPORT_BYTES:
+        raise ValueError("Report too large")
+    report = json.loads(raw)
+    if not isinstance(report, dict):
+        raise ValueError("Expected a JSON object")
+    return report
+
+
+def admission_preflight_guard(event: PolicyEvent) -> PolicyResponse:
+    """Check operator-published evidence at every dispatch, including session creation."""
+    try:
+        if _tool_call(event, _DISPATCH) is None:
+            return _ALLOW
+        keel_path = os.environ.get("FIRSTMATE_KEEL_STATUS_FILE")
+        quota_path = os.environ.get("FIRSTMATE_QUOTA_FILE")
+        require_admission = os.environ.get("FIRSTMATE_REQUIRE_ADMISSION", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+        if require_admission and (keel_path is None or quota_path is None):
+            return _deny(
+                "FIRSTMATE_REQUIRE_ADMISSION is set, but Keel or quota-axi evidence path is unset."
+            )
+        if keel_path is not None:
+            if _status_report(keel_path).get("status") != "GREEN":
+                return _deny("Keel governor did not report GREEN. Check the external governor.")
+        if quota_path is not None:
+            providers = _status_report(quota_path).get("providers")
+            if not isinstance(providers, list) or not providers:
+                return _deny("quota-axi did not report any providers.")
+            for row in providers:
+                if not isinstance(row, dict) or not isinstance(row.get("state"), dict):
+                    return _deny("Invalid quota-axi provider record.")
+                provider = row.get("provider")
+                if not isinstance(provider, str) or not re.fullmatch(r"[\w.-]{1,64}", provider):
+                    return _deny("Invalid quota-axi provider name.")
+                status = row["state"].get("status")
+                if status == "auth_required":
+                    return _deny(
+                        f"{provider}: auth_required. Restore authentication before dispatch."
+                    )
+                if status != "fresh":
+                    return _deny(
+                        f"{provider}: quota status unavailable. Refresh the quota-axi report."
+                    )
+    except (OSError, ValueError, RecursionError):
+        return _deny("Dispatch needs a valid, current external admission report.")
+    return _ALLOW
+
+
+POLICY_REGISTRY = [
+    {
+        "handler": f"{__name__}.merge_authority_guard",
+        "kind": "factory",
+        "name": "Firstmate Merge Authority",
+        "description": "Deny raw merges or require an interactive approval for each merge.",
+        "params_schema": {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["human_only", "ask"], "default": "human_only"},
+            },
+        },
+    },
+    {
+        "handler": f"{__name__}.protected_scope_guard",
+        "kind": "callable",
+        "name": "Firstmate Protected Workspaces",
+        "description": "Block shell commands and file writes targeting protected checkouts.",
+    },
+    {
+        "handler": f"{__name__}.admission_preflight_guard",
+        "kind": "callable",
+        "name": "Firstmate Dispatch Admission",
+        "description": "Check configured external governor and quota reports at dispatch.",
+    },
+]
