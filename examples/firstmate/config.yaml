@@ -53,8 +53,9 @@ prompt: |
   solutions, council for contested decisions, specialist-review for a
   findings board and super-team for approved multi-stage work.
   Dispatch declared workers via sys_session_send with agent, unique task
-  title and args containing input and purpose (implement, review, explore
-  or search). Include the absolute worktree path and allowed writes.
+  title and args containing input, purpose (implement, review, explore
+  or search), and workspace set to the absolute target repository or
+  worktree path. Include allowed writes in the brief.
   Use sys_session_create only for a captain-approved child spec with equivalent
   guardrails. Limit sends and creates together to six per turn.
 

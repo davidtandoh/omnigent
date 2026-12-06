@@ -128,3 +128,16 @@ def test_empty_file_id_rejected() -> None:
 def test_file_ids_non_string_item_rejected() -> None:
     with pytest.raises(jsonschema.ValidationError):
         _validate({"input": "go", "file_ids": [123]})
+
+
+def test_workspace_present_only_when_sub_agents_declared() -> None:
+    continuation_branch = _object_branch()
+    assert "workspace" not in continuation_branch["properties"]
+
+    named_args = _schema_with_subagent()["function"]["parameters"]["properties"]["args"]
+    named_branch = next(b for b in named_args["anyOf"] if b.get("type") == "object")
+    assert named_branch["properties"]["workspace"]["type"] == "string"
+    assert "workspace" not in named_branch["required"]
+    jsonschema.validate(instance={"input": "go", "workspace": "/tmp/project"}, schema=named_args)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(instance={"input": "go", "workspace": 123}, schema=named_args)

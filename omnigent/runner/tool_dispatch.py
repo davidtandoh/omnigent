@@ -1963,6 +1963,88 @@ async def _send_to_in_flight_child(
     )
 
 
+def _subagent_workspace_from_args(args: _JsonObject) -> str | None:
+    """Extract and validate an optional absolute workspace directory from ``sys_session_send``.
+
+    Applies only when creating a new child session on this host. Rejects
+    non-strings, control characters, leading/trailing whitespace, relative or
+    tilde paths, and paths that do not resolve to an existing directory on the
+    runner host.
+    """
+    raw_message = args.get("args")
+    if not isinstance(raw_message, dict):
+        return None
+    raw_workspace = raw_message.get("workspace")
+    if raw_workspace is None:
+        return None
+    if not isinstance(raw_workspace, str):
+        raise ValueError("must be a string")
+    if not raw_workspace or len(raw_workspace) > 4096:
+        raise ValueError("must be a non-empty path up to 4096 characters")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_workspace):
+        raise ValueError("must not contain control characters")
+    if raw_workspace != raw_workspace.strip():
+        raise ValueError("must not have leading or trailing whitespace")
+    candidate = Path(raw_workspace)
+    if not candidate.is_absolute():
+        raise ValueError("must be an absolute directory path")
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"directory does not exist: {raw_workspace!r}") from exc
+    if not resolved.is_dir():
+        raise ValueError(f"path is not a directory: {raw_workspace!r}")
+    return str(resolved)
+
+
+def _validate_subagent_workspace_boundary(
+    workspace: str,
+    sub_agent_name: str,
+    agent_spec: AgentSpec | None,
+) -> str | None:
+    """Enforce a sub-agent spec's ``os_env.cwd`` boundary on a local workspace override."""
+    if agent_spec is None:
+        return None
+    sub_spec = next(
+        (sub for sub in agent_spec.sub_agents if sub.name == sub_agent_name),
+        None,
+    )
+    if sub_spec is None:
+        return None
+    os_env = getattr(sub_spec, "os_env", None)
+    spec_cwd = getattr(os_env, "cwd", None) if os_env is not None else None
+    if not isinstance(spec_cwd, str) or not spec_cwd or spec_cwd in {".", "./"}:
+        return None
+    resolved_workspace = Path(workspace).resolve(strict=True)
+    if spec_cwd.startswith("./"):
+        subdir = spec_cwd[2:]
+        if not (resolved_workspace / subdir).exists():
+            return (
+                f"Error: sys_session_send 'workspace' {workspace!r} is missing "
+                f"required subdirectory {subdir!r} for sub-agent {sub_agent_name!r}."
+            )
+        return None
+    if spec_cwd.startswith(("/", "~")):
+        try:
+            boundary = Path(spec_cwd).expanduser().resolve(strict=True)
+        except OSError:
+            return (
+                f"Error: sub-agent {sub_agent_name!r} requires path {spec_cwd!r}, "
+                "which does not exist on this host."
+            )
+        if not boundary.is_dir():
+            return (
+                f"Error: sub-agent {sub_agent_name!r} requires path {spec_cwd!r}, "
+                "which is not a directory on this host."
+            )
+        if not resolved_workspace.is_relative_to(boundary):
+            return (
+                f"Error: sys_session_send 'workspace' {workspace!r} is outside "
+                f"sub-agent {sub_agent_name!r}'s required path {spec_cwd!r}."
+            )
+    return None
+
+
 def _subagent_model_from_args(args: _JsonObject) -> str | None:
     """
     Extract and validate the per-dispatch model from ``sys_session_send`` args.
@@ -2738,6 +2820,11 @@ async def _execute_subagent_tool(
     except (ValueError, TypeError) as exc:
         return f"Error: sys_session_send invalid 'cost_budget': {exc}"
 
+    try:
+        workspace_override = _subagent_workspace_from_args(args)
+    except ValueError as exc:
+        return f"Error: sys_session_send invalid 'workspace': {exc}"
+
     # By-session-id mode: post to an existing direct child instead of
     # spawning/continuing a named (agent, title) sub-agent.
     target_session_id = args.get("session_id")
@@ -2781,6 +2868,13 @@ async def _execute_subagent_tool(
                 "Error: sys_session_send 'cost_budget' applies only when a "
                 "sub-agent session is first created; it cannot change an "
                 "existing session. Re-send without 'cost_budget' to continue "
+                f"session {target_session_id!r}."
+            )
+        if workspace_override is not None:
+            return (
+                "Error: sys_session_send 'workspace' applies only when a "
+                "sub-agent session is first created; it cannot change an "
+                "existing session. Re-send without 'workspace' to continue "
                 f"session {target_session_id!r}."
             )
         dispatch_created_by = await _session_turn_actor(
@@ -2890,6 +2984,15 @@ async def _execute_subagent_tool(
                 f"{child_session_id}. Re-send without 'cost_budget' to "
                 "continue it, or sys_session_close it first to spawn a "
                 "fresh session with the requested budget."
+            )
+        if workspace_override is not None:
+            return (
+                f"Error: sys_session_send 'workspace' applies only when a "
+                f"sub-agent session is first created; {sub_agent_name!r} "
+                f"title {session_name!r} already exists as "
+                f"{child_session_id}. Re-send without 'workspace' to "
+                "continue it, or sys_session_close it first to spawn a "
+                "fresh session in the requested workspace."
             )
         child_wrapper_label = _session_wrapper_label(existing)
         existing_work = _subagent_work.get_subagent_work(child_session_id)
@@ -3033,6 +3136,15 @@ async def _execute_subagent_tool(
         }
         if harness_override_canonical is not None:
             create_body["harness_override"] = harness_override_canonical
+        if workspace_override is not None:
+            boundary_err = _validate_subagent_workspace_boundary(
+                workspace_override,
+                str(sub_agent_name),
+                agent_spec,
+            )
+            if boundary_err is not None:
+                return boundary_err
+            create_body["workspace"] = workspace_override
         if model is not None:
             # Reject up front when the child harness would silently
             # ignore the persisted override — no silent drops.

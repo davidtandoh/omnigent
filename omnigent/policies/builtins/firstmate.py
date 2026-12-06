@@ -194,8 +194,9 @@ def merge_authority_guard(*, mode: str = "human_only") -> PolicyCallable:
 
 
 def _protected_checkout(root: Path) -> bool:
-    # Git follows linked worktrees and included configuration. Only the exit
-    # status is needed. No remote is contacted and no config values are returned.
+    # Git follows linked worktrees and included configuration. Only local git
+    # metadata is inspected; no remote is contacted.
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     status = subprocess.run(
         [
             "git",
@@ -208,7 +209,7 @@ def _protected_checkout(root: Path) -> bool:
             r"^remote\..*\.(url|pushurl)$",
             _REMOTE_PATTERN,
         ],
-        env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        env=clean_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -217,7 +218,40 @@ def _protected_checkout(root: Path) -> bool:
     ).returncode
     if status not in (0, 1):
         raise ValueError("Cannot identify checkout")
-    return status == 0
+    if status == 0:
+        return True
+    # Also inspect effective remote URLs after url.*.insteadOf / pushInsteadOf
+    # rewrites (purely local; never contacts the network).
+    remotes = subprocess.run(
+        ["git", "-C", str(root), "remote", "-v"],
+        env=clean_env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_GIT_TIMEOUT_S,
+        check=False,
+    )
+    if remotes.returncode != 0:
+        raise ValueError("Cannot identify checkout remotes")
+    return any(_ORG.search(line) for line in remotes.stdout.splitlines())
+
+
+def _is_same_or_under(path: Path, root: Path) -> bool:
+    if path.is_relative_to(root):
+        return True
+    if os.path.normcase("A") == os.path.normcase("a") or os.uname().sysname == "Darwin":
+        if Path(os.path.normcase(str(path)).casefold()).is_relative_to(
+            Path(os.path.normcase(str(root)).casefold())
+        ):
+            return True
+    if root.exists():
+        for candidate in (path, *path.parents):
+            try:
+                if candidate.exists() and os.path.samefile(candidate, root):
+                    return True
+            except OSError:
+                continue
+    return False
 
 
 def _protected_paths(targets: set[Path]) -> bool:
@@ -226,12 +260,12 @@ def _protected_paths(targets: set[Path]) -> bool:
     roots: set[Path] = set()
     visited: set[Path] = set()
     on_station = socket.gethostname().partition(".")[0].lower() == "agent-station"
-    station_infra = Path.home() / "workspace" / "infra"
+    station_infra = (Path.home() / "workspace" / "infra").resolve()
     for target in targets:
         path = target.expanduser().resolve()
         if _ORG.search(str(path)):
             return True
-        if on_station and path.is_relative_to(station_infra):
+        if on_station and _is_same_or_under(path, station_infra):
             return True
         for parent in (path, *path.parents):
             if parent in visited:
@@ -467,7 +501,11 @@ def _targets_protected_station(words: list[str]) -> bool:
 def protected_scope_guard(event: PolicyEvent) -> PolicyResponse:
     """Reject protected file/command destinations and unidentified write targets."""
     try:
-        call = _tool_call(event, _SHELL | _WRITES | {"sys_session_create"}, _DEFAULT_TOOL_PREFIXES)
+        call = _tool_call(
+            event,
+            _SHELL | _WRITES | {"sys_session_create", "sys_session_send"},
+            _DEFAULT_TOOL_PREFIXES,
+        )
         if call is None:
             return _ALLOW
         tool, args = call
@@ -486,6 +524,36 @@ def protected_scope_guard(event: PolicyEvent) -> PolicyResponse:
             if not isinstance(workspace, str) or not isinstance(host, str):
                 return _deny("Unknown host workspace.")
             if _ORG.search(workspace) or _targets_protected_station([f"{host}:{workspace}"]):
+                return _deny("The target workspace is protected.")
+            return _ALLOW
+        if tool == "sys_session_send":
+            raw_args = args.get("args")
+            if raw_args is None or isinstance(raw_args, str):
+                return _ALLOW
+            if not isinstance(raw_args, dict):
+                return _deny("Cannot establish the target workspace for this operation.")
+            raw_workspace = raw_args.get("workspace")
+            if raw_workspace is None:
+                return _ALLOW
+            if not isinstance(raw_workspace, str):
+                return _deny("Cannot establish the target workspace for this operation.")
+            if (
+                not raw_workspace
+                or len(raw_workspace) > 4096
+                or raw_workspace != raw_workspace.strip()
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_workspace)
+                or "$" in raw_workspace
+                or any(char in raw_workspace for char in "*?[")
+            ):
+                return _deny("Cannot establish the target workspace for this operation.")
+            candidate = Path(raw_workspace)
+            if not candidate.is_absolute():
+                return _deny("Cannot establish the target workspace for this operation.")
+            if (
+                _ORG.search(raw_workspace)
+                or _targets_protected_station([raw_workspace])
+                or _protected_paths({candidate})
+            ):
                 return _deny("The target workspace is protected.")
             return _ALLOW
         shell = tool in _SHELL

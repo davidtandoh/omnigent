@@ -594,3 +594,145 @@ def test_firstmate_config_standalone_fallback_and_session_close() -> None:
     assert "command -v claude" in config_text
     assert "host_id" in config_text
     assert "sys_session_close" in config_text
+
+
+async def test_protected_scope_guard_checks_sys_session_send_workspace(
+    gate: RunnerToolPolicyGate, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    safe_repo = tmp_path / "safe-repo"
+    safe_repo.mkdir()
+    assert (
+        await gate.evaluate_tool_call(
+            "sys_session_send",
+            {
+                "agent": "codex",
+                "title": "safe",
+                "args": {"input": "pwd", "purpose": "explore", "workspace": str(safe_repo)},
+            },
+        )
+    ).action == "allow"
+
+    # Plain string and dict without workspace remain allowed.
+    assert (
+        await gate.evaluate_tool_call(
+            "sys_session_send",
+            {"agent": "codex", "title": "plain", "args": {"input": "pwd", "purpose": "explore"}},
+        )
+    ).action == "allow"
+
+    # Protected org path name is denied.
+    bigspark_dir = tmp_path / "bigspark" / "app"
+    bigspark_dir.mkdir(parents=True)
+    verdict_org = await gate.evaluate_tool_call(
+        "sys_session_send",
+        {
+            "agent": "codex",
+            "title": "org",
+            "args": {"input": "pwd", "purpose": "explore", "workspace": str(bigspark_dir)},
+        },
+    )
+    assert (verdict_org.action, verdict_org.policy_name) == ("deny", "protected_scope_guard")
+
+    # Unrelated directory whose git remote belongs to BigSpark is denied.
+    stealth = tmp_path / "neutral-repo"
+    subprocess.run(["git", "init", "-q", str(stealth)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(stealth),
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/BigSpark/secret.git",
+        ],
+        check=True,
+    )
+    verdict_remote = await gate.evaluate_tool_call(
+        "sys_session_send",
+        {
+            "agent": "codex",
+            "title": "stealth",
+            "args": {"input": "pwd", "purpose": "explore", "workspace": str(stealth)},
+        },
+    )
+    assert (verdict_remote.action, verdict_remote.policy_name) == ("deny", "protected_scope_guard")
+
+    # Unrelated directory whose git url.*.insteadOf rewrites to BigSpark is denied.
+    rewritten = tmp_path / "rewritten-repo"
+    subprocess.run(["git", "init", "-q", str(rewritten)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(rewritten),
+            "remote",
+            "add",
+            "origin",
+            "corp:project.git",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(rewritten),
+            "config",
+            "url.https://github.com/BigSpark/.insteadOf",
+            "corp:",
+        ],
+        check=True,
+    )
+    verdict_rewrite = await gate.evaluate_tool_call(
+        "sys_session_send",
+        {
+            "agent": "codex",
+            "title": "rewrite",
+            "args": {"input": "pwd", "purpose": "explore", "workspace": str(rewritten)},
+        },
+    )
+    assert (verdict_rewrite.action, verdict_rewrite.policy_name) == (
+        "deny",
+        "protected_scope_guard",
+    )
+
+    # Protected station infra directory (including case variants) is denied on agent-station.
+    fake_home = tmp_path / "home"
+    infra = fake_home / "workspace" / "infra"
+    infra.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setattr("socket.gethostname", lambda: "agent-station")
+    for infra_variant in (str(infra), str(fake_home / "Workspace" / "INFRA")):
+        verdict_infra = await gate.evaluate_tool_call(
+            "sys_session_send",
+            {
+                "agent": "codex",
+                "title": "infra",
+                "args": {"input": "pwd", "purpose": "explore", "workspace": infra_variant},
+            },
+        )
+        assert (verdict_infra.action, verdict_infra.policy_name) == (
+            "deny",
+            "protected_scope_guard",
+        )
+
+    # Malformed / relative / tilde / padded / unresolved workspace values fail closed.
+    for bad in (
+        "relative/repo",
+        "~/safe-repo",
+        f"{safe_repo} ",
+        "$HOME/repo",
+        "/tmp/repo*",
+        "",
+        123,
+    ):
+        verdict_bad = await gate.evaluate_tool_call(
+            "sys_session_send",
+            {
+                "agent": "codex",
+                "title": "bad",
+                "args": {"input": "pwd", "purpose": "explore", "workspace": bad},
+            },
+        )
+        assert (verdict_bad.action, verdict_bad.policy_name) == ("deny", "protected_scope_guard")
