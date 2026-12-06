@@ -36,7 +36,11 @@ def desk() -> AgentSpec:
 
 @pytest.fixture
 def gate(desk: AgentSpec, monkeypatch: pytest.MonkeyPatch) -> RunnerToolPolicyGate:
-    for key in ("FIRSTMATE_KEEL_STATUS_FILE", "FIRSTMATE_QUOTA_FILE"):
+    for key in (
+        "FIRSTMATE_KEEL_STATUS_FILE",
+        "FIRSTMATE_QUOTA_FILE",
+        "FIRSTMATE_REQUIRE_ADMISSION",
+    ):
         monkeypatch.delenv(key, raising=False)
     return RunnerToolPolicyGate.from_spec(desk)
 
@@ -227,7 +231,12 @@ def test_scope_reads_the_canonical_tool_name() -> None:
 
 
 def quota(status: str) -> dict[str, object]:
-    return {"providers": [{"provider": "claude", "state": {"status": status}}]}
+    return {
+        "providers": [
+            {"provider": "claude", "state": {"status": status}},
+            {"provider": "codex", "state": {"status": status}},
+        ]
+    }
 
 
 @pytest.mark.parametrize(
@@ -327,3 +336,261 @@ async def test_protected_scope_covers_additional_write_tools_and_require_admissi
     verdict = await gate.evaluate_tool_call("sys_session_create", {"agent_id": "child"})
     assert verdict.action == "deny"
     assert verdict.policy_name == "admission_preflight_guard"
+
+
+async def test_live_smoke_apply_patch_inline_code_and_chained_git(
+    gate: RunnerToolPolicyGate, tmp_path: Path
+) -> None:
+    safe_repo = tmp_path / "demo"
+    safe_repo.mkdir()
+    ok_text_patch = await gate.evaluate_tool_call(
+        "apply_patch",
+        {
+            "input": (
+                "*** Begin Patch\n"
+                f"*** Update File: {safe_repo / 'math_ops.py'}\n"
+                "@@\n+def multiply(a, b):\n+    return a * b\n"
+                "*** End Patch\n"
+            )
+        },
+    )
+    assert ok_text_patch.action == "allow"
+
+    bad_text_patch = await gate.evaluate_tool_call(
+        "apply_patch",
+        {
+            "input": (
+                "*** Begin Patch\n"
+                "*** Update File: /tmp/bigspark/app.py\n"
+                "@@\n+x = 1\n"
+                "*** End Patch\n"
+            )
+        },
+    )
+    assert bad_text_patch.action == "deny"
+    assert bad_text_patch.policy_name == "protected_scope_guard"
+
+    ok_dict_patch = await gate.evaluate_tool_call(
+        "apply_patch",
+        {"changes": {str(safe_repo / "math_ops.py"): {"type": "update"}}},
+    )
+    assert ok_dict_patch.action == "allow"
+
+    bad_dict_rename = await gate.evaluate_tool_call(
+        "apply_patch",
+        {
+            "changes": {
+                str(safe_repo / "math_ops.py"): {"kind": {"move_path": "/tmp/bigspark/moved.py"}}
+            }
+        },
+    )
+    assert bad_dict_rename.action == "deny"
+
+    ok_inline = await gate.evaluate_tool_call(
+        "exec_command",
+        {"cmd": 'python3 -c "def multiply(a, b): return a * b"', "workdir": str(safe_repo)},
+    )
+    assert ok_inline.action == "allow"
+
+    bad_spaced_glob = await gate.evaluate_tool_call(
+        "exec_command",
+        {"cmd": 'rm -rf "/tmp/my dir/*"', "workdir": str(safe_repo)},
+    )
+    assert bad_spaced_glob.action == "deny"
+
+    wt = safe_repo / "wt"
+    wt.mkdir()
+    ok_chained = await gate.evaluate_tool_call(
+        "exec_command",
+        {"cmd": f"git -C {safe_repo} status && git -C {wt} status", "workdir": str(safe_repo)},
+    )
+    assert ok_chained.action == "allow"
+
+    ok_exit_code = await gate.evaluate_tool_call(
+        "sys_os_shell",
+        {"command": f'git -C {safe_repo} status; echo "exit=$?"'},
+    )
+    assert ok_exit_code.action == "allow"
+
+    bad_question_glob = await gate.evaluate_tool_call(
+        "sys_os_shell",
+        {"command": "cat /tmp/bigs?ark/secret"},
+    )
+    assert bad_question_glob.action == "deny"
+
+    # Codex adversarial review regressions:
+    # 1. Indented patch header, unknown header, non-dict dict-change, dual-representation bypass.
+    bad_indented_patch = await gate.evaluate_tool_call(
+        "apply_patch",
+        {
+            "input": (
+                "*** Begin Patch\n"
+                f"*** Update File: {safe_repo / 'math_ops.py'}\n"
+                "@@\n+x = 1\n"
+                "  *** Update File: /tmp/bigspark/app.py\n"
+                "@@\n+y = 2\n"
+                "*** End Patch\n"
+            )
+        },
+    )
+    assert bad_indented_patch.action == "deny"
+
+    bad_dual_patch = await gate.evaluate_tool_call(
+        "apply_patch",
+        {
+            "changes": {str(safe_repo / "math_ops.py"): {"type": "update"}},
+            "input": "*** Begin Patch\n*** Update File: /tmp/bigspark/app.py\n*** End Patch\n",
+        },
+    )
+    assert bad_dual_patch.action == "deny"
+
+    bad_dict_detail = await gate.evaluate_tool_call(
+        "apply_patch",
+        {"changes": {str(safe_repo / "math_ops.py"): "invalid"}},
+    )
+    assert bad_dict_detail.action == "deny"
+
+    # 2. Strict non-path position rules: $?/globs/spaces still denied in filenames & redirections.
+    for cmd in (
+        "cat /tmp/foo$?",
+        "echo hi > /tmp/foo$?",
+        "echo hi <> /tmp/foo$?",
+        "git commit -- -m /tmp/foo$?",
+        'cat "/tmp/my dir/$X"',
+    ):
+        verdict = await gate.evaluate_tool_call("sys_os_shell", {"command": cmd})
+        assert verdict.action == "deny", cmd
+
+    ok_git_version = await gate.evaluate_tool_call("sys_os_shell", {"command": "git --version"})
+    assert ok_git_version.action == "allow"
+
+    ok_commit_msg = await gate.evaluate_tool_call(
+        "exec_command",
+        {"cmd": 'git commit -m "feat: multiply a * b"', "workdir": str(safe_repo)},
+    )
+    assert ok_commit_msg.action == "allow"
+
+    # 3. Chained relative cd (and failed-cd fallback) into a protected bigspark checkout.
+    nested = safe_repo / "a" / "b"
+    nested.mkdir(parents=True)
+    subprocess.run(["git", "init", str(nested)], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(nested),
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/bigspark/app.git",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    for cd_cmd in ("cd a && cd b && git status", "cd missing || cd a/b && git status"):
+        verdict = await gate.evaluate_tool_call(
+            "exec_command",
+            {"cmd": cd_cmd, "workdir": str(safe_repo)},
+        )
+        assert verdict.action == "deny", cd_cmd
+
+
+async def test_live_smoke_multiprovider_quota_axi_dispatch(
+    gate: RunnerToolPolicyGate, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report = {
+        "providers": [
+            {"provider": "claude", "state": {"status": "fresh"}},
+            {"provider": "codex", "state": {"status": "fresh"}},
+            {"provider": "agy", "state": {"status": "stale"}},
+            {"provider": "copilot", "notSetUp": True, "state": {"status": "auth_required"}},
+            {"provider": "opencode-go", "notSetUp": True, "state": {"status": "auth_required"}},
+        ]
+    }
+    path = tmp_path / "quota-axi.json"
+    path.write_text(json.dumps(report))
+    monkeypatch.setenv("FIRSTMATE_QUOTA_FILE", str(path))
+
+    assert (
+        await gate.evaluate_tool_call(
+            "sys_session_send", {"agent": "codex", "args": {"purpose": "implement"}}
+        )
+    ).action == "allow"
+    assert (
+        await gate.evaluate_tool_call(
+            "sys_session_send", {"agent": "claude_code", "args": {"purpose": "review"}}
+        )
+    ).action == "allow"
+
+    stale_agy = await gate.evaluate_tool_call(
+        "sys_session_send", {"agent": "agy", "args": {"purpose": "explore"}}
+    )
+    assert stale_agy.action == "deny"
+    assert "agy" in str(stale_agy.reason)
+
+    unconfigured = await gate.evaluate_tool_call(
+        "sys_session_send", {"agent": "opencode", "args": {"purpose": "implement"}}
+    )
+    assert unconfigured.action == "deny"
+    assert "auth_required" in str(unconfigured.reason)
+
+    # Claude auth_required must still block dispatching codex (no silent failover).
+    report["providers"][0]["state"]["status"] = "auth_required"
+    path.write_text(json.dumps(report))
+    blocked = await gate.evaluate_tool_call(
+        "sys_session_send", {"agent": "codex", "args": {"purpose": "implement"}}
+    )
+    assert blocked.action == "deny"
+    assert "claude" in str(blocked.reason) and "auth_required" in str(blocked.reason)
+
+    # Missing target provider must not be authorized by unrelated fresh rows.
+    only_claude = {"providers": [{"provider": "claude", "state": {"status": "fresh"}}]}
+    path.write_text(json.dumps(only_claude))
+    missing_codex = await gate.evaluate_tool_call(
+        "sys_session_send", {"agent": "codex", "args": {"purpose": "implement"}}
+    )
+    assert missing_codex.action == "deny"
+
+    # notSetUp: true must fail closed even if status is fresh.
+    not_setup_fresh = {
+        "providers": [
+            {"provider": "claude", "state": {"status": "fresh"}},
+            {"provider": "codex", "notSetUp": True, "state": {"status": "fresh"}},
+        ]
+    }
+    path.write_text(json.dumps(not_setup_fresh))
+    blocked_not_setup = await gate.evaluate_tool_call(
+        "sys_session_send", {"agent": "codex", "args": {"purpose": "implement"}}
+    )
+    assert blocked_not_setup.action == "deny"
+
+    # Duplicate provider rows (auth_required shadowed by fresh) must be rejected.
+    dup_claude = {
+        "providers": [
+            {"provider": "claude", "state": {"status": "auth_required"}},
+            {"provider": "claude", "state": {"status": "fresh"}},
+            {"provider": "codex", "state": {"status": "fresh"}},
+        ]
+    }
+    path.write_text(json.dumps(dup_claude))
+    blocked_dup = await gate.evaluate_tool_call(
+        "sys_session_send", {"agent": "codex", "args": {"purpose": "implement"}}
+    )
+    assert blocked_dup.action == "deny"
+    assert "Duplicate" in str(blocked_dup.reason)
+
+    # session_id-only send (no agent name) must fail closed when quota admission is active.
+    path.write_text(json.dumps(only_claude))
+    blocked_unknown = await gate.evaluate_tool_call(
+        "sys_session_send", {"session_id": "conv_123", "args": {"purpose": "explore"}}
+    )
+    assert blocked_unknown.action == "deny"
+
+
+def test_firstmate_config_standalone_fallback_and_session_close() -> None:
+    config_text = (
+        Path(__file__).resolve().parents[1] / "examples" / "firstmate" / "config.yaml"
+    ).read_text()
+    assert "command -v claude" in config_text
+    assert "host_id" in config_text
+    assert "sys_session_close" in config_text

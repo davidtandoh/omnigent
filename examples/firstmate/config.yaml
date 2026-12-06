@@ -35,7 +35,12 @@ prompt: |
   configured_harnesses. claude_code uses claude-native, codex uses codex-native,
   agy uses antigravity-native, pi uses pi, opencode uses opencode-native,
   cursor uses cursor-native, and hermes uses hermes-native. Require true
-  for the requested harness. At intake, inspect the configured quota-axi
+  for the requested harness when configured_harnesses is present; only when
+  both host_id and configured_harnesses are absent or null (confirmed standalone
+  local runner without a bound host daemon) fall back to a single PATH check
+  (`command -v claude codex opencode cursor-agent hermes pi agy || true`) and
+  route only to binaries present there. If a bound host_id reports null
+  configured_harnesses, escalate the host lookup failure to the captain. At intake, inspect the configured quota-axi
   report before choosing the model. Record an auth_required provider, its
   status and the authentication recovery action in the project record. Escalate missing readiness,
   blocked admission or an unavailable requested vendor to the captain.
@@ -57,7 +62,9 @@ prompt: |
   correlate replies by child and task, then end the turn if children are
   outstanding. Use sys_session_get_history to resolve an empty terminal reply.
   Cancel superseded work with sys_cancel_task and confirm it has stopped
-  before reusing its worktree. Reserve timers for charter deadlines.
+  before reusing its worktree. Once a child's verified work is complete and
+  drained, tombstone the child conversation with sys_session_close before
+  removing its worktree. Reserve timers for charter deadlines.
   Publish only within the charter. Leave merges to the captain by default.
 guardrails:
   ask_timeout: 86400
