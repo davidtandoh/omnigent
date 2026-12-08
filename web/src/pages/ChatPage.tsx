@@ -2827,8 +2827,9 @@ function ComposerImpl(
   const micRef = useRef<ComposerMicButtonHandle>(null);
   // While dictation listens, Esc cancels the take instead of interrupting the turn.
   const [dictating, setDictating] = useState(false);
-  // Session-scoped voice conversation dock (Slice 3 cascaded / Slice 4 GPT-Live).
+  // Session-scoped voice conversation dock (Turn-based cascaded / GPT-Live).
   const [voiceConversationOpen, setVoiceConversationOpen] = useState(false);
+  useEffect(() => setVoiceConversationOpen(false), [conversationId]);
   // On mobile, programmatic focus immediately summons the software keyboard.
   // Keep desktop's fast-type affordance, but let mobile users explicitly tap
   // the composer when switching back from Terminal or changing sessions.
@@ -4531,6 +4532,7 @@ function ComposerImpl(
       {voiceConversationOpen && composerSession?.id && !isReadOnly && !composerLockedByBtw && (
         <div className={cn("mx-auto", COMPOSER_COLUMN_WIDTH)}>
           <VoiceConversationPanel
+            key={composerSession.id}
             sessionId={composerSession.id}
             sessionLabel={composerSession.title || composerSession.id}
             isAgentRunning={isWorking}

@@ -16,9 +16,9 @@ const mocks = vi.hoisted(() => ({
     voice: {
       enabled: true,
       allow_cloud: true,
+      custom_cloud_allowed: true,
       default_profile: "local",
       default_dictation_engine: "sherpa",
-      default_dictation_available: false,
       profiles: [
         {
           id: "local",
@@ -34,7 +34,7 @@ const mocks = vi.hoisted(() => ({
           roles: ["transcription"],
           available: true,
           unavailable_reason: null,
-          external_data: false,
+          external_data: true,
           data_destination: "Browser speech service",
           streaming: true,
           models: [],
@@ -128,8 +128,8 @@ const mocks = vi.hoisted(() => ({
           external_data: true,
           data_destination: "OpenAI API",
           streaming: true,
-          models: ["gpt-4o-mini-tts"],
-          default_model: "gpt-4o-mini-tts",
+          models: ["gpt-realtime-2.1-mini"],
+          default_model: "gpt-realtime-2.1-mini",
           voices: [{ id: "coral", label: "Coral" }],
           default_voice: "coral",
           supports_language: false,
@@ -172,15 +172,17 @@ describe("SettingsVoiceSection", () => {
     window.localStorage?.clear?.();
     resetVoicePreferencesCache();
     mocks.hostFetch.mockReset();
+    let settings = { ...DEFAULT_VOICE_PREFERENCES, stt_profile: "custom", stt_provider: "openai" };
     mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
       if (path === "/v1/voice/capabilities") {
         return { ok: true, json: async () => mocks.serverInfo.voice };
       }
       if (path === "/v1/settings/voice" && init?.method === "PUT") {
-        return { ok: true, json: async () => JSON.parse(String(init.body)) };
+        settings = { ...settings, ...JSON.parse(String(init.body)) };
+        return { ok: true, json: async () => settings };
       }
       if (path === "/v1/settings/voice") {
-        return { ok: true, json: async () => DEFAULT_VOICE_PREFERENCES };
+        return { ok: true, json: async () => settings };
       }
       return { ok: false, status: 404 };
     });
@@ -197,7 +199,7 @@ describe("SettingsVoiceSection", () => {
       </MemoryRouter>,
     );
 
-    expect(screen.getByTestId("voice-provider-status-openai")).toHaveTextContent("Ready");
+    expect(await screen.findByTestId("voice-provider-status-openai")).toHaveTextContent("Ready");
     expect(screen.getByTestId("voice-provider-status-elevenlabs")).toHaveTextContent(
       "Set ELEVENLABS_API_KEY on the server",
     );
@@ -214,6 +216,109 @@ describe("SettingsVoiceSection", () => {
       expect(saved.cloud_opt_in).toBe(true);
       expect(saved.stt_keyterms).toEqual(["Omnigent", "Keel", "pytest"]);
     });
+    const updates = mocks.hostFetch.mock.calls.filter(
+      ([path, init]) => path === "/v1/settings/voice" && init?.method === "PUT",
+    );
+    expect(updates.map(([, init]) => JSON.parse(String(init.body)))).toEqual([
+      { cloud_opt_in: true },
+      { stt_keyterms: ["Omnigent", "Keel", "pytest"] },
+    ]);
+  });
+
+  it("uses current profile values until each role explicitly switches to Custom", async () => {
+    const profile = {
+      id: "approved",
+      label: "Approved",
+      transcription: { provider: "sherpa" },
+      synthesis: { provider: "openai", voice: "coral", speed: 1.15 },
+    };
+    let saved = {
+      ...DEFAULT_VOICE_PREFERENCES,
+      stt_profile: profile.id,
+      tts_profile: profile.id,
+      tts_speed: 0.75,
+      tts_voice: "outdated",
+      stt_provider: "sherpa",
+      tts_provider: "openai",
+    };
+    const caps = { ...mocks.serverInfo.voice, profiles: [profile] };
+    mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/v1/voice/capabilities") return Response.json(caps);
+      if (init?.method === "PUT") saved = { ...saved, ...JSON.parse(String(init.body)) };
+      return Response.json(saved);
+    });
+    render(
+      <MemoryRouter>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+    const voice = await screen.findByTestId("voice-tts-voice-select");
+    expect(voice).toHaveTextContent("Coral");
+    expect(voice).toBeDisabled();
+    expect(screen.queryByTestId("voice-stt-language-input")).toBeNull();
+    expect(screen.queryByTestId("voice-stt-keyterms-input")).toBeNull();
+    const speed = screen.getByTestId("voice-tts-speed-select");
+    expect(speed).toHaveTextContent("1.15");
+    expect(speed).toBeDisabled();
+    fireEvent.click(screen.getByTestId("voice-tts-custom"));
+    await waitFor(() => expect(saved.tts_profile).toBe("custom"));
+    expect(speed).toBeEnabled();
+    expect(saved).toMatchObject({ stt_profile: "approved", tts_speed: 1.15, tts_voice: "coral" });
+  });
+
+  it("applies single-role presets independently", async () => {
+    const profiles = [
+      { id: "mic", label: "Dictation preset", transcription: { provider: "sherpa" } },
+      { id: "reader", label: "Speech preset", synthesis: { provider: "openai" } },
+    ];
+    let saved = { ...DEFAULT_VOICE_PREFERENCES };
+    mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/v1/voice/capabilities")
+        return Response.json({ ...mocks.serverInfo.voice, profiles });
+      if (init?.method === "PUT") saved = { ...saved, ...JSON.parse(String(init.body)) };
+      return Response.json(saved);
+    });
+    render(
+      <MemoryRouter>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+    for (const profile of profiles) {
+      // oxlint-disable-next-line no-await-in-loop -- Each selection uses the same control.
+      const select = await screen.findByTestId("voice-profile-select");
+      fireEvent.keyDown(select, { key: "Enter" });
+      // oxlint-disable-next-line no-await-in-loop -- Wait for the open menu.
+      fireEvent.click(await screen.findByRole("option", { name: profile.label }));
+      // oxlint-disable-next-line no-await-in-loop -- Finish saving before the next selection.
+      await waitFor(() => expect([saved.stt_profile, saved.tts_profile]).toContain(profile.id));
+    }
+    expect(saved).toMatchObject({
+      stt_profile: "mic",
+      stt_provider: "sherpa",
+      tts_profile: "reader",
+      tts_provider: "openai",
+    });
+  });
+
+  it("lets the operator delete a stored key while a configured key takes precedence", async () => {
+    const caps = {
+      ...mocks.serverInfo.voice,
+      transcription_providers: mocks.serverInfo.voice.transcription_providers.map((provider) =>
+        provider.id === "openai"
+          ? { ...provider, credential_source: "config", has_stored_credential: true }
+          : provider,
+      ),
+    };
+    mocks.hostFetch.mockImplementation(async (path: string) =>
+      Response.json(path === "/v1/voice/capabilities" ? caps : DEFAULT_VOICE_PREFERENCES),
+    );
+    render(
+      <MemoryRouter>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId("voice-api-key-configure-openai")).toBeDisabled();
+    expect(screen.getByTestId("voice-api-key-remove-openai")).toBeEnabled();
   });
 
   it("saves and removes a write-only provider API key in Settings without reload", async () => {
@@ -226,6 +331,7 @@ describe("SettingsVoiceSection", () => {
               available: true,
               unavailable_reason: null,
               credential_source: "keychain" as const,
+              has_stored_credential: true,
             }
           : p,
       ),
@@ -236,6 +342,7 @@ describe("SettingsVoiceSection", () => {
               available: true,
               unavailable_reason: null,
               credential_source: "keychain" as const,
+              has_stored_credential: true,
             }
           : p,
       ),
@@ -263,7 +370,7 @@ describe("SettingsVoiceSection", () => {
       </MemoryRouter>,
     );
 
-    fireEvent.click(screen.getByTestId("voice-api-key-configure-elevenlabs"));
+    fireEvent.click(await screen.findByTestId("voice-api-key-configure-elevenlabs"));
     fireEvent.change(screen.getByTestId("voice-api-key-input-elevenlabs"), {
       target: { value: "sk_elevenlabs_secret_123456" },
     });

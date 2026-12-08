@@ -1,15 +1,19 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as HostModule from "@/lib/host";
 import { VoiceConversationPanel } from "./VoiceConversationPanel";
 import type { DictationSessionEvents } from "@/lib/dictation";
 import type { VoiceLiveCallbacks } from "@/lib/voiceLive";
 import {
   DEFAULT_VOICE_PREFERENCES,
+  fetchVoiceCapabilities,
+  fetchVoiceSettings,
   resetVoicePreferencesCache,
-  writeVoicePreferences,
+  type VoicePreferences,
 } from "@/lib/voicePreferences";
 
 const mocks = vi.hoisted(() => ({
+  hostFetch: vi.fn(),
   toast: vi.fn(),
   startReadAloud: vi.fn(),
   stopReadAloud: vi.fn(),
@@ -23,15 +27,23 @@ const mocks = vi.hoisted(() => ({
   liveInterruptPlayback: vi.fn(),
   liveSetMuted: vi.fn(),
   liveClose: vi.fn(async () => {}),
+  voiceSettings: null as VoicePreferences | null,
   serverInfo: {
     dictation_available: true,
     voice: {
       enabled: true,
       allow_cloud: true,
+      custom_cloud_allowed: true,
       default_profile: "local",
       default_dictation_engine: "sherpa",
-      default_dictation_available: true,
-      profiles: [],
+      profiles: [
+        {
+          id: "local",
+          label: "Local / Browser (Default)",
+          transcription: { provider: "auto" },
+          synthesis: { provider: "browser" },
+        },
+      ],
       transcription_providers: [
         {
           id: "openai",
@@ -114,6 +126,11 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
   useServerInfo: () => mocks.serverInfo,
 }));
 
+vi.mock("@/lib/host", async (importOriginal) => ({
+  ...(await importOriginal<typeof HostModule>()),
+  hostFetch: mocks.hostFetch,
+}));
+
 vi.mock("@/components/ui/toast", () => ({
   showToast: mocks.toast,
 }));
@@ -161,6 +178,16 @@ describe("VoiceConversationPanel", () => {
   beforeEach(() => {
     window.localStorage?.clear?.();
     resetVoicePreferencesCache();
+    mocks.voiceSettings = { ...DEFAULT_VOICE_PREFERENCES };
+    mocks.hostFetch.mockReset().mockImplementation(async (path: string) => {
+      if (path === "/v1/voice/capabilities") {
+        return { ok: true, json: async () => mocks.serverInfo.voice };
+      }
+      if (path === "/v1/settings/voice") {
+        return { ok: true, json: async () => mocks.voiceSettings };
+      }
+      return { ok: false, status: 404 };
+    });
     mocks.toast.mockReset();
     mocks.startReadAloud.mockReset().mockResolvedValue({ ok: true });
     mocks.stopReadAloud.mockReset();
@@ -180,10 +207,14 @@ describe("VoiceConversationPanel", () => {
     cleanup();
   });
 
-  it("runs Slice 3 cascaded turn lifecycle and keeps playback stop separate from agent interrupt", async () => {
+  it("runs turn-based cascaded lifecycle without duplicating tail text or interrupting the agent", async () => {
+    await fetchVoiceCapabilities();
+    await fetchVoiceSettings();
+
     const onSendTurn = vi.fn();
     const onInterruptAgent = vi.fn();
     const onClose = vi.fn();
+    mocks.dictationStop.mockResolvedValue("now");
 
     const { rerender } = render(
       <VoiceConversationPanel
@@ -205,17 +236,16 @@ describe("VoiceConversationPanel", () => {
       mocks.dictationEvents?.onPartial("please");
     });
 
-    expect(screen.getByTestId("voice-cascaded-draft")).toHaveTextContent(
-      "Run the backend voice tests please",
-    );
+    expect(screen.getByTestId("voice-cascaded-draft")).toHaveValue("Run the backend voice tests");
+    expect(screen.getByTestId("voice-cascaded-interim")).toHaveTextContent("please");
 
     fireEvent.click(screen.getByTestId("voice-cascaded-send"));
     await waitFor(() => {
       expect(onSendTurn).toHaveBeenCalledTimes(1);
-      expect(onSendTurn).toHaveBeenCalledWith("Run the backend voice tests please");
+      expect(onSendTurn).toHaveBeenCalledWith("Run the backend voice tests now");
     });
 
-    // Agent finishes with a new completed reply → auto-reads aloud via Slice 2 TTS seam.
+    // Agent finishes with a new completed reply -> auto-reads aloud via Read Aloud controller.
     mocks.readAloudPhase = "playing";
     rerender(
       <VoiceConversationPanel
@@ -233,8 +263,7 @@ describe("VoiceConversationPanel", () => {
       expect(mocks.startReadAloud).toHaveBeenCalledWith(
         "conv-reply-2",
         "All 42 voice tests passed.",
-        expect.anything(),
-        expect.anything(),
+        expect.any(String),
       );
     });
 
@@ -249,15 +278,18 @@ describe("VoiceConversationPanel", () => {
     expect(onInterruptAgent).not.toHaveBeenCalled();
   });
 
-  it("runs Slice 4 GPT-Live connection, captions, explicit receipt confirmation, and playback interrupt", async () => {
-    writeVoicePreferences({
+  it("runs GPT-Live connection, shows verbatim confirmation instruction, and keeps playback stop separate", async () => {
+    mocks.voiceSettings = {
       ...DEFAULT_VOICE_PREFERENCES,
       cloud_opt_in: true,
       conversation_mode: "live",
       conversation_provider: "openai-live",
       conversation_confirm_dispatch: true,
-    });
+    };
+    await fetchVoiceCapabilities();
+    await fetchVoiceSettings();
 
+    const fullInstruction = "Check deployment health\n```bash\nkubectl get pods\n```";
     const onInterruptAgent = vi.fn();
     mocks.liveConfirm.mockResolvedValue({
       receipt_id: "rcpt_1",
@@ -266,7 +298,8 @@ describe("VoiceConversationPanel", () => {
       target_session_id: "sess_1",
       action: "submit_user_turn",
       status: "accepted",
-      message_preview: "Check deployment health",
+      instruction: fullInstruction,
+      message_preview: "Check deployment health. Code block omitted.",
       session_item_id: "item_1",
       summary: "Dispatched to the coding session.",
       created_at: 1,
@@ -303,7 +336,8 @@ describe("VoiceConversationPanel", () => {
         target_session_id: "sess_1",
         action: "submit_user_turn",
         status: "pending_confirmation",
-        message_preview: "Check deployment health",
+        instruction: fullInstruction,
+        message_preview: "Check deployment health. Code block omitted.",
         session_item_id: null,
         summary: null,
         created_at: 1,
@@ -312,13 +346,14 @@ describe("VoiceConversationPanel", () => {
     });
 
     expect(screen.getByTestId("voice-live-captions")).toHaveTextContent("Check deployment health");
-    expect(screen.getByTestId("voice-receipt-confirm-rcpt_1")).toBeInTheDocument();
+    expect(screen.getByTestId("voice-receipt-instruction-rcpt_1")).toHaveTextContent(
+      "kubectl get pods",
+    );
 
-    // Operator explicitly confirms dispatch.
     fireEvent.click(screen.getByTestId("voice-receipt-approve-rcpt_1"));
     await waitFor(() => expect(mocks.liveConfirm).toHaveBeenCalledWith("rcpt_1"));
 
-    // Stopping live voice playback never interrupts the running coding agent.
+    // Stopping live playback cancels speech output only — never interrupts the coding agent.
     fireEvent.click(screen.getByTestId("voice-live-stop-playback"));
     expect(mocks.liveInterruptPlayback).toHaveBeenCalledTimes(1);
     expect(onInterruptAgent).not.toHaveBeenCalled();

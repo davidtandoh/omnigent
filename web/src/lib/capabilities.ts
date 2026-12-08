@@ -111,7 +111,8 @@ export interface VoiceProviderCapability {
   turn_modes?: string[];
   supports_barge_in?: boolean;
   supports_delegation?: boolean;
-  credential_source?: "keychain" | "env" | "config" | "none";
+  credential_source?: "keychain" | "env" | "config" | "unavailable" | "none";
+  has_stored_credential?: boolean;
   can_manage_credentials?: boolean;
 }
 
@@ -136,9 +137,9 @@ export interface VoiceProfileCapability {
 export interface VoiceCapabilities {
   enabled: boolean;
   allow_cloud: boolean;
+  custom_cloud_allowed: boolean;
   default_profile: string;
   default_dictation_engine: string;
-  default_dictation_available: boolean;
   profiles: VoiceProfileCapability[];
   transcription_providers: VoiceProviderCapability[];
   synthesis_providers: VoiceProviderCapability[];
@@ -292,15 +293,10 @@ export interface ServerInfo {
    */
   installable_harnesses: string[];
   /**
-   * True when the server can transcribe dictation audio
-   * (``WS /v1/dictation/stream``; the ``dictation`` extra plus models
-   * are installed). Gates the composer mic button's server
-   * speech-to-text fallback where the browser Web Speech API has no
-   * backend (Electron, Firefox/Chromium).
+   * Whether automatic dictation can use the server's default engine.
+   * Explicit provider selections use the voice capabilities.
    */
   dictation_available: boolean;
-  /** Sanitized provider-neutral voice capabilities (STT/TTS providers and profiles). */
-  voice?: VoiceCapabilities | null;
   /**
    * True when the archive PATCH accepts ``delete_worktree``. Older servers
    * reject the unknown field, so the archive worktree prompt and setting are
@@ -746,9 +742,11 @@ function parseVoiceProvider(raw: unknown): VoiceProviderCapability | null {
       item.credential_source === "keychain" ||
       item.credential_source === "env" ||
       item.credential_source === "config" ||
+      item.credential_source === "unavailable" ||
       item.credential_source === "none"
         ? item.credential_source
         : undefined,
+    has_stored_credential: item.has_stored_credential === true,
     can_manage_credentials: item.can_manage_credentials === true,
   };
 }
@@ -773,6 +771,13 @@ function parseVoiceRole(raw: unknown): VoiceRoleCapability | null {
 export function parseVoiceCapabilities(raw: unknown): VoiceCapabilities | null {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
   const data = raw as Record<string, unknown>;
+  if (
+    typeof data.enabled !== "boolean" ||
+    !Array.isArray(data.profiles) ||
+    !Array.isArray(data.transcription_providers) ||
+    !Array.isArray(data.synthesis_providers)
+  )
+    return null;
   const profiles = Array.isArray(data.profiles)
     ? data.profiles.flatMap((p): VoiceProfileCapability[] => {
         if (p === null || typeof p !== "object" || Array.isArray(p)) return [];
@@ -809,11 +814,11 @@ export function parseVoiceCapabilities(raw: unknown): VoiceCapabilities | null {
     : [];
   return {
     enabled: data.enabled !== false,
-    allow_cloud: data.allow_cloud !== false,
+    allow_cloud: data.allow_cloud === true,
+    custom_cloud_allowed: data.custom_cloud_allowed === true,
     default_profile: typeof data.default_profile === "string" ? data.default_profile : "local",
     default_dictation_engine:
       typeof data.default_dictation_engine === "string" ? data.default_dictation_engine : "sherpa",
-    default_dictation_available: data.default_dictation_available === true,
     profiles,
     transcription_providers,
     synthesis_providers,
@@ -896,7 +901,6 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
             ? data.installable_harnesses.filter((h): h is string => typeof h === "string")
             : [],
           dictation_available: data.dictation_available === true,
-          voice: parseVoiceCapabilities(data.voice),
           scheduled_task_worktrees: data.scheduled_task_worktrees === true,
           archive_worktree_cleanup: data.archive_worktree_cleanup === true,
           automations_enabled: data.automations_enabled !== false,

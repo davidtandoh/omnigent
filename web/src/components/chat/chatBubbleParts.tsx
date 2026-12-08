@@ -1578,8 +1578,11 @@ function AssistantBubble({
                     {isCopied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
                   </MessageAction>
                 )}
-                {markdownText && bubble.lifecycle !== "streaming" && (
-                  <ReadAloudButton messageId={bubble.stableId} text={markdownText} />
+                {markdownText && bubble.lifecycle === "completed" && (
+                  <ReadAloudButton
+                    messageId={`${conversationId ?? ""}:${bubble.stableId}`}
+                    text={markdownText}
+                  />
                 )}
                 {/* Fork from this response: clone the session with history
                     truncated after this turn. Hidden while streaming and when

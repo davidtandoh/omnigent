@@ -5,8 +5,7 @@
 // owns the microphone stream, an AudioWorklet that downsamples the capture
 // rate to 16 kHz mono s16le, and the WebSocket that streams those frames to
 // the server and receives transcript events back. The wire protocol is
-// documented in omnigent/server/routes/dictation.py; availability is gated
-// by the `dictation_available` capability from GET /v1/info.
+// documented in omnigent/server/routes/dictation.py.
 //
 // The WebSocket URL rides the host seam (`resolveWebSocketUrl`) exactly like
 // the terminal-attach and session-updates sockets, so embed hosts and the
@@ -24,8 +23,6 @@ export interface DictationStartOptions {
   model?: string | null;
   /** Optional BCP-47 / ISO-639 language hint (e.g. ``en``, ``en-GB``). */
   language?: string | null;
-  /** Optional technical vocabulary hints. */
-  keyterms?: readonly string[];
 }
 
 /**
@@ -44,9 +41,6 @@ export function buildDictationUrl(options?: DictationStartOptions): string {
   if (options.provider) params.set("provider", options.provider);
   if (options.model) params.set("model", options.model);
   if (options.language) params.set("language", options.language);
-  if (options.keyterms && options.keyterms.length > 0) {
-    params.set("keyterms", options.keyterms.join(","));
-  }
   const query = params.toString();
   if (!query) return base;
   return `${base}${base.includes("?") ? "&" : "?"}${query}`;
@@ -75,6 +69,8 @@ export interface DictationSessionEvents {
  * not "unavailable".
  */
 export class DictationBusyError extends Error {}
+
+export class DictationProviderError extends Error {}
 
 /**
  * Parse one text frame from the dictation socket into a typed event.
@@ -206,6 +202,8 @@ export class DictationSession {
   private readonly audioContext: AudioContext;
   private readonly workletNode: AudioWorkletNode;
   private stopResolve: ((tail: string) => void) | null = null;
+  private stopReject: ((error: Error) => void) | null = null;
+  private stopTimer?: ReturnType<typeof setTimeout>;
   private flushResolve: (() => void) | null = null;
   private closed = false;
 
@@ -241,10 +239,7 @@ export class DictationSession {
       else if (event.type === "error") this.fail(event.message);
     };
     ws.onclose = () => {
-      // A close during stop() is the normal end of a take; any other
-      // close means the server went away mid-dictation.
-      if (this.stopResolve !== null) this.resolveStop("");
-      else if (!this.closed) this.fail("Dictation connection closed");
+      if (!this.closed) this.fail("Dictation connection closed");
     };
   }
 
@@ -262,6 +257,7 @@ export class DictationSession {
     options?: DictationStartOptions,
   ): Promise<DictationSession> {
     if (signal?.aborted) throw new DOMException("Dictation cancelled", "AbortError");
+    const socketUrl = buildDictationUrl(options);
     const mediaStream = await navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
     });
@@ -279,7 +275,7 @@ export class DictationSession {
     signal?.addEventListener("abort", release, { once: true });
     try {
       if (signal?.aborted) throw new DOMException("Dictation cancelled", "AbortError");
-      ws = new WebSocket(buildDictationUrl(options));
+      ws = new WebSocket(socketUrl);
       ws.binaryType = "arraybuffer";
       await waitForReady(ws, signal);
       if (signal?.aborted) throw new DOMException("Dictation cancelled", "AbortError");
@@ -328,25 +324,36 @@ export class DictationSession {
   /**
    * End the take: flush the worklet's trailing samples (so the last words
    * make it to the recognizer), release the mic, ask the server to flush,
-   * and resolve with the flushed tail utterance ("" on timeout/close).
+   * and resolve with the flushed tail utterance.
    */
   async stop(): Promise<string> {
-    if (this.closed) return "";
+    if (this.closed) throw new Error("Dictation connection closed");
     await this.flushWorklet();
     this.teardownAudio();
-    if (this.ws.readyState !== WebSocket.OPEN) {
-      this.closed = true;
-      return "";
+    if (this.closed || this.ws.readyState !== WebSocket.OPEN) {
+      throw new Error("Dictation connection closed");
     }
-    return new Promise<string>((resolve) => {
+    return new Promise<string>((resolve, reject) => {
       this.stopResolve = resolve;
-      this.ws.send(JSON.stringify({ type: "stop" }));
-      setTimeout(() => this.resolveStop(""), STOP_TIMEOUT_MS);
+      this.stopReject = reject;
+      this.stopTimer = setTimeout(
+        () => this.fail("Dictation finalization timed out"),
+        STOP_TIMEOUT_MS,
+      );
+      try {
+        this.ws.send(JSON.stringify({ type: "stop" }));
+      } catch {
+        this.fail("Dictation connection closed");
+      }
     });
   }
 
   /** Immediate teardown without waiting for the tail (unmount, disable). */
   cancel(): void {
+    clearTimeout(this.stopTimer);
+    this.stopReject?.(new Error("Dictation cancelled"));
+    this.stopResolve = null;
+    this.stopReject = null;
     this.teardownAudio();
     this.closed = true;
     this.ws.close();
@@ -367,6 +374,8 @@ export class DictationSession {
   }
 
   private resolveStop(tail: string): void {
+    clearTimeout(this.stopTimer);
+    this.stopReject = null;
     this.closed = true;
     const resolve = this.stopResolve;
     this.stopResolve = null;
@@ -375,6 +384,11 @@ export class DictationSession {
   }
 
   private fail(message: string): void {
+    if (this.closed) return;
+    clearTimeout(this.stopTimer);
+    this.stopReject?.(new Error(message));
+    this.stopResolve = null;
+    this.stopReject = null;
     this.closed = true;
     this.teardownAudio();
     this.ws.close();
@@ -410,7 +424,7 @@ function waitForReady(ws: WebSocket, signal?: AbortSignal): Promise<void> {
       if (event?.type === "ready") {
         finish();
       } else if (event?.type === "error") {
-        finish(new Error(event.message));
+        finish(new DictationProviderError(event.message));
       }
     };
     ws.onerror = () => finish(new Error("dictation connection failed"));

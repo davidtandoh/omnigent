@@ -20,8 +20,10 @@ import { ALT_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
 import { useApproveHotkey } from "@/hooks/useApproveHotkey";
 import type { AnyBlock } from "@/lib/blocks";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
-import type { ServerInfo } from "@/lib/capabilities";
-import type { DictationSessionEvents } from "@/lib/dictation";
+import { parseVoiceCapabilities, type ServerInfo } from "@/lib/capabilities";
+import * as identity from "@/lib/identity";
+import * as voicePreferences from "@/lib/voicePreferences";
+import type { DictationSessionEvents, DictationStartOptions } from "@/lib/dictation";
 import { isMacPlatform } from "@/lib/hotkeys";
 import { AskUserQuestionForm } from "./blocks/AskUserQuestionForm";
 import { useChatStore } from "@/store/chatStore";
@@ -41,7 +43,11 @@ interface SessionStub {
   cancel: () => void;
 }
 let sessionStartMock: Mock<
-  (events: DictationSessionEvents, signal?: AbortSignal) => Promise<SessionStub>
+  (
+    events: DictationSessionEvents,
+    signal?: AbortSignal,
+    options?: DictationStartOptions,
+  ) => Promise<SessionStub>
 >;
 let sessionStopMock: Mock<() => Promise<string>>;
 let sessionCancelMock: Mock<() => void>;
@@ -49,11 +55,16 @@ let sessionEvents: DictationSessionEvents | null;
 
 vi.mock("@/lib/dictation", () => {
   class DictationBusyError extends Error {}
+  class DictationProviderError extends Error {}
   return {
+    DictationProviderError,
     DictationBusyError,
     DictationSession: {
-      start: (events: DictationSessionEvents, signal?: AbortSignal) =>
-        sessionStartMock(events, signal),
+      start: (
+        events: DictationSessionEvents,
+        signal?: AbortSignal,
+        options?: DictationStartOptions,
+      ) => sessionStartMock(events, signal, options),
     },
   };
 });
@@ -128,6 +139,7 @@ function resultEvent(transcript: string) {
 }
 
 beforeEach(() => {
+  vi.spyOn(voicePreferences, "useVoiceInputReady").mockReturnValue(true);
   installSpeechRecognition();
   installDictationSession();
   // The visualizer's getUserMedia is best-effort; reject so no AudioContext
@@ -143,6 +155,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.mocked(voicePreferences.useVoiceInputReady).mockRestore?.();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
   // Restore navigator.mediaDevices so the stub never leaks to other test files.
@@ -159,6 +172,105 @@ afterEach(() => {
 });
 
 describe("ComposerMicButton", () => {
+  it.each([true, false])(
+    "waits for the account's mic destination (settings available: %s)",
+    async (success) => {
+      vi.mocked(voicePreferences.useVoiceInputReady).mockRestore();
+      voicePreferences.resetVoicePreferencesCache();
+      let resolveSettings!: (response: Response) => void;
+      const settings = new Promise<Response>((resolve) => {
+        resolveSettings = resolve;
+      });
+      const fetch = vi.spyOn(identity, "authenticatedFetch").mockImplementation(async (path) =>
+        path === "/v1/settings/voice"
+          ? settings
+          : Response.json({
+              enabled: true,
+              profiles: [],
+              transcription_providers: [{ id: "sherpa", available: true }],
+              synthesis_providers: [],
+            }),
+      );
+      try {
+        const view = render(<ComposerMicButton onTranscript={vi.fn()} />);
+        const mic = screen.getByRole("button", { name: "Voice dictation" });
+        expect(mic).toBeDisabled();
+        fireEvent.click(mic);
+        expect(startSpy).not.toHaveBeenCalled();
+        await act(async () =>
+          resolveSettings(
+            success
+              ? Response.json({
+                  ...voicePreferences.DEFAULT_VOICE_PREFERENCES,
+                  stt_profile: "custom",
+                  stt_provider: "sherpa",
+                })
+              : new Response(null, { status: 503 }),
+          ),
+        );
+        fireEvent.click(mic);
+        expect(startSpy).not.toHaveBeenCalled();
+        if (success) {
+          expect(sessionStartMock).toHaveBeenCalledOnce();
+          expect(sessionStartMock.mock.calls[0][2]?.provider).toBe("sherpa");
+        } else {
+          expect(mic).toBeDisabled();
+          expect(sessionStartMock).not.toHaveBeenCalled();
+          view.unmount();
+          fetch.mockResolvedValueOnce(
+            Response.json({
+              ...voicePreferences.DEFAULT_VOICE_PREFERENCES,
+              stt_profile: "custom",
+              stt_provider: "sherpa",
+            }),
+          );
+          render(<ComposerMicButton onTranscript={vi.fn()} />);
+          const retry = await screen.findByRole("button", { name: "Voice dictation" });
+          expect(retry).toBeEnabled();
+          fireEvent.click(retry);
+          expect(sessionStartMock).toHaveBeenCalledOnce();
+        }
+      } finally {
+        fetch.mockRestore();
+        voicePreferences.resetVoicePreferencesCache();
+      }
+    },
+  );
+  it.each(["browser", "server", "unresolved"])(
+    "resolves %s dictation on servers without voice settings",
+    async (destination) => {
+      vi.mocked(voicePreferences.useVoiceInputReady).mockRestore();
+      voicePreferences.resetVoicePreferencesCache();
+      const fetch = vi.spyOn(identity, "authenticatedFetch").mockImplementation(
+        async (path) =>
+          new Response(null, {
+            status: destination === "unresolved" && path === "/v1/settings/voice" ? 503 : 404,
+          }),
+      );
+      try {
+        await act(async () => {
+          if (destination === "server") renderServerMode();
+          else render(<ComposerMicButton onTranscript={vi.fn()} />);
+        });
+        const mic = screen.getByRole("button", { name: "Voice dictation" });
+        if (destination === "unresolved") expect(mic).toBeDisabled();
+        else expect(mic).toBeEnabled();
+        fireEvent.click(mic);
+        if (destination === "unresolved") {
+          expect(startSpy).not.toHaveBeenCalled();
+          expect(sessionStartMock).not.toHaveBeenCalled();
+        } else if (destination === "browser") expect(startSpy).toHaveBeenCalledOnce();
+        else {
+          expect(sessionStartMock).toHaveBeenCalledOnce();
+          expect(sessionStartMock.mock.calls[0][2]).toBeUndefined();
+        }
+        expect(voicePreferences.confirmedVoiceSettings()).toBeNull();
+      } finally {
+        fetch.mockRestore();
+        voicePreferences.resetVoicePreferencesCache();
+      }
+    },
+  );
   it("renders nothing when the browser has no SpeechRecognition support", () => {
     vi.stubGlobal("SpeechRecognition", undefined);
     vi.stubGlobal("webkitSpeechRecognition", undefined);
@@ -868,6 +980,55 @@ describe("ComposerMicButton (server dictation)", () => {
     expect(screen.getByRole("button", { name: "Voice dictation" })).toBeInTheDocument();
   });
 
+  it("explains why explicit browser dictation is unavailable even when the server is ready", () => {
+    const prefs = vi.spyOn(voicePreferences, "useVoicePreferences").mockReturnValue({
+      ...voicePreferences.DEFAULT_VOICE_PREFERENCES,
+      stt_provider: "browser",
+    });
+    try {
+      renderServerMode();
+      const mic = screen.getByRole("button", { name: "Voice dictation" });
+      expect(mic).toBeDisabled();
+      expect(mic).toHaveAttribute("title", "Browser dictation is unavailable on this device.");
+    } finally {
+      prefs.mockRestore();
+    }
+  });
+
+  it.each(["sherpa", "remote"])(
+    "opens the selected %s transport only when advertised",
+    async (provider) => {
+      const prefs = vi.spyOn(voicePreferences, "useVoicePreferences").mockReturnValue({
+        ...voicePreferences.DEFAULT_VOICE_PREFERENCES,
+        stt_provider: provider,
+        stt_profile: provider === "sherpa" ? "manual" : "custom",
+      });
+      const caps = vi.spyOn(voicePreferences, "useLiveVoiceCapabilities").mockReturnValue(
+        parseVoiceCapabilities({
+          enabled: true,
+          profiles: [{ id: "manual", transcription: { provider: "sherpa" } }],
+          transcription_providers: [{ id: "sherpa", available: true }],
+          synthesis_providers: [],
+        }),
+      );
+      try {
+        renderServerMode();
+        await clickMic();
+        if (provider === "remote") {
+          expect(sessionStartMock).not.toHaveBeenCalled();
+          expect(showToastMock).toHaveBeenCalledWith(
+            "Server does not advertise the selected dictation provider.",
+          );
+        } else {
+          expect(sessionStartMock.mock.calls[0][2]).toMatchObject({ profile: "manual", provider });
+        }
+      } finally {
+        caps.mockRestore();
+        prefs.mockRestore();
+      }
+    },
+  );
+
   it("renders nothing when neither Web Speech nor the server can help", () => {
     const { container } = renderServerMode({}, NO_DICTATION_INFO);
     expect(container).toBeEmptyDOMElement();
@@ -1109,6 +1270,14 @@ describe("ComposerMicButton (server dictation)", () => {
     await clickMic(); // next take
     expect(startSpy).toHaveBeenCalledTimes(2);
     expect(sessionStartMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports the server's classified initialization failure before recording", async () => {
+    const { DictationProviderError } = await import("@/lib/dictation");
+    sessionStartMock.mockRejectedValue(new DictationProviderError("The voice API key is missing."));
+    renderServerMode();
+    await clickMic();
+    expect(showToastMock).toHaveBeenCalledWith("The voice API key is missing.");
   });
 
   it("reports a busy server distinctly from a broken one", async () => {
@@ -1647,6 +1816,20 @@ describe("ComposerMicButton (sendTake)", () => {
     expect(onTranscript).toHaveBeenCalledExactlyOnceWith("pending words");
     expect(onInterim).not.toHaveBeenCalled();
     expect(onVoiceSend).toHaveBeenCalledTimes(send ? 1 : 0);
+  });
+
+  it("keeps the draft unsent when the provider cannot finalize the take", async () => {
+    const onVoiceSend = vi.fn();
+    const ref = createRef<ComposerMicButtonHandle>();
+    sessionStopMock = vi.fn().mockRejectedValue(new Error("Dictation finalization failed."));
+    renderServerMode({ ref, onTranscript: vi.fn(), onVoiceSend });
+    await clickMic();
+    act(() => sessionEvents?.onPartial("unfinished"));
+    await act(async () => {
+      ref.current?.sendTake();
+    });
+    expect(onVoiceSend).not.toHaveBeenCalled();
+    expect(showToastMock).toHaveBeenCalledWith("Dictation finalization failed.");
   });
 
   it("accepts Send during a keep-text stop and waits for the tail once", async () => {

@@ -1,16 +1,13 @@
 """Provider-neutral async streaming STT adapters (OpenAI Realtime + ElevenLabs Scribe).
 
-Implements Slice 0/1 from ``designs/provider-neutral-voice.md``:
+Implements the streaming transcription contract from ``designs/provider-neutral-voice.md``:
 
 - Stateful PCM16 resampler (16 kHz client stream → 24 kHz OpenAI Realtime)
   that preserves phase and trailing samples across chunk boundaries.
 - Additive :class:`AsyncDictationStreamHandle` protocol with bounded event
   queues, independent receive loops, segment deduplication, late-frame
   suppression, and sanitized error classification.
-- First-class OpenAI Realtime Transcription (``gpt-live-transcribe`` /
-  ``gpt-4o-transcribe``) and ElevenLabs Scribe Realtime (``scribe_v3_live`` /
-  ``scribe_v2_realtime``) adapters using server-held credentials and verified
-  TLS.
+- OpenAI Realtime and ElevenLabs Scribe adapters with server-held credentials and verified TLS.
 """
 
 from __future__ import annotations
@@ -29,20 +26,23 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import urlencode
 
+from websockets.exceptions import ConnectionClosed
+
 from omnigent.server.dictation import SAMPLE_RATE
 from omnigent.server.voice import (
+    OPENAI_LIVE_TRANSCRIPTION_MODEL,
     PROVIDER_ELEVENLABS,
     PROVIDER_OPENAI,
     CloudProviderConfig,
-    VoiceServerConfig,
     build_tls_ssl_context,
-    load_voice_config,
     normalize_keyterms,
     normalize_language,
+    resolve_turn_detection,
     to_websocket_base_url,
 )
 
-_logger = logging.getLogger(__name__)
+_transport_logger = logging.Logger("omnigent.voice.transport")  # noqa: LOG001 - keep it unregistered
+_transport_logger.disabled = True
 
 OPENAI_PCM_RATE = 24_000
 ELEVENLABS_PCM_RATE = SAMPLE_RATE  # 16 kHz native
@@ -50,6 +50,9 @@ ELEVENLABS_PCM_RATE = SAMPLE_RATE  # 16 kHz native
 MAX_EVENT_QUEUE_SIZE = 128
 MAX_DEDUP_SEGMENTS = 256
 MAX_AUDIO_SECONDS = 600.0
+OPENAI_MIN_COMMIT_BYTES = OPENAI_PCM_RATE * 2 // 10
+ELEVENLABS_MANUAL_WINDOW_BYTES = 30 * ELEVENLABS_PCM_RATE * 2
+ELEVENLABS_MAX_KEYTERM_CHARS = 1_000
 DEFAULT_CONNECT_TIMEOUT_S = 12.0
 DEFAULT_STOP_TIMEOUT_S = 8.0
 
@@ -141,7 +144,8 @@ class STTStreamOptions:
     model: str | None = None
     language: str | None = None
     keyterms: tuple[str, ...] = ()
-    turn_detection: str = "server_vad"
+    turn_detection: str | None = None
+    enable_logging: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -264,6 +268,13 @@ def classify_provider_error(
     return ("provider_error", f"{label} voice request failed.")
 
 
+def openai_realtime_close_error(exc: ConnectionClosed) -> VoiceProviderError:
+    """OpenAI can report a startup error code in the peer's close frame."""
+    reason = exc.rcvd.reason if exc.rcvd is not None else None
+    code, message = classify_provider_error(provider=PROVIDER_OPENAI, vendor_code=reason)
+    return VoiceProviderError(code, message)
+
+
 # Type alias for injectable WebSocket connector used by production and tests.
 WsConnector = Callable[[str, dict[str, str], float], Awaitable[Any]]
 
@@ -272,15 +283,14 @@ async def default_ws_connect(url: str, headers: dict[str, str], open_timeout: fl
     """Connect an async WebSocket using verified TLS for ``wss://`` endpoints."""
     import websockets
 
-    ssl_ctx = build_tls_ssl_context(url)
     sig = inspect.signature(websockets.connect)
     kwargs: dict[str, Any] = {
+        "ssl": build_tls_ssl_context(url),
+        "logger": _transport_logger,
         "open_timeout": open_timeout,
         "close_timeout": 3.0,
         "max_size": 4 * 1024 * 1024,
     }
-    if ssl_ctx is not None:
-        kwargs["ssl"] = ssl_ctx
     if "additional_headers" in sig.parameters:
         kwargs["additional_headers"] = headers
     else:
@@ -311,94 +321,72 @@ class _CloudSTTStreamBase:
         self._ws: Any = None
         self._reader_task: asyncio.Task[None] | None = None
         self._queue: asyncio.Queue[DictationStreamEvent | None] = asyncio.Queue(
-            maxsize=MAX_EVENT_QUEUE_SIZE
+            maxsize=MAX_EVENT_QUEUE_SIZE + 2
         )
-        self._emitted_segments: set[str] = set()
-        self._emitted_segment_order: deque[str] = deque()
         self._audio_bytes_sent = 0
-        self._uncommitted_audio = False
         self._started = False
         self._stopping = False
         self._closed = False
         self._error: VoiceProviderError | None = None
-        self._latest_partial = ""
-        self._pending_finish_finals: list[str] = []
         self._finish_event = asyncio.Event()
 
-    def _remember_segment(self, segment_id: str | None) -> bool:
-        """Return True if *segment_id* is new; False if already finalized."""
-        if not segment_id:
-            return True
-        if segment_id in self._emitted_segments:
-            return False
-        self._emitted_segments.add(segment_id)
-        self._emitted_segment_order.append(segment_id)
-        if len(self._emitted_segment_order) > MAX_DEDUP_SEGMENTS:
-            oldest = self._emitted_segment_order.popleft()
-            self._emitted_segments.discard(oldest)
-        return True
-
-    def _enqueue_event(self, event: DictationStreamEvent | None) -> None:
-        """Push an event into the bounded queue without losing finals/errors."""
-        if self._closed and event is not None:
+    def _enqueue_event(self, event: DictationStreamEvent) -> None:
+        if self._error is not None or self._closed:
             return
-        try:
-            self._queue.put_nowait(event)
+        if self._queue.qsize() >= MAX_EVENT_QUEUE_SIZE:
+            if event.kind == "final":
+                self._emit_error(
+                    "transcript_overflow", "Dictation transcript delivery is too slow."
+                )
             return
-        except asyncio.QueueFull:
-            pass
-
-        # Drop superseded partial frames first; keep finals, errors, and EOF sentinel.
-        if event is not None and event.kind == "partial":
-            return
-        retained: list[DictationStreamEvent | None] = []
-        dropped = False
-        while not self._queue.empty():
-            item = self._queue.get_nowait()
-            if not dropped and item is not None and item.kind == "partial":
-                dropped = True
-                continue
-            retained.append(item)
-        if not dropped and retained:
-            retained.pop(0)
-        for item in retained:
-            with contextlib.suppress(asyncio.QueueFull):
-                self._queue.put_nowait(item)
-        with contextlib.suppress(asyncio.QueueFull):
-            self._queue.put_nowait(event)
+        self._queue.put_nowait(event)
 
     def _emit_partial(self, text: str, *, segment_id: str | None = None) -> None:
-        if self._closed or self._stopping:
-            return
-        self._latest_partial = text
-        self._enqueue_event(DictationStreamEvent(kind="partial", text=text, segment_id=segment_id))
-
-    def _emit_final(self, text: str, *, segment_id: str | None = None) -> None:
-        if self._closed:
-            return
-        cleaned = text.strip()
-        if not cleaned:
-            return
-        if not self._remember_segment(segment_id):
-            return
-        self._latest_partial = ""
-        if self._stopping:
-            self._pending_finish_finals.append(cleaned)
-            self._finish_event.set()
-        else:
+        if not self._stopping:
             self._enqueue_event(
-                DictationStreamEvent(kind="final", text=cleaned, segment_id=segment_id)
+                DictationStreamEvent(kind="partial", text=text, segment_id=segment_id)
             )
 
+    def _emit_final(self, text: str, *, segment_id: str | None = None) -> None:
+        cleaned = text.strip()
+        if self._closed or not cleaned:
+            return
+        self._enqueue_event(
+            DictationStreamEvent(kind="final", text=cleaned, segment_id=segment_id)
+        )
+
     def _emit_error(self, code: str, message: str) -> None:
-        if self._closed:
+        if self._closed or self._error is not None:
             return
         self._error = VoiceProviderError(code, message)
         self._finish_event.set()
         if not self._stopping:
-            self._enqueue_event(
+            self._queue.put_nowait(
                 DictationStreamEvent(kind="error", error_code=code, message=message)
             )
+
+    async def _flush(self) -> None:
+        raise NotImplementedError
+
+    async def finish(self) -> str:
+        if self._closed:
+            return ""
+        self._stopping = True
+        try:
+            if self._error is not None:
+                raise self._error
+            await asyncio.wait_for(self._flush(), timeout=self._stop_timeout_s)
+            if self._error is not None:
+                raise self._error
+            return ""
+        except VoiceProviderError:
+            raise
+        except TimeoutError as exc:
+            raise VoiceProviderError("timeout", "Timed out finalizing dictation.") from exc
+        except Exception as exc:
+            raise VoiceProviderError("connection_failed", "Failed to finalize dictation.") from exc
+        finally:
+            await self.close()
 
     def _check_audio_budget(self, data: bytes) -> None:
         if self._error is not None:
@@ -437,7 +425,7 @@ class _CloudSTTStreamBase:
         if ws is not None:
             with contextlib.suppress(Exception):
                 await ws.close()
-        self._enqueue_event(None)
+        self._queue.put_nowait(None)
 
 
 class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
@@ -463,17 +451,38 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
         self._api_key = api_key
         self._options = options
         self._resampler = Pcm16Resampler(in_rate=SAMPLE_RATE, out_rate=OPENAI_PCM_RATE)
+        self._emitted_segments: set[str] = set()
+        self._emitted_segment_order: deque[str] = deque()
         self._item_deltas: dict[str, str] = {}
-        self._pending_commit_items: int = 0
+        self._successors: dict[str | None, str] = {}
+        self._transcripts: dict[str, str] = {}
+        self._last_item: str | None = None
+        self._vad_items: set[str] = set()
+        self._appended_pcm_bytes = 0
+        self._vad_audio_end_ms = 0
+        self._awaiting_commit = False
 
     def _build_session_update(self) -> dict[str, Any]:
-        transcription: dict[str, Any] = {
-            "model": self._options.model or "gpt-live-transcribe",
-        }
+        model = self._options.model
+        live = model == OPENAI_LIVE_TRANSCRIPTION_MODEL
+        transcription: dict[str, Any] = {"model": model}
         if self._options.language:
-            transcription["language"] = self._options.language
+            language = self._options.language.lower()
+            if not language.startswith("zh-"):
+                language = language.split("-", 1)[0]
+            if live:
+                transcription["languages"] = [language]
+            else:
+                transcription["language"] = language
         if self._options.keyterms:
-            transcription["prompt"] = ", ".join(self._options.keyterms)
+            if live:
+                if any("<" in term or ">" in term for term in self._options.keyterms):
+                    raise VoiceProviderError(
+                        "invalid_keyterms", "OpenAI keywords cannot contain angle brackets."
+                    )
+                transcription["keywords"] = list(self._options.keyterms)
+            else:
+                transcription["prompt"] = ", ".join(self._options.keyterms)
 
         if self._options.turn_detection == "manual":
             turn_detection: dict[str, Any] | None = None
@@ -514,7 +523,6 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
 
         try:
             await self._ws.send(json.dumps(self._build_session_update()))
-            # Wait briefly for session.created / session.updated (or fail fast on error).
             deadline = time.monotonic() + self._connect_timeout_s
             while True:
                 remaining = deadline - time.monotonic()
@@ -530,12 +538,7 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
                 if event is None:
                     continue
                 etype = str(event.get("type", ""))
-                if etype in {
-                    "session.created",
-                    "session.updated",
-                    "transcription_session.created",
-                    "transcription_session.updated",
-                }:
+                if etype == "session.updated":
                     break
                 if etype == "error":
                     err_obj = event.get("error") if isinstance(event.get("error"), dict) else {}
@@ -545,8 +548,10 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
                         vendor_type=str(err_obj.get("type", "")),
                     )
                     raise VoiceProviderError(code, msg)
-        except Exception:
+        except BaseException as exc:
             await self.close()
+            if isinstance(exc, ConnectionClosed):
+                raise openai_realtime_close_error(exc) from None
             raise
 
         self._started = True
@@ -569,17 +574,16 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
                 if event is None:
                     continue
                 self._handle_vendor_event(event)
+                if self._error is not None:
+                    return
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - network drop or close ends the take cleanly
-            if not self._closed and not self._stopping:
+            if not self._closed:
                 self._emit_error(
                     "connection_failed",
                     "OpenAI transcription connection closed unexpectedly.",
                 )
-        finally:
-            self._finish_event.set()
-            self._enqueue_event(None)
 
     def _handle_vendor_event(self, event: Mapping[str, Any]) -> None:
         etype = str(event.get("type", ""))
@@ -593,24 +597,45 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
             self._emit_partial(accumulated.strip(), segment_id=item_id or None)
             return
 
-        if etype == "conversation.item.input_audio_transcription.completed":
-            item_id = str(event.get("item_id") or "")
-            transcript = str(event.get("transcript") or "")
-            self._item_deltas.pop(item_id, None)
-            self._uncommitted_audio = False
-            if self._pending_commit_items > 0:
-                self._pending_commit_items -= 1
-            self._emit_final(transcript, segment_id=item_id or None)
+        if etype == "input_audio_buffer.speech_stopped":
+            self._vad_items.add(str(event["item_id"]))
+            self._vad_audio_end_ms = int(event["audio_end_ms"])
             return
 
-        if etype == "input_audio_buffer.committed":
-            self._uncommitted_audio = False
-            if self._stopping:
-                self._pending_commit_items += 1
+        if etype in {
+            "conversation.item.input_audio_transcription.completed",
+            "input_audio_buffer.committed",
+        }:
+            item_id = str(event["item_id"])
+            if item_id in self._emitted_segments:
+                return
+            if etype == "input_audio_buffer.committed":
+                self._successors[event.get("previous_item_id")] = item_id
+                if item_id in self._vad_items:
+                    self._vad_items.remove(item_id)
+                else:
+                    self._awaiting_commit = False
+            else:
+                self._item_deltas.pop(item_id, None)
+                self._transcripts[item_id] = str(event.get("transcript") or "")
+            while (
+                item := self._successors.get(self._last_item)
+            ) is not None and item in self._transcripts:
+                del self._successors[self._last_item]
+                self._last_item = item
+                self._emitted_segments.add(item)
+                self._emitted_segment_order.append(item)
+                if len(self._emitted_segment_order) > MAX_DEDUP_SEGMENTS:
+                    self._emitted_segments.discard(self._emitted_segment_order.popleft())
+                self._emit_final(self._transcripts.pop(item), segment_id=item)
+            if max(len(self._successors), len(self._transcripts)) > MAX_DEDUP_SEGMENTS:
+                self._emit_error("transcript_overflow", "Too many pending dictation segments.")
+            self._finish_event.set()
             return
 
         if etype == "conversation.item.input_audio_transcription.failed":
-            err_obj = event.get("error") if isinstance(event.get("error"), dict) else {}
+            error = event.get("error")
+            err_obj = error if isinstance(error, dict) else {}
             code, msg = classify_provider_error(
                 provider=PROVIDER_OPENAI,
                 vendor_code=str(err_obj.get("code", "")),
@@ -620,10 +645,15 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
             return
 
         if etype == "error":
-            err_obj = event.get("error") if isinstance(event.get("error"), dict) else {}
+            error = event.get("error")
+            err_obj = error if isinstance(error, dict) else {}
             vendor_code = str(err_obj.get("code", ""))
-            # Committing an empty buffer on stop is harmless when VAD already committed.
-            if self._stopping and "empty" in vendor_code.lower():
+            if (
+                self._stopping
+                and vendor_code == "input_audio_buffer_commit_empty"
+                and self._vad_audio_end_ms * SAMPLE_RATE * 2 >= self._audio_bytes_sent * 1000
+            ):
+                self._awaiting_commit = False
                 self._finish_event.set()
                 return
             code, msg = classify_provider_error(
@@ -646,7 +676,7 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
         }
         try:
             await self._ws.send(json.dumps(payload))
-            self._uncommitted_audio = True
+            self._appended_pcm_bytes += len(resampled)
         except Exception as exc:
             self._emit_error(
                 "connection_failed", "Failed to stream audio to OpenAI transcription."
@@ -655,38 +685,31 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
                 "connection_failed", "Failed to stream audio to OpenAI transcription."
             ) from exc
 
-    async def finish(self) -> str:
-        if self._closed:
-            return ""
-        self._stopping = True
+    async def _flush(self) -> None:
         ws = self._ws
-        if ws is not None:
+        if ws is None:
+            return
+        if self._audio_bytes_sent * 1000 > self._vad_audio_end_ms * SAMPLE_RATE * 2:
             tail_pcm = self._resampler.flush()
+            vad_end_bytes = self._vad_audio_end_ms * OPENAI_PCM_RATE * 2 // 1000
+            remaining_bytes = self._appended_pcm_bytes + len(tail_pcm) - vad_end_bytes
+            tail_pcm += bytes(max(0, OPENAI_MIN_COMMIT_BYTES - max(0, remaining_bytes)))
             if tail_pcm:
-                with contextlib.suppress(Exception):
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "input_audio_buffer.append",
-                                "audio": base64.b64encode(tail_pcm).decode("ascii"),
-                            }
-                        )
+                await ws.send(
+                    json.dumps(
+                        {
+                            "type": "input_audio_buffer.append",
+                            "audio": base64.b64encode(tail_pcm).decode("ascii"),
+                        }
                     )
-                    self._uncommitted_audio = True
-            if self._uncommitted_audio:
-                self._finish_event.clear()
-                with contextlib.suppress(Exception):
-                    await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
-                with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
-                    await asyncio.wait_for(self._finish_event.wait(), timeout=self._stop_timeout_s)
-        # Preserve any pending finals received during stop, or the last unfinalized partial.
-        parts = list(self._pending_finish_finals)
-        self._pending_finish_finals.clear()
-        if not parts and self._latest_partial.strip():
-            parts.append(self._latest_partial.strip())
-        self._latest_partial = ""
-        await self.close()
-        return " ".join(p for p in parts if p).strip()
+                )
+            self._awaiting_commit = True
+            await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+        while self._awaiting_commit or self._successors or self._transcripts or self._vad_items:
+            if self._error is not None:
+                raise self._error
+            self._finish_event.clear()
+            await self._finish_event.wait()
 
 
 class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
@@ -712,20 +735,71 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
         self._api_key = api_key
         self._options = options
         self._carry_byte = b""
-        self._sent_first_chunk = False
-        self._segment_counter = 0
+        self._uncommitted_bytes = 0
+        self._pending_commits = 0
 
     def _build_url(self) -> str:
         ws_base = to_websocket_base_url(self._base_url)
-        commit_strategy = "manual" if self._options.turn_detection == "manual" else "vad"
-        params: dict[str, str] = {
-            "model_id": self._options.model or "scribe_v3_live",
+        params: dict[str, str | tuple[str, ...] | None] = {
+            "model_id": self._options.model,
             "audio_format": "pcm_16000",
-            "commit_strategy": commit_strategy,
+            "commit_strategy": "manual",
         }
+        if self._options.enable_logging is not None:
+            params["enable_logging"] = str(self._options.enable_logging).lower()
         if self._options.language:
             params["language_code"] = self._options.language.split("-", 1)[0].lower()
-        return f"{ws_base}/v1/speech-to-text/realtime?{urlencode(params)}"
+        if self._options.keyterms:
+            if sum(map(len, self._options.keyterms)) > ELEVENLABS_MAX_KEYTERM_CHARS:
+                raise VoiceProviderError(
+                    "invalid_keyterms", "ElevenLabs keyterms exceed 1,000 characters."
+                )
+            if self._options.enable_logging is not False:
+                params["keyterms"] = self._options.keyterms
+        return f"{ws_base}/v1/speech-to-text/realtime?{urlencode(params, doseq=True)}"
+
+    def _check_event(self, event: Mapping[str, Any]) -> None:
+        kind = event.get("message_type")
+        if self._options.enable_logging is False:
+            config = event.get("config")
+            if (
+                kind == "session_started"
+                and (not isinstance(config, Mapping) or config.get("enable_logging") is not False)
+            ) or (
+                kind == "warning"
+                and "Zero retention mode was requested (enable_logging=false) but was not applied"
+                in str(event.get("warning", ""))
+            ):
+                raise VoiceProviderError(
+                    "retention_unavailable",
+                    "ElevenLabs could not confirm zero-retention audio logging settings.",
+                )
+
+        if kind == "unaccepted_terms":
+            raise VoiceProviderError(
+                kind, "Accept the ElevenLabs account terms before starting dictation."
+            )
+        if kind == "queue_overflow":
+            raise VoiceProviderError(
+                kind, "ElevenLabs could not process incoming audio in time. Start a new take."
+            )
+        if kind in {
+            "error",
+            "auth_error",
+            "quota_exceeded",
+            "rate_limited",
+            "commit_throttled",
+            "input_error",
+            "transcriber_error",
+            "resource_exhausted",
+            "session_time_limit_exceeded",
+            "invalid_request",
+            "chunk_size_exceeded",
+            "insufficient_audio_activity",
+        }:
+            raise VoiceProviderError(
+                *classify_provider_error(provider=PROVIDER_ELEVENLABS, vendor_code=kind)
+            )
 
     async def start(self) -> None:
         url = self._build_url()
@@ -742,6 +816,7 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
             raise VoiceProviderError(code, msg) from exc
 
         try:
+            waiting_for_keyterms = False
             deadline = time.monotonic() + self._connect_timeout_s
             while True:
                 remaining = deadline - time.monotonic()
@@ -756,23 +831,35 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
                 event = _safe_json_loads(raw)
                 if event is None:
                     continue
-                mtype = str(event.get("message_type") or event.get("type") or "")
-                if mtype == "session_started":
-                    break
-                if mtype in {
-                    "auth_error",
-                    "quota_exceeded",
-                    "rate_limited",
-                    "input_error",
-                    "error",
-                }:
-                    code, msg = classify_provider_error(
-                        provider=PROVIDER_ELEVENLABS,
-                        vendor_code=mtype,
-                        vendor_type=mtype,
+                self._check_event(event)
+                kind = event.get("message_type")
+                if kind == "session_started" and not waiting_for_keyterms:
+                    config = event.get("config")
+                    if (
+                        isinstance(config, Mapping)
+                        and config.get("commit_strategy", "manual") != "manual"
+                    ):
+                        raise VoiceProviderError(
+                            "invalid_turn_detection", "ElevenLabs did not accept manual commits."
+                        )
+                    if self._options.enable_logging is not False or not self._options.keyterms:
+                        break
+                    await self._ws.send(
+                        json.dumps(
+                            {
+                                "message_type": "update_keyterms",
+                                "keyterms": self._options.keyterms,
+                            }
+                        )
                     )
-                    raise VoiceProviderError(code, msg)
-        except Exception:
+                    waiting_for_keyterms = True
+                elif waiting_for_keyterms and kind == "keyterms_updated":
+                    break
+                elif waiting_for_keyterms and kind == "keyterms_update_rejected":
+                    raise VoiceProviderError(
+                        "invalid_keyterms", "ElevenLabs rejected the dictation vocabulary."
+                    )
+        except BaseException:
             await self.close()
             raise
 
@@ -796,53 +883,33 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
                 if event is None:
                     continue
                 self._handle_vendor_event(event)
+                if self._error is not None:
+                    return
+        except VoiceProviderError as exc:
+            self._emit_error(exc.code, exc.safe_message)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - network drop ends the take cleanly
-            if not self._closed and not self._stopping:
+            if not self._closed:
                 self._emit_error(
                     "connection_failed",
                     "ElevenLabs transcription connection closed unexpectedly.",
                 )
-        finally:
-            self._finish_event.set()
-            self._enqueue_event(None)
 
     def _handle_vendor_event(self, event: Mapping[str, Any]) -> None:
-        mtype = str(event.get("message_type") or event.get("type") or "")
-        if mtype == "partial_transcript":
-            # ElevenLabs partials are full replacement previews for the active segment.
-            text = str(event.get("text") or "").strip()
-            self._emit_partial(text)
-            return
-
-        if mtype in {"committed_transcript", "committed_transcript_with_timestamps"}:
-            text = str(event.get("text") or "").strip()
-            self._uncommitted_audio = False
-            seg_id_raw = event.get("segment_id") or event.get("commit_id")
-            if seg_id_raw is not None:
-                segment_id = str(seg_id_raw)
-            else:
-                self._segment_counter += 1
-                segment_id = f"el-{self._segment_counter}-{text}"
-            self._emit_final(text, segment_id=segment_id)
-            return
-
-        if mtype in {
-            "auth_error",
-            "quota_exceeded",
-            "rate_limited",
-            "input_error",
-            "transcriber_error",
-            "commit_throttled",
-            "error",
-        }:
-            code, msg = classify_provider_error(
-                provider=PROVIDER_ELEVENLABS,
-                vendor_code=mtype,
-                vendor_type=mtype,
-            )
-            self._emit_error(code, msg)
+        self._check_event(event)
+        kind = event.get("message_type")
+        if kind == "partial_transcript":
+            self._emit_partial(str(event.get("text") or "").strip())
+        elif kind == "committed_transcript":
+            if not self._pending_commits:
+                raise VoiceProviderError(
+                    "unexpected_commit", "ElevenLabs returned an unexpected transcript segment."
+                )
+            self._emit_final(event["text"])
+            self._pending_commits -= 1
+            if not self._pending_commits:
+                self._finish_event.set()
 
     async def feed_pcm16(self, data: bytes) -> None:
         self._check_audio_budget(data)
@@ -857,53 +924,40 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
         if not buf:
             return
 
-        payload: dict[str, Any] = {
-            "message_type": "input_audio_chunk",
-            "audio_base_64": base64.b64encode(buf).decode("ascii"),
-            "sample_rate": ELEVENLABS_PCM_RATE,
-        }
-        if not self._sent_first_chunk and self._options.keyterms:
-            payload["previous_text"] = ", ".join(self._options.keyterms)
-        self._sent_first_chunk = True
+        offset = 0
+        while offset < len(buf):
+            size = min(len(buf) - offset, ELEVENLABS_MANUAL_WINDOW_BYTES - self._uncommitted_bytes)
+            self._uncommitted_bytes += size
+            commit = self._uncommitted_bytes == ELEVENLABS_MANUAL_WINDOW_BYTES
+            await self._send_chunk(buf[offset : offset + size], commit=commit)
+            offset += size
 
+    async def _send_chunk(self, data: bytes, *, commit: bool) -> None:
+        if commit:
+            self._uncommitted_bytes = 0
+            self._pending_commits += 1
+            self._finish_event.clear()
         try:
-            await self._ws.send(json.dumps(payload))
-            self._uncommitted_audio = True
-        except Exception as exc:
-            self._emit_error(
-                "connection_failed", "Failed to stream audio to ElevenLabs transcription."
+            await self._ws.send(
+                json.dumps(
+                    {
+                        "message_type": "input_audio_chunk",
+                        "audio_base_64": base64.b64encode(data).decode("ascii"),
+                        "sample_rate": ELEVENLABS_PCM_RATE,
+                        "commit": commit,
+                    }
+                )
             )
+        except Exception as exc:
             raise VoiceProviderError(
                 "connection_failed", "Failed to stream audio to ElevenLabs transcription."
             ) from exc
 
-    async def finish(self) -> str:
-        if self._closed:
-            return ""
-        self._stopping = True
-        ws = self._ws
-        if ws is not None and self._uncommitted_audio:
-            self._finish_event.clear()
-            with contextlib.suppress(Exception):
-                await ws.send(
-                    json.dumps(
-                        {
-                            "message_type": "input_audio_chunk",
-                            "audio_base_64": "",
-                            "commit": True,
-                            "sample_rate": ELEVENLABS_PCM_RATE,
-                        }
-                    )
-                )
-            with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
-                await asyncio.wait_for(self._finish_event.wait(), timeout=self._stop_timeout_s)
-        parts = list(self._pending_finish_finals)
-        self._pending_finish_finals.clear()
-        if not parts and self._latest_partial.strip():
-            parts.append(self._latest_partial.strip())
-        self._latest_partial = ""
-        await self.close()
-        return " ".join(p for p in parts if p).strip()
+    async def _flush(self) -> None:
+        if self._uncommitted_bytes:
+            await self._send_chunk(b"", commit=True)
+        if self._pending_commits:
+            await self._finish_event.wait()
 
 
 class OpenAIRealtimeSTTEngine:
@@ -983,16 +1037,20 @@ def _resolve_stt_options(
     model = requested_model or config.default_stt_model
     language = normalize_language(options.language) if options else None
     keyterms = normalize_keyterms(options.keyterms) if options else ()
-    turn_detection = (
-        options.turn_detection
-        if options and options.turn_detection in {"server_vad", "manual"}
-        else "server_vad"
-    )
+    try:
+        turn_detection = resolve_turn_detection(
+            config.provider_id, model, options.turn_detection if options else None
+        )
+    except ValueError as exc:
+        raise VoiceProviderError("invalid_turn_detection", str(exc)) from exc
     return STTStreamOptions(
         model=model,
         language=language,
         keyterms=keyterms,
         turn_detection=turn_detection,
+        enable_logging=options.enable_logging
+        if options and options.enable_logging is not None
+        else config.enable_logging,
     )
 
 
@@ -1002,62 +1060,3 @@ def _safe_json_loads(raw: str) -> dict[str, Any] | None:
     except ValueError:
         return None
     return parsed if isinstance(parsed, dict) else None
-
-
-def resolve_cloud_stt_engine(
-    provider: str,
-    *,
-    server_config: Mapping[str, Any] | None = None,
-    ws_connector: WsConnector | None = None,
-) -> AsyncDictationEngine:
-    """Resolve an authorized cloud STT engine for *provider* (fail closed)."""
-    cfg: VoiceServerConfig = load_voice_config(server_config)
-    if provider == PROVIDER_OPENAI:
-        assert cfg.openai is not None
-        ok, reason = cfg.openai.availability(
-            voice_enabled=cfg.enabled, allow_cloud=cfg.allow_cloud
-        )
-        if not ok:
-            raise VoiceProviderError(
-                reason or "unavailable", f"OpenAI transcription unavailable: {reason}"
-            )
-        return OpenAIRealtimeSTTEngine(cfg.openai, ws_connector=ws_connector)
-    if provider == PROVIDER_ELEVENLABS:
-        assert cfg.elevenlabs is not None
-        ok, reason = cfg.elevenlabs.availability(
-            voice_enabled=cfg.enabled, allow_cloud=cfg.allow_cloud
-        )
-        if not ok:
-            raise VoiceProviderError(
-                reason or "unavailable", f"ElevenLabs transcription unavailable: {reason}"
-            )
-        return ElevenLabsScribeSTTEngine(cfg.elevenlabs, ws_connector=ws_connector)
-    raise VoiceProviderError("unsupported_provider", f"Unknown cloud STT provider: {provider!r}")
-
-
-def _openai_stt_available() -> tuple[bool, str | None]:
-    cfg = load_voice_config()
-    assert cfg.openai is not None
-    return cfg.openai.availability(voice_enabled=cfg.enabled, allow_cloud=cfg.allow_cloud)
-
-
-def _elevenlabs_stt_available() -> tuple[bool, str | None]:
-    cfg = load_voice_config()
-    assert cfg.elevenlabs is not None
-    return cfg.elevenlabs.availability(voice_enabled=cfg.enabled, allow_cloud=cfg.allow_cloud)
-
-
-def register_cloud_stt_engines() -> None:
-    """Register OpenAI and ElevenLabs STT adapters into the shared dictation registry."""
-    from omnigent.server.dictation import register_engine
-
-    register_engine(
-        PROVIDER_OPENAI,
-        lambda: resolve_cloud_stt_engine(PROVIDER_OPENAI),  # type: ignore[arg-type,return-value]
-        available=_openai_stt_available,
-    )
-    register_engine(
-        PROVIDER_ELEVENLABS,
-        lambda: resolve_cloud_stt_engine(PROVIDER_ELEVENLABS),  # type: ignore[arg-type,return-value]
-        available=_elevenlabs_stt_available,
-    )
