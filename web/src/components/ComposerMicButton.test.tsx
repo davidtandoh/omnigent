@@ -192,7 +192,7 @@ describe("ComposerMicButton", () => {
             }),
       );
       try {
-        render(<ComposerMicButton onTranscript={vi.fn()} />);
+        const view = render(<ComposerMicButton onTranscript={vi.fn()} />);
         const mic = screen.getByRole("button", { name: "Voice dictation" });
         expect(mic).toBeDisabled();
         fireEvent.click(mic);
@@ -216,6 +216,19 @@ describe("ComposerMicButton", () => {
         } else {
           expect(mic).toBeDisabled();
           expect(sessionStartMock).not.toHaveBeenCalled();
+          view.unmount();
+          fetch.mockResolvedValueOnce(
+            Response.json({
+              ...voicePreferences.DEFAULT_VOICE_PREFERENCES,
+              stt_profile: "custom",
+              stt_provider: "sherpa",
+            }),
+          );
+          render(<ComposerMicButton onTranscript={vi.fn()} />);
+          const retry = await screen.findByRole("button", { name: "Voice dictation" });
+          expect(retry).toBeEnabled();
+          fireEvent.click(retry);
+          expect(sessionStartMock).toHaveBeenCalledOnce();
         }
       } finally {
         fetch.mockRestore();

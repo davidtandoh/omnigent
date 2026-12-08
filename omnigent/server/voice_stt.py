@@ -28,12 +28,14 @@ from urllib.parse import urlencode
 
 from omnigent.server.dictation import SAMPLE_RATE
 from omnigent.server.voice import (
+    OPENAI_LIVE_TRANSCRIPTION_MODEL,
     PROVIDER_ELEVENLABS,
     PROVIDER_OPENAI,
     CloudProviderConfig,
     build_tls_ssl_context,
     normalize_keyterms,
     normalize_language,
+    resolve_turn_detection,
     to_websocket_base_url,
 )
 
@@ -140,7 +142,7 @@ class STTStreamOptions:
     model: str | None = None
     language: str | None = None
     keyterms: tuple[str, ...] = ()
-    turn_detection: str = "server_vad"
+    turn_detection: str | None = None
     enable_logging: bool | None = None
 
 
@@ -453,7 +455,7 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
 
     def _build_session_update(self) -> dict[str, Any]:
         model = self._options.model
-        live = model == "gpt-live-transcribe"
+        live = model == OPENAI_LIVE_TRANSCRIPTION_MODEL
         transcription: dict[str, Any] = {"model": model}
         if self._options.language:
             language = self._options.language.lower()
@@ -473,7 +475,7 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
             else:
                 transcription["prompt"] = ", ".join(self._options.keyterms)
 
-        if live or self._options.turn_detection == "manual":
+        if self._options.turn_detection == "manual":
             turn_detection: dict[str, Any] | None = None
         else:
             turn_detection = {
@@ -721,15 +723,12 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
         self._options = options
         self._carry_byte = b""
         self._stop_commit_sent = False
-        self._manual_commit_confirmed = False
-        self._last_signal_sample = 0
-        self._confirmed_sample = 0
+        self._drained = False
 
     def _build_url(self) -> str:
         ws_base = to_websocket_base_url(self._base_url)
         params: dict[str, str | tuple[str, ...] | None] = {
             "model_id": self._options.model,
-            "include_timestamps": "true",
             "audio_format": "pcm_16000",
             "commit_strategy": "manual" if self._options.turn_detection == "manual" else "vad",
         }
@@ -742,7 +741,8 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
                 raise VoiceProviderError(
                     "invalid_keyterms", "ElevenLabs keyterms exceed 1,000 characters."
                 )
-            params["keyterms"] = self._options.keyterms
+            if self._options.enable_logging is not False:
+                params["keyterms"] = self._options.keyterms
         return f"{ws_base}/v1/speech-to-text/realtime?{urlencode(params, doseq=True)}"
 
     def _check_event(self, event: Mapping[str, Any]) -> None:
@@ -803,6 +803,7 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
             raise VoiceProviderError(code, msg) from exc
 
         try:
+            waiting_for_keyterms = False
             deadline = time.monotonic() + self._connect_timeout_s
             while True:
                 remaining = deadline - time.monotonic()
@@ -818,8 +819,25 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
                 if event is None:
                     continue
                 self._check_event(event)
-                if event.get("message_type") == "session_started":
+                kind = event.get("message_type")
+                if kind == "session_started" and not waiting_for_keyterms:
+                    if self._options.enable_logging is not False or not self._options.keyterms:
+                        break
+                    await self._ws.send(
+                        json.dumps(
+                            {
+                                "message_type": "update_keyterms",
+                                "keyterms": self._options.keyterms,
+                            }
+                        )
+                    )
+                    waiting_for_keyterms = True
+                elif waiting_for_keyterms and kind == "keyterms_updated":
                     break
+                elif waiting_for_keyterms and kind == "keyterms_update_rejected":
+                    raise VoiceProviderError(
+                        "invalid_keyterms", "ElevenLabs rejected the dictation vocabulary."
+                    )
         except BaseException:
             await self.close()
             raise
@@ -863,21 +881,15 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
         if kind == "partial_transcript":
             self._emit_partial(str(event.get("text") or "").strip())
         elif kind == "committed_transcript":
-            self._emit_final(str(event.get("text") or ""))
-            if (
-                self._stop_commit_sent
-                and self._options.turn_detection == "manual"
-                and self._audio_bytes_sent < ELEVENLABS_MANUAL_WINDOW_BYTES
-            ):
-                self._manual_commit_confirmed = True
+            text = event["text"]
+            self._emit_final(text)
+            if self._stop_commit_sent:
+                if not text.strip() or (
+                    self._options.turn_detection == "manual"
+                    and self._audio_bytes_sent < ELEVENLABS_MANUAL_WINDOW_BYTES
+                ):
+                    self._drained = True
                 self._finish_event.set()
-        elif kind == "committed_transcript_with_timestamps":
-            for word in event.get("words") or ():
-                end = word.get("end")
-                if isinstance(end, (int, float)) and 0 <= end <= MAX_AUDIO_SECONDS:
-                    end_sample = min(self._audio_bytes_sent // 2, round(end * ELEVENLABS_PCM_RATE))
-                    self._confirmed_sample = max(self._confirmed_sample, end_sample)
-            self._finish_event.set()
 
     async def feed_pcm16(self, data: bytes) -> None:
         self._check_audio_budget(data)
@@ -892,10 +904,6 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
         if not buf:
             return
 
-        last_signal_byte = len(buf.rstrip(b"\0"))
-        if last_signal_byte:
-            start_sample = self._audio_bytes_sent // 2 - len(buf) // 2
-            self._last_signal_sample = start_sample + (last_signal_byte + 1) // 2
         await self._send_chunk(buf, commit=False)
 
     async def _send_chunk(self, data: bytes, *, commit: bool) -> None:
@@ -916,17 +924,19 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
             ) from exc
 
     async def _flush(self) -> None:
-        if self._confirmed_sample >= self._last_signal_sample:
+        if self._audio_bytes_sent < 2:
             return
         self._stop_commit_sent = True
         await self._send_chunk(b"", commit=True)
-        while (
-            not self._manual_commit_confirmed and self._confirmed_sample < self._last_signal_sample
-        ):
-            if self._error is not None:
-                raise self._error
+        await self._finish_event.wait()
+        if self._error:
+            raise self._error
+        if not self._drained:
             self._finish_event.clear()
-            await self._finish_event.wait()
+            await self._send_chunk(bytes(ELEVENLABS_PCM_RATE * 2), commit=True)
+            while not self._drained and not self._error:
+                await self._finish_event.wait()
+                self._finish_event.clear()
 
 
 class OpenAIRealtimeSTTEngine:
@@ -1006,11 +1016,12 @@ def _resolve_stt_options(
     model = requested_model or config.default_stt_model
     language = normalize_language(options.language) if options else None
     keyterms = normalize_keyterms(options.keyterms) if options else ()
-    turn_detection = (
-        options.turn_detection
-        if options and options.turn_detection in {"server_vad", "manual"}
-        else "server_vad"
-    )
+    try:
+        turn_detection = resolve_turn_detection(
+            config.provider_id, model, options.turn_detection if options else None
+        )
+    except ValueError as exc:
+        raise VoiceProviderError("invalid_turn_detection", str(exc)) from exc
     return STTStreamOptions(
         model=model,
         language=language,

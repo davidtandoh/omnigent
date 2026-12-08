@@ -10,7 +10,6 @@
  */
 
 import { useSyncExternalStore } from "react";
-import type { VoiceCapabilities } from "./capabilities";
 import { showToast } from "@/components/ui/toast";
 import { authenticatedFetch } from "./identity";
 import { apiErrorFromResponse } from "./sessionsApi";
@@ -18,7 +17,7 @@ import {
   resolveEffectiveTts,
   sanitizeTextForSpeech,
   voiceScopeKey,
-  type VoicePreferences,
+  confirmedVoiceSettings,
 } from "./voicePreferences";
 
 export type ReadAloudPhase = "idle" | "loading" | "ready" | "playing";
@@ -272,12 +271,14 @@ async function playStreamingWav(
 export async function startReadAloud(
   id: string,
   text: string,
-  prefs: VoicePreferences,
-  caps: VoiceCapabilities | null | undefined,
   scope: string,
 ): Promise<{ ok: boolean; error?: string }> {
   if (scope !== voiceScopeKey()) return { ok: false };
-  const selection = resolveEffectiveTts(prefs, caps);
+  const settings = confirmedVoiceSettings();
+  if (!settings)
+    return { ok: false, error: "Voice settings must load before read-aloud can start." };
+  const prefs = settings.preferences;
+  const selection = resolveEffectiveTts(prefs, settings.capabilities);
   if (selection.blockedReason) {
     stopReadAloud();
     setState({ activeId: null, phase: "idle", provider: null, error: selection.blockedReason });

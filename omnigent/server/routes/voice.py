@@ -84,7 +84,8 @@ class VoiceTTSRequestBody(BaseModel):
 class VoiceSettingsPayload(BaseModel):
     """Per-user non-secret voice preferences."""
 
-    profile: str = Field(default="local", max_length=128)
+    model_config = ConfigDict(extra="forbid")
+
     stt_profile: str = Field(default="local", max_length=128)
     tts_profile: str = Field(default="local", max_length=128)
     stt_provider: str = Field(default="auto", max_length=64)

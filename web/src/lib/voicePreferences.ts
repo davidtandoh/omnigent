@@ -200,10 +200,15 @@ export function readVoicePreferences(): VoicePreferences {
   return (state && isCurrent(state) && state.preferences) || DEFAULT_VOICE_PREFERENCES;
 }
 
+export function confirmedVoiceSettings() {
+  if (!state || !isCurrent(state) || !state.preferences || !state.capabilities) return null;
+  return { preferences: state.preferences, capabilities: state.capabilities };
+}
+
 export function useVoiceInputReady(): boolean {
   return useSyncExternalStore(
     subscribe,
-    () => Boolean(state && isCurrent(state) && state.preferences && state.capabilities),
+    () => confirmedVoiceSettings() !== null,
     () => false,
   );
 }
@@ -236,9 +241,14 @@ export function useVoicePreferences(includeDraft = false): VoicePreferences {
   useEffect(() => {
     if (scope !== voiceScopeKey()) return;
     const owner = currentState(scope);
-    if (!owner.loadingStarted) {
+    if (!owner.loadingStarted && (!owner.preferences || !owner.capabilities)) {
       owner.loadingStarted = true;
-      void Promise.all([fetchVoiceSettings(), fetchVoiceCapabilities()]);
+      void Promise.all([
+        owner.preferences ?? fetchVoiceSettings(),
+        owner.capabilities ?? fetchVoiceCapabilities(),
+      ]).finally(() => {
+        owner.loadingStarted = false;
+      });
     }
   }, [scope]);
   return useSyncExternalStore(
@@ -421,11 +431,7 @@ function selectionBlockedReason(
   if (caps && !caps.enabled) return unavailableReasonText("voice_disabled", provider);
   const named =
     profile === "custom" ? undefined : caps?.profiles.find((item) => item.id === profile);
-  if (
-    caps &&
-    profile !== "custom" &&
-    (named ? named[role]?.provider !== provider : !isCloudVoiceProvider(provider))
-  ) {
+  if (caps && profile !== "custom" && named?.[role]?.provider !== provider) {
     return "Select a server-authorized voice profile in Settings → Voice.";
   }
   if (isCloudVoiceProvider(provider)) {
@@ -466,7 +472,8 @@ export function resolveEffectiveStt(
   caps: VoiceCapabilities | null | undefined,
 ): EffectiveSttSelection {
   const role = caps?.profiles.find((profile) => profile.id === prefs.stt_profile)?.transcription;
-  const settings = role ? sttProfileSettings(prefs.stt_profile, role) : prefs;
+  const settings =
+    role?.provider === prefs.stt_provider ? sttProfileSettings(prefs.stt_profile, role) : prefs;
   const provider = settings.stt_provider;
   const descriptor = findProvider(caps?.transcription_providers, provider);
   const isCloud = isCloudVoiceProvider(provider);
@@ -524,7 +531,8 @@ export function resolveEffectiveTts(
   caps: VoiceCapabilities | null | undefined,
 ): EffectiveTtsSelection {
   const role = caps?.profiles.find((profile) => profile.id === prefs.tts_profile)?.synthesis;
-  const settings = role ? ttsProfileSettings(prefs.tts_profile, role) : prefs;
+  const settings =
+    role?.provider === prefs.tts_provider ? ttsProfileSettings(prefs.tts_profile, role) : prefs;
   const provider = settings.tts_provider;
   const descriptor = findProvider(caps?.synthesis_providers, provider);
   const supportedVoice =
@@ -554,6 +562,7 @@ export function resolveEffectiveTts(
   };
 }
 
+const QUOTE_PREFIX_RE = /^(?: {0,3}>[ \t]?)+/;
 const FENCE_RE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
 const FORMATTED_LABEL_RE = /(\*\*|__)([\w .-]+)([:=]?)\1/g;
 const PRIVATE_KEY_RE =
@@ -564,9 +573,9 @@ const OPAQUE_SECRET_RE =
   /(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]{32,}(?![A-Za-z0-9_]))(?=[A-Za-z0-9_]*[a-z])(?=[A-Za-z0-9_]*[A-Z])(?=[A-Za-z0-9_]*[0-9])[A-Za-z0-9_]{32,}(?![A-Za-z0-9_])/g;
 const AUTHORIZATION_RE = /\bauthorization\b["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]+)/gi;
 const NAMED_SECRET_RE =
-  /(?<![\w.-])[\w.-]*(?:token|api(?:[_-]|[ \t]+)?key|secret|password|credential)\b["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|(?:(?:basic|bearer)\s+)?\S+)/gi;
-const MARKDOWN_LINK_RE = /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g;
-const BARE_URL_RE = /https?:\/\/[^\s<>()"']+/g;
+  /(?<![\w.-])[\w.-]*(?:token|api(?:[_-]|[ \t]+)?key|secret|password|credential)\b["']?\s*[:=]\s*(?:(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|"[^"\r\n]*"|'[^'\r\n]*'|(?:(?:basic|bearer)\s+)?\S+)/gi;
+const MARKDOWN_LINK_RE = /\[([^\]]+)\]\(([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^)\s]+)\)/g;
+const BARE_URL_RE = /\b[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s<>"']+/g;
 const INLINE_CODE_RE = /`([^`\n]+)`/g;
 const HEADING_RE = /(^|\n)[ \t]*#{1,6}[ \t]+/g;
 const BLOCKQUOTE_RE = /(^|\n)[ \t]*>[ \t]?/g;
@@ -579,15 +588,22 @@ function omitMarkdownBlocks(text: string): string {
   const out: string[] = [];
   let i = 0;
   let fence = "";
+  let fenceDepth = 0;
   while (i < lines.length) {
-    const marker = FENCE_RE.exec(lines[i]);
+    const line = lines[i];
+    const prefix = QUOTE_PREFIX_RE.exec(line)?.[0] ?? "";
+    const depth = prefix.split(">").length - 1;
+    const marker = FENCE_RE.exec(line.slice(prefix.length));
+    if (depth < fenceDepth) fence = "";
     if (fence) {
-      if (marker && marker[1].startsWith(fence) && !marker[2].trim()) fence = "";
+      if (depth === fenceDepth && marker && marker[1].startsWith(fence) && !marker[2].trim())
+        fence = "";
       i++;
       continue;
     }
     if (marker) {
       fence = marker[1];
+      fenceDepth = depth;
       out.push("Code block omitted.");
       i++;
       continue;
@@ -630,10 +646,10 @@ export function sanitizeTextForSpeech(text: string): {
     .replace(FORMATTED_LABEL_RE, "$2$3")
     .replace(AUTHORIZATION_RE, "redacted secret")
     .replace(NAMED_SECRET_RE, "redacted secret")
+    .replace(MARKDOWN_LINK_RE, "$1")
+    .replace(BARE_URL_RE, "link")
     .replace(SECRET_TOKEN_RE, "redacted secret")
     .replace(OPAQUE_SECRET_RE, "redacted secret");
-  cleaned = cleaned.replace(MARKDOWN_LINK_RE, "$1");
-  cleaned = cleaned.replace(BARE_URL_RE, "link");
   cleaned = cleaned.replace(INLINE_CODE_RE, (_m, inner: string) =>
     inner.length <= 48 && !inner.includes("/") ? inner : "code snippet",
   );

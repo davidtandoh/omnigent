@@ -17070,18 +17070,13 @@
         "type": "object"
       },
       "VoiceSettingsPayload": {
+        "additionalProperties": false,
         "description": "Per-user non-secret voice preferences.",
         "properties": {
           "cloud_opt_in": {
             "default": false,
             "title": "Cloud Opt In",
             "type": "boolean"
-          },
-          "profile": {
-            "default": "local",
-            "maxLength": 128,
-            "title": "Profile",
-            "type": "string"
           },
           "stt_keyterms": {
             "items": {

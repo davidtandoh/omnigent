@@ -175,13 +175,15 @@ def store_secret(name: str, value: str, *, require_keyring_confirmation: bool = 
     if _use_keyring():
         try:
             keyring.set_password(_KEYRING_SERVICE, name, value)
+        except keyring.errors.NoKeyringError:
+            pass
         except _KEYRING_ERRORS:
             if require_keyring_confirmation:
                 raise OmnigentError(
                     "Could not update the OS keyring.", code=ErrorCode.INVALID_INPUT
                 ) from None
         else:
-            if os.path.exists(_secrets_path()):
+            if require_keyring_confirmation and os.path.exists(_secrets_path()):
                 _update_file_secret(name, None)
             return
     _update_file_secret(name, value)
@@ -205,6 +207,8 @@ def load_secret(name: str) -> str | None:
             stored: str | None = keyring.get_password(_KEYRING_SERVICE, name)
             if stored is not None:
                 return stored
+        except keyring.errors.NoKeyringError:
+            pass
         except _KEYRING_ERRORS as exc:
             keyring_error_name = type(exc).__name__
     stored = _read_secrets_file().get(name)
@@ -222,20 +226,24 @@ def load_secret(name: str) -> str | None:
 
 def delete_secret(name: str, *, require_keyring_confirmation: bool = False) -> None:
     """Remove the secret from the keyring and file backends."""
-    try:
-        if _use_keyring():
+    if _use_keyring():
+        try:
             try:
                 keyring.delete_password(_KEYRING_SERVICE, name)
+                if not require_keyring_confirmation:
+                    return
             except keyring.errors.PasswordDeleteError:
                 if (
                     require_keyring_confirmation
                     and keyring.get_password(_KEYRING_SERVICE, name) is not None
                 ):
                     raise
-    except _KEYRING_ERRORS:
-        if require_keyring_confirmation:
-            raise OmnigentError(
-                "Could not confirm deletion from the OS keyring.", code=ErrorCode.INVALID_INPUT
-            ) from None
-    finally:
-        _update_file_secret(name, None)
+        except keyring.errors.NoKeyringError:
+            pass
+        except _KEYRING_ERRORS:
+            if require_keyring_confirmation:
+                _update_file_secret(name, None)
+                raise OmnigentError(
+                    "Could not confirm deletion from the OS keyring.", code=ErrorCode.INVALID_INPUT
+                ) from None
+    _update_file_secret(name, None)

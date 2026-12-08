@@ -21,7 +21,6 @@ const SAMPLE_CAPS: VoiceCapabilities = {
   custom_cloud_allowed: true,
   default_profile: "local",
   default_dictation_engine: "sherpa",
-  default_dictation_available: false,
   profiles: [
     {
       id: "local",
@@ -214,6 +213,31 @@ describe("voice policy and role bindings", () => {
     expect(resolveEffectiveTts(DEFAULT_VOICE_PREFERENCES, null).blockedReason).toBeNull();
   });
 
+  it("requires reselection when either named destination changes or disappears", () => {
+    const prefs = { ...DEFAULT_VOICE_PREFERENCES, cloud_opt_in: true };
+    const caps = {
+      ...SAMPLE_CAPS,
+      profiles: [
+        {
+          id: "local",
+          label: "Reconfigured",
+          transcription: { provider: "elevenlabs" },
+          synthesis: { provider: "openai" },
+        },
+      ],
+    };
+    expect(resolveEffectiveStt(prefs, caps)).toMatchObject({
+      provider: "auto",
+      blockedReason: expect.stringContaining("Select"),
+    });
+    expect(resolveEffectiveTts(prefs, caps)).toMatchObject({
+      provider: "browser",
+      blockedReason: expect.stringContaining("Select"),
+    });
+    const cloud = { ...prefs, stt_provider: "openai", tts_provider: "elevenlabs" };
+    expect(resolveEffectiveStt(cloud, { ...caps, profiles: [] }).blockedReason).toContain("Select");
+    expect(resolveEffectiveTts(cloud, { ...caps, profiles: [] }).blockedReason).toContain("Select");
+  });
   it("keeps a legacy named dictation role when the read-aloud role becomes custom", () => {
     const prefs = normalizeVoicePreferences({
       profile: "manual",
@@ -355,6 +379,18 @@ describe("authenticated voice settings", () => {
 });
 
 describe("sanitizeTextForSpeech", () => {
+  it.each([
+    "Password: `river maple cedar`",
+    "Password: ``river `maple` cedar``",
+    "> > ~~~python\n> > river maple cedar\n> > ~~~",
+    "postgresql+driver://river:maple@db.example.org/cedar",
+  ])("omits private Markdown and URLs from local and cloud speech", (privateText) => {
+    const speech = sanitizeTextForSpeech(privateText + "\nPublic summary");
+    for (const output of [speech.text, speech.requestText]) {
+      expect(output).not.toMatch(/river|maple|cedar|db\.example/);
+      expect(output).toContain("Public summary");
+    }
+  });
   it("omits code blocks, tables, URLs and redacts secrets", () => {
     const input = [
       "### Build passed",

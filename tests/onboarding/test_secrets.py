@@ -62,7 +62,7 @@ def test_delete_secret_removes_it() -> None:
 
 @pytest.mark.parametrize(
     "error_type",
-    [keyring.errors.NoKeyringError, keyring.errors.KeyringLocked, keyring.errors.KeyringError],
+    [keyring.errors.KeyringLocked, keyring.errors.KeyringError],
 )
 def test_keyring_failure_without_fallback_reports_access_error(
     monkeypatch: pytest.MonkeyPatch,
@@ -158,6 +158,10 @@ def test_working_keyring_does_not_read_corrupt_fallback(
     monkeypatch.setattr(keyring, "get_password", lambda service, username: "test-keyring-key")
     (tmp_path / "secrets.json").write_text("invalid JSON")
 
+    monkeypatch.setattr(keyring, "set_password", lambda *args: None)
+    monkeypatch.setattr(keyring, "delete_password", lambda *args: None)
+    secrets.store_secret("cursor", "test-key")
+    secrets.delete_secret("cursor")
     assert resolve_secret("keychain:openrouter") == "test-keyring-key"
 
 
@@ -197,6 +201,28 @@ def test_file_secret_removal_without_keyring(monkeypatch: pytest.MonkeyPatch) ->
     secrets.delete_secret("cursor")
     monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
     assert secrets.load_secret("cursor") is None
+
+
+def test_voice_without_keyring_uses_file_then_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.server.voice import (
+        delete_voice_credential,
+        load_voice_config,
+        store_voice_credential,
+    )
+
+    def absent(*args: object) -> None:
+        raise keyring.errors.NoKeyringError()
+
+    monkeypatch.delenv("OMNIGENT_DISABLE_KEYRING")
+    for method in ("get_password", "set_password", "delete_password"):
+        monkeypatch.setattr(keyring, method, absent)
+    monkeypatch.setenv("OMNIGENT_VOICE_OPENAI_API_KEY", "environment-key")
+    provider = load_voice_config().openai
+    assert provider and provider.resolve_api_key() == "environment-key"
+    store_voice_credential("openai", "file-credential")
+    assert provider.resolve_api_key() == "file-credential"
+    delete_voice_credential("openai")
+    assert provider.resolve_api_key() == "environment-key"
 
 
 def test_locked_keyring_cannot_shadow_a_successful_voice_rotation(

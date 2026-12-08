@@ -246,8 +246,7 @@ def _resolve_stream_request(
                 if role
                 else normalize_keyterms(settings.get("stt_keyterms")),
                 enable_logging=role.enable_logging if role else None,
-                turn_detection=(role.turn_detection if role else qp.get("turn_detection"))
-                or "server_vad",
+                turn_detection=role.turn_detection if role else qp.get("turn_detection"),
             ),
             provider,
         )

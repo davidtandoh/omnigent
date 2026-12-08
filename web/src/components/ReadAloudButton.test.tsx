@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   toast: vi.fn(),
   fetch: vi.fn(),
   cloud: false,
+  ready: true,
   ttsProfile: "custom",
   serverInfo: {
     dictation_available: false,
@@ -19,8 +20,13 @@ const mocks = vi.hoisted(() => ({
       custom_cloud_allowed: true,
       default_profile: "local",
       default_dictation_engine: "sherpa",
-      default_dictation_available: false,
       profiles: [
+        {
+          id: "reader",
+          label: "Reader",
+          transcription: { provider: "auto" },
+          synthesis: { provider: "openai" },
+        },
         {
           id: "local",
           label: "Local",
@@ -71,18 +77,21 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/voicePreferences", async (importOriginal) => {
   const original = await importOriginal<typeof VoicePreferences>();
+  const preferences = () => ({
+    ...original.DEFAULT_VOICE_PREFERENCES,
+    stt_language: "ja",
+    tts_profile: mocks.cloud ? mocks.ttsProfile : "local",
+    tts_provider: mocks.cloud ? "openai" : "browser",
+    cloud_opt_in: mocks.cloud,
+  });
   return {
     ...original,
     useVoiceScope: () => "test",
     voiceScopeKey: () => "test",
     useLiveVoiceCapabilities: () => mocks.serverInfo.voice,
-    useVoicePreferences: () => ({
-      ...original.DEFAULT_VOICE_PREFERENCES,
-      stt_language: "ja",
-      tts_profile: mocks.cloud ? mocks.ttsProfile : "local",
-      tts_provider: mocks.cloud ? "openai" : "browser",
-      cloud_opt_in: mocks.cloud,
-    }),
+    useVoicePreferences: preferences,
+    confirmedVoiceSettings: () =>
+      mocks.ready ? { preferences: preferences(), capabilities: mocks.serverInfo.voice } : null,
   };
 });
 
@@ -104,6 +113,7 @@ describe("ReadAloudButton", () => {
 
   beforeEach(() => {
     mocks.cloud = false;
+    mocks.ready = true;
     mocks.ttsProfile = "custom";
     getVoices.mockReturnValue([remoteVoice, localVoice]);
     stopReadAloud();
@@ -193,9 +203,28 @@ describe("ReadAloudButton", () => {
     expect(speakSpy.mock.calls[0][0].voice).toBe(localVoice);
   });
 
+  it.each(["loading", "retired"])("blocks playback while the selection is %s", async (reason) => {
+    mocks.ready = reason !== "loading";
+    mocks.cloud = reason === "retired";
+    mocks.ttsProfile = "retired";
+    render(
+      <TooltipProvider>
+        <ReadAloudButton messageId="blocked" text="Private reply" />
+      </TooltipProvider>,
+    );
+    fireEvent.click(screen.getByTestId("read-aloud-message"));
+    await waitFor(() =>
+      expect(mocks.toast).toHaveBeenCalledWith(
+        expect.stringContaining(mocks.ready ? "Select a server-authorized" : "settings must load"),
+      ),
+    );
+    expect(speakSpy).not.toHaveBeenCalled();
+    expect(mocks.fetch).not.toHaveBeenCalled();
+  });
+
   it("reuses the paid clip after a gesture rejection and preserves the requested profile", async () => {
     mocks.cloud = true;
-    mocks.ttsProfile = "retired";
+    mocks.ttsProfile = "reader";
     const play = vi
       .fn()
       .mockRejectedValueOnce(new DOMException("Tap required", "NotAllowedError"))
@@ -228,7 +257,7 @@ describe("ReadAloudButton", () => {
     fireEvent.click(button);
     await waitFor(() => expect(button).toHaveAttribute("data-read-aloud-state", "ready"));
     const request = JSON.parse(mocks.fetch.mock.calls[0][1].body);
-    expect(request.profile).toBe("retired");
+    expect(request.profile).toBe("reader");
     expect(request.truncated).toBe(true);
     fireEvent.click(button);
     await waitFor(() => expect(button).toHaveAttribute("data-read-aloud-state", "playing"));

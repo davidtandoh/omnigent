@@ -117,7 +117,6 @@ export function SettingsVoiceSection() {
 
 function VoiceSettings({ scope }: { scope: string }) {
   const prefs = useVoicePreferences(true);
-  const confirmedPrefs = useVoicePreferences();
   const readAloud = useReadAloudState();
 
   const caps = useLiveVoiceCapabilities();
@@ -237,18 +236,18 @@ function VoiceSettings({ scope }: { scope: string }) {
   const selectableSpeeds = SPEED_OPTIONS.filter(
     (opt) => effectiveSpeechSpeed(tts.provider, Number(opt.value)) === Number(opt.value),
   );
-  const selectedProfile = prefs.stt_profile === prefs.tts_profile ? prefs.stt_profile : "custom";
+  const selectedProfile = profiles.find(
+    (profile) =>
+      profile.id === prefs.stt_profile &&
+      profile.id === prefs.tts_profile &&
+      profile.transcription?.provider === prefs.stt_provider &&
+      profile.synthesis?.provider === prefs.tts_provider,
+  )?.id;
   const applyProfile = useCallback(
     (profile: VoiceProfileCapability) => {
       void persistPrefs({
-        ...sttProfileSettings(
-          profile.transcription ? profile.id : "custom",
-          profile.transcription ?? { provider: "auto" },
-        ),
-        ...ttsProfileSettings(
-          profile.synthesis ? profile.id : "custom",
-          profile.synthesis ?? { provider: "browser" },
-        ),
+        ...(profile.transcription && sttProfileSettings(profile.id, profile.transcription)),
+        ...(profile.synthesis && ttsProfileSettings(profile.id, profile.synthesis)),
       });
     },
     [persistPrefs],
@@ -283,17 +282,11 @@ function VoiceSettings({ scope }: { scope: string }) {
       stopReadAloud(TEST_READ_ALOUD_ID);
       return;
     }
-    const result = await startReadAloud(
-      TEST_READ_ALOUD_ID,
-      TEST_READ_ALOUD_SAMPLE,
-      confirmedPrefs,
-      caps,
-      scope,
-    );
+    const result = await startReadAloud(TEST_READ_ALOUD_ID, TEST_READ_ALOUD_SAMPLE, scope);
     if (!result.ok && result.error) {
       toast.error(result.error);
     }
-  }, [isTestingAudio, readAloud.phase, confirmedPrefs, caps, scope]);
+  }, [isTestingAudio, readAloud.phase, scope]);
 
   return (
     <div className="py-8" data-testid="settings-voice-section">
@@ -478,7 +471,7 @@ function VoiceSettings({ scope }: { scope: string }) {
               description="Apply a server-defined preset combining dictation and read-aloud settings."
             />
             <Select
-              value={profiles.some((p) => p.id === selectedProfile) ? selectedProfile : ""}
+              value={selectedProfile ?? ""}
               onValueChange={(value) => {
                 const chosen = profiles.find((p) => p.id === value);
                 if (chosen) applyProfile(chosen);

@@ -19,7 +19,6 @@ const mocks = vi.hoisted(() => ({
       custom_cloud_allowed: true,
       default_profile: "local",
       default_dictation_engine: "sherpa",
-      default_dictation_available: false,
       profiles: [
         {
           id: "local",
@@ -239,6 +238,8 @@ describe("SettingsVoiceSection", () => {
       tts_profile: profile.id,
       tts_speed: 0.75,
       tts_voice: "outdated",
+      stt_provider: "sherpa",
+      tts_provider: "openai",
     };
     const caps = { ...mocks.serverInfo.voice, profiles: [profile] };
     mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
@@ -263,6 +264,37 @@ describe("SettingsVoiceSection", () => {
     await waitFor(() => expect(saved.tts_profile).toBe("custom"));
     expect(speed).toBeEnabled();
     expect(saved).toMatchObject({ stt_profile: "approved", tts_speed: 1.15, tts_voice: "coral" });
+  });
+
+  it("applies single-role presets independently", async () => {
+    const profiles = [
+      { id: "mic", label: "Dictation preset", transcription: { provider: "sherpa" } },
+      { id: "reader", label: "Speech preset", synthesis: { provider: "openai" } },
+    ];
+    let saved = { ...DEFAULT_VOICE_PREFERENCES };
+    mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/v1/voice/capabilities")
+        return Response.json({ ...mocks.serverInfo.voice, profiles });
+      if (init?.method === "PUT") saved = { ...saved, ...JSON.parse(String(init.body)) };
+      return Response.json(saved);
+    });
+    render(
+      <MemoryRouter>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+    for (const profile of profiles) {
+      const select = await screen.findByTestId("voice-profile-select");
+      fireEvent.keyDown(select, { key: "Enter" });
+      fireEvent.click(await screen.findByRole("option", { name: profile.label }));
+      await waitFor(() => expect([saved.stt_profile, saved.tts_profile]).toContain(profile.id));
+    }
+    expect(saved).toMatchObject({
+      stt_profile: "mic",
+      stt_provider: "sherpa",
+      tts_profile: "reader",
+      tts_provider: "openai",
+    });
   });
 
   it("lets the operator delete a stored key while a configured key takes precedence", async () => {

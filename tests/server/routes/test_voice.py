@@ -332,8 +332,13 @@ def test_voice_tts_route_streams_sanitized_audio_and_enforces_auth(
             assert exc.value.code == ErrorCode.UNAUTHORIZED
 
 
+@pytest.mark.parametrize(
+    "voice,wire_voice", [("coral", "coral"), ("voice_example", {"id": "voice_example"})]
+)
 async def test_realtime_synthesis_reads_text_and_streams_pcm_as_wave(
     monkeypatch: pytest.MonkeyPatch,
+    voice: str,
+    wire_voice: str | dict[str, str],
 ) -> None:
     import wave
     from io import BytesIO
@@ -341,7 +346,9 @@ async def test_realtime_synthesis_reads_text_and_streams_pcm_as_wave(
     from tests.server.test_voice_stt import _ScriptedFakeWs
 
     monkeypatch.setenv(OPENAI_API_KEY_ENV, "test-tts-key")
-    cfg = load_voice_config()
+    cfg = load_voice_config(
+        {"voice": {"providers": {"openai": {"voices": ["coral", "voice_example"]}}}}
+    )
     assert cfg.openai is not None
     socket = _ScriptedFakeWs()
     socket.push({"type": "session.created"})
@@ -356,13 +363,13 @@ async def test_realtime_synthesis_reads_text_and_streams_pcm_as_wave(
         return socket
 
     engine = OpenAITTSEngine(cfg.openai, ws_connector=connect)
-    stream = await engine.synthesize(SynthesisRequest(text="Read this.", voice="coral", speed=1.2))
+    stream = await engine.synthesize(SynthesisRequest(text="Read this.", voice=voice, speed=1.2))
     session = socket.sent[0]["session"]
     assert session["output_modalities"] == ["audio"]
     assert session["tools"] == []
     assert session["audio"]["output"] == {
         "format": {"type": "audio/pcm", "rate": 24000},
-        "voice": "coral",
+        "voice": wire_voice,
         "speed": 1.2,
     }
     assert socket.sent[1]["response"]["input"][0]["content"] == [
@@ -459,11 +466,13 @@ def test_voice_settings_persistence_round_trip(voice_store: UserSettingsStore) -
         assert initial.json()["stt_profile"] == "device"
         assert initial.json()["tts_provider"] == "browser"
         assert initial.json()["cloud_opt_in"] is False
+        assert tc.put("/v1/settings/voice", json={"profile": "obsolete"}).status_code == 422
 
         saved = tc.put(
             "/v1/settings/voice",
             json={
-                "profile": "custom",
+                "stt_profile": "custom",
+                "tts_profile": "custom",
                 "stt_provider": "openai",
                 "stt_model": "gpt-live-transcribe",
                 "stt_language": "en-GB",

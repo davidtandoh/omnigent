@@ -151,10 +151,6 @@ class UserSettingsStore:
         """Merge the edited fields into the caller's current settings."""
         preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
         initial = "{}"
-        patch = dict(settings)
-        if "profile" in patch:
-            for key in ("stt_profile", "tts_profile"):
-                patch.setdefault(key, patch["profile"])
 
         def write(session: Session) -> dict[str, Any]:
             require_active_account(session, user_id)
@@ -164,7 +160,7 @@ class UserSettingsStore:
                 key=VOICE_SETTINGS_PREFERENCE_KEY,
                 initial=initial,
             )
-            normalized = normalize_voice_settings(_decode_voice_settings(raw, config) | patch)
+            normalized = normalize_voice_settings(_decode_voice_settings(raw, config) | settings)
             encoded = json.dumps(normalized, sort_keys=True)
             if len(encoded.encode("utf-8")) > _MAX_VOICE_SETTINGS_BYTES:
                 raise ValueError("Voice settings payload exceeds size limit")

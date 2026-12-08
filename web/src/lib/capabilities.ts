@@ -135,7 +135,6 @@ export interface VoiceCapabilities {
   custom_cloud_allowed: boolean;
   default_profile: string;
   default_dictation_engine: string;
-  default_dictation_available: boolean;
   profiles: VoiceProfileCapability[];
   transcription_providers: VoiceProviderCapability[];
   synthesis_providers: VoiceProviderCapability[];
@@ -804,7 +803,6 @@ export function parseVoiceCapabilities(raw: unknown): VoiceCapabilities | null {
     default_profile: typeof data.default_profile === "string" ? data.default_profile : "local",
     default_dictation_engine:
       typeof data.default_dictation_engine === "string" ? data.default_dictation_engine : "sherpa",
-    default_dictation_available: data.default_dictation_available === true,
     profiles,
     transcription_providers,
     synthesis_providers,

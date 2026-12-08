@@ -56,11 +56,11 @@ export function ReadAloudButton({ messageId, text }: ReadAloudButtonProps) {
     }
     const result = isReady
       ? await resumeReadAloud(messageId)
-      : await startReadAloud(messageId, text, voicePrefs, voiceCaps, voiceScope);
+      : await startReadAloud(messageId, text, voiceScope);
     if (!result.ok && result.error) {
       showToast(result.error);
     }
-  }, [isActive, isReady, messageId, text, voicePrefs, voiceCaps, voiceScope]);
+  }, [isActive, isReady, messageId, text, voiceScope]);
 
   if (!canRender) return null;
 

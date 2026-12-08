@@ -29,7 +29,6 @@ from omnigent.server.dictation import (
     ENGINE_REMOTE,
     ENGINE_SHERPA,
     _selected_engine_name,
-    engine_availability,
     get_engine_availability_by_name,
 )
 
@@ -74,6 +73,7 @@ DEFAULT_OPENAI_BASE_URL = "https://api.openai.com"
 DEFAULT_ELEVENLABS_BASE_URL = "https://api.elevenlabs.io"
 
 DEFAULT_OPENAI_STT_MODELS = OPENAI_VOICE_TRANSCRIPTION.model_ids
+OPENAI_LIVE_TRANSCRIPTION_MODEL = "gpt-live-transcribe"
 DEFAULT_OPENAI_TTS_MODELS = OPENAI_VOICE_SYNTHESIS.model_ids
 DEFAULT_OPENAI_VOICES: tuple[tuple[str, str], ...] = (
     ("coral", "Coral"),
@@ -126,6 +126,11 @@ _SAFE_LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
 
 # Speech-safe text sanitization patterns.
 _FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+_QUOTE_PREFIX_RE = re.compile(r"^(?: {0,3}>[ \t]?)+")
+_CODE_SECRET_RE = re.compile(
+    r"""(?i)(?<![\w.-])[\w.-]*(?:token|api(?:[_-]|[ \t]+)?key|secret|password|credential)"""
+    r"""\b["']?\s*[:=]\s*(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)"""
+)
 _FORMATTED_LABEL_RE = re.compile(r"(\*\*|__)([\w .-]+)([:=]?)\1")
 _SPEECH_AUTHORIZATION_RE = re.compile(
     r"""(?i)\bauthorization\b["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]+)"""
@@ -147,8 +152,8 @@ _SECRET_TOKEN_RE = re.compile(
     r"|(?i:\bBearer\s+[A-Za-z0-9._~+/=-]{16,})"
     r")"
 )
-_MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)")
-_BARE_URL_RE = re.compile(r"https?://[^\s<>()\"']+")
+_MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\(([a-zA-Z][a-zA-Z0-9+.-]*://[^)\s]+)\)")
+_BARE_URL_RE = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s<>\"']+")
 _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 _HEADING_PREFIX_RE = re.compile(r"(^|\n)[ \t]*#{1,6}[ \t]+")
 _BLOCKQUOTE_PREFIX_RE = re.compile(r"(^|\n)[ \t]*>[ \t]?")
@@ -400,7 +405,19 @@ def effective_tts_speed(provider: str, speed: float) -> float:
     return round(max(minimum, min(maximum, speed)), 2)
 
 
-def _parse_role(raw: Any, *, profile_logging: bool | None) -> VoiceRoleSpec | None:
+def resolve_turn_detection(provider: str, model: str, requested: str | None) -> str:
+    if provider == PROVIDER_OPENAI and model == OPENAI_LIVE_TRANSCRIPTION_MODEL:
+        if requested is not None and requested != "manual":
+            raise ValueError("The selected OpenAI transcription model requires manual commits.")
+        return "manual"
+    if requested is not None and requested not in VALID_TURN_DETECTION_MODES:
+        raise ValueError("Unsupported voice turn detection setting.")
+    return requested or "server_vad"
+
+
+def _parse_role(
+    raw: Any, *, profile_logging: bool | None, openai_stt_model: str | None = None
+) -> VoiceRoleSpec | None:
     if not isinstance(raw, Mapping):
         return None
     provider = str(raw.get("provider", "")).strip().lower()
@@ -432,6 +449,14 @@ def _parse_role(raw: Any, *, profile_logging: bool | None) -> VoiceRoleSpec | No
         if isinstance(turn_raw, str) and turn_raw.strip().lower() in VALID_TURN_DETECTION_MODES
         else None
     )
+    role_logging = _enabled(raw["enable_logging"]) if "enable_logging" in raw else None
+    if provider == PROVIDER_OPENAI:
+        if profile_logging is False or role_logging is False:
+            raise ValueError("OpenAI voice does not support the enable_logging setting.")
+        if openai_stt_model is not None:
+            turn_detection = resolve_turn_detection(
+                provider, model or openai_stt_model, turn_detection
+            )
     return VoiceRoleSpec(
         provider=provider,
         model=model,
@@ -440,9 +465,9 @@ def _parse_role(raw: Any, *, profile_logging: bool | None) -> VoiceRoleSpec | No
         keyterms=keyterms,
         speed=speed,
         turn_detection=turn_detection,
-        enable_logging=_enabled(raw["enable_logging"])
-        if "enable_logging" in raw
-        else profile_logging,
+        enable_logging=(role_logging if role_logging is not None else profile_logging)
+        if provider == PROVIDER_ELEVENLABS
+        else None,
     )
 
 
@@ -515,9 +540,10 @@ def _parse_cloud_provider(
         else 15.0
     )
 
+    logging_policy = _enabled(cfg["enable_logging"]) if "enable_logging" in cfg else None
     return CloudProviderConfig(
         provider_id=provider_id,
-        enabled=enabled,
+        enabled=enabled and not (provider_id == PROVIDER_OPENAI and logging_policy is False),
         api_key_ref=api_key_ref,
         env_vars=env_vars,
         base_url=default_base_url,
@@ -528,7 +554,7 @@ def _parse_cloud_provider(
         voices=voices,
         default_voice=default_voice,
         timeout_s=min(timeout_s, 60.0),
-        enable_logging=_enabled(cfg["enable_logging"]) if "enable_logging" in cfg else None,
+        enable_logging=logging_policy if provider_id == PROVIDER_ELEVENLABS else None,
     )
 
 
@@ -592,15 +618,19 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
                 if "enable_logging" in raw_profile
                 else None
             )
-            profiles[pid] = VoiceProfileSpec(
-                id=pid,
-                label=label,
-                transcription=_parse_role(
-                    raw_profile.get("transcription"), profile_logging=profile_logging
-                ),
-                synthesis=_parse_role(
+            try:
+                transcription = _parse_role(
+                    raw_profile.get("transcription"),
+                    profile_logging=profile_logging,
+                    openai_stt_model=openai_cfg.default_stt_model,
+                )
+                synthesis = _parse_role(
                     raw_profile.get("synthesis"), profile_logging=profile_logging
-                ),
+                )
+            except ValueError:
+                continue
+            profiles[pid] = VoiceProfileSpec(
+                id=pid, label=label, transcription=transcription, synthesis=synthesis
             )
 
     if DEFAULT_VOICE_PROFILE not in profiles:
@@ -868,14 +898,12 @@ def voice_capabilities(
                 ):
                     provider.update(available=False, unavailable_reason=REASON_CLOUD_DISABLED)
 
-    default_dictation_available, _ = engine_availability()
     return {
         "enabled": cfg.enabled,
         "allow_cloud": cfg.allow_cloud,
         "custom_cloud_allowed": custom_allowed,
         "default_profile": cfg.default_profile,
         "default_dictation_engine": selected_engine,
-        "default_dictation_available": default_dictation_available,
         "profiles": [profile.to_dict() for profile in cfg.profiles.values()],
         "transcription_providers": transcription_providers,
         "synthesis_providers": synthesis_providers,
@@ -1044,15 +1072,27 @@ def _omit_markdown_blocks(text: str) -> str:
     out: list[str] = []
     idx = 0
     fence = ""
+    fence_depth = 0
     while idx < len(lines):
-        marker = _FENCE_RE.match(lines[idx])
+        line = lines[idx]
+        prefix = _QUOTE_PREFIX_RE.match(line)
+        depth = prefix[0].count(">") if prefix else 0
+        marker = _FENCE_RE.match(line[prefix.end() :] if prefix else line)
+        if depth < fence_depth:
+            fence = ""
         if fence:
-            if marker and marker[1].startswith(fence) and not marker[2].strip():
+            if (
+                depth == fence_depth
+                and marker
+                and marker[1].startswith(fence)
+                and not marker[2].strip()
+            ):
                 fence = ""
             idx += 1
             continue
         if marker:
             fence = marker[1]
+            fence_depth = depth
             out.append("Code block omitted.")
             idx += 1
             continue
@@ -1075,12 +1115,13 @@ def sanitize_text_for_speech(text: str) -> str:
     cleaned = _PRIVATE_KEY_RE.sub("Redacted private key.", text)
     cleaned = _omit_markdown_blocks(cleaned)
     cleaned = _FORMATTED_LABEL_RE.sub(r"\2\3", cleaned)
+    cleaned = _CODE_SECRET_RE.sub("redacted secret", cleaned)
     cleaned = _SPEECH_AUTHORIZATION_RE.sub("redacted secret", cleaned)
+    cleaned = _MARKDOWN_LINK_RE.sub(r"\1", cleaned)
+    cleaned = _BARE_URL_RE.sub("link", cleaned)
     cleaned = _SECRET_TOKEN_RE.sub("redacted secret", cleaned)
     cleaned = redact_log_text(cleaned).replace("[REDACTED]", "redacted secret")
     cleaned = _INDENTED_CODE_RE.sub("Code block omitted.\n", cleaned)
-    cleaned = _MARKDOWN_LINK_RE.sub(r"\1", cleaned)
-    cleaned = _BARE_URL_RE.sub("link", cleaned)
     cleaned = _INLINE_CODE_RE.sub(
         lambda m: (
             m.group(1) if len(m.group(1)) <= 48 and "/" not in m.group(1) else "code snippet"

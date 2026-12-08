@@ -28,6 +28,7 @@ import anyio
 import httpx
 
 from omnigent.server.voice import (
+    DEFAULT_OPENAI_VOICES,
     DEFAULT_TTS_SPEED,
     MAX_TTS_INPUT_CHARS,
     MAX_TTS_SPEECH_CHARS,
@@ -229,7 +230,9 @@ class OpenAITTSEngine:
                                 "audio": {
                                     "output": {
                                         "format": {"type": "audio/pcm", "rate": OPENAI_PCM_RATE},
-                                        "voice": voice,
+                                        "voice": voice
+                                        if any(voice == name for name, _ in DEFAULT_OPENAI_VOICES)
+                                        else {"id": voice},
                                         "speed": effective_tts_speed(
                                             self.provider_id, request.speed
                                         ),
