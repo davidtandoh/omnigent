@@ -860,3 +860,14 @@ async def test_live_progress_breadcrumbs_hangup_benign_cancel_and_policy_revocat
     await stream.aclose()
     await manager.close_session(session.voice_session_id, actor_user_id="alice")
     assert any(u.endswith("/v1/realtime/calls/rtc_hangup_1/hangup") for u in posted_urls)
+
+
+def test_live_session_instructions_allow_delegating_merge_replies() -> None:
+    """Instructions must allow submit_user_turn for merge/PR replies while gating approvals."""
+    from omnigent.server.voice_live import build_live_session_instructions
+
+    prompt = build_live_session_instructions("sess_42")
+    assert "sess_42" in prompt
+    assert "Always call submit_user_turn" in prompt
+    assert "pending_approvals" in prompt
+    assert "Never invent UI tabs" in prompt
