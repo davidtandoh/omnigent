@@ -332,6 +332,42 @@ def test_voice_tts_route_streams_sanitized_audio_and_enforces_auth(
             assert exc.value.code == ErrorCode.UNAUTHORIZED
 
 
+@pytest.mark.parametrize("operation", ["dictation", "read-aloud"])
+@pytest.mark.parametrize("close_on", ["send", "recv"])
+async def test_openai_invalid_key_close_reports_credential_guidance(
+    monkeypatch: pytest.MonkeyPatch, operation: str, close_on: str
+) -> None:
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+
+    from omnigent.server.voice_stt import OpenAIRealtimeSTTEngine
+    from tests.server.test_voice_stt import _ScriptedFakeWs
+
+    monkeypatch.setenv(OPENAI_API_KEY_ENV, "invalid-example-key")
+    config = load_voice_config().openai
+    assert config is not None
+    rejection = ConnectionClosedError(Close(3000, "invalid_request_error.invalid_api_key"), None)
+
+    def reject_send(ws: _ScriptedFakeWs, message: dict[str, Any]) -> None:
+        raise rejection
+
+    socket = _ScriptedFakeWs(on_send=reject_send if close_on == "send" else None)
+    if close_on == "recv":
+        socket.push_error(rejection)
+
+    async def connect(url: str, headers: dict[str, str], timeout: float) -> _ScriptedFakeWs:
+        return socket
+
+    with pytest.raises(VoiceProviderError, match="Check the server API key") as error:
+        if operation == "dictation":
+            engine = OpenAIRealtimeSTTEngine(config, ws_connector=connect)
+            await engine.create_async_stream().start()
+        else:
+            await OpenAITTSEngine(config, ws_connector=connect).synthesize(SynthesisRequest("Hi"))
+    assert error.value.code == "auth_failed"
+    assert socket.closed
+
+
 @pytest.mark.parametrize(
     "voice,wire_voice", [("coral", "coral"), ("voice_example", {"id": "voice_example"})]
 )

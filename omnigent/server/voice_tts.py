@@ -26,6 +26,7 @@ from urllib.parse import urlencode
 
 import anyio
 import httpx
+from websockets.exceptions import ConnectionClosed
 
 from omnigent.server.voice import (
     DEFAULT_OPENAI_VOICES,
@@ -49,6 +50,7 @@ from omnigent.server.voice_stt import (
     WsConnector,
     classify_provider_error,
     default_ws_connect,
+    openai_realtime_close_error,
 )
 
 _TTS_READ_TIMEOUT_S = 45.0
@@ -268,6 +270,8 @@ class OpenAITTSEngine:
                 first = await anext(chunks)
         except BaseException as exc:
             await close()
+            if isinstance(exc, ConnectionClosed):
+                raise openai_realtime_close_error(exc) from None
             if isinstance(exc, TimeoutError):
                 raise VoiceProviderError("timeout", "OpenAI speech timed out.") from None
             if isinstance(exc, (asyncio.CancelledError, VoiceProviderError)):

@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import urlencode
 
+from websockets.exceptions import ConnectionClosed
+
 from omnigent.server.dictation import SAMPLE_RATE
 from omnigent.server.voice import (
     OPENAI_LIVE_TRANSCRIPTION_MODEL,
@@ -264,6 +266,13 @@ def classify_provider_error(
             f"{label} voice service is temporarily unavailable.",
         )
     return ("provider_error", f"{label} voice request failed.")
+
+
+def openai_realtime_close_error(exc: ConnectionClosed) -> VoiceProviderError:
+    """OpenAI can report a startup error code in the peer's close frame."""
+    reason = exc.rcvd.reason if exc.rcvd is not None else None
+    code, message = classify_provider_error(provider=PROVIDER_OPENAI, vendor_code=reason)
+    return VoiceProviderError(code, message)
 
 
 # Type alias for injectable WebSocket connector used by production and tests.
@@ -539,8 +548,10 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
                         vendor_type=str(err_obj.get("type", "")),
                     )
                     raise VoiceProviderError(code, msg)
-        except BaseException:
+        except BaseException as exc:
             await self.close()
+            if isinstance(exc, ConnectionClosed):
+                raise openai_realtime_close_error(exc) from None
             raise
 
         self._started = True
