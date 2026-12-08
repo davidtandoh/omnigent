@@ -35,6 +35,8 @@ from typing import Any
 from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
+from sqlalchemy.exc import SQLAlchemyError
+from websockets.exceptions import ConnectionClosed
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.errors import ErrorCode, OmnigentError
@@ -366,6 +368,7 @@ class VoiceLiveManager:
         self._http_client_factory = http_client_factory or _default_http_client
         self._ws_connector = ws_connector or default_ws_connect
         self._sessions: dict[str, VoiceLiveSession] = {}
+        self._teardown_tasks: set[asyncio.Task[None]] = set()
         self._lock = asyncio.Lock()
 
     async def _teardown_session(self, session: VoiceLiveSession) -> None:
@@ -477,7 +480,9 @@ class VoiceLiveManager:
     def _expire_session(self, voice_session_id: str) -> None:
         session = self._sessions.pop(voice_session_id, None)
         if session is not None:
-            asyncio.create_task(self._teardown_session(session))
+            task = asyncio.create_task(self._teardown_session(session))
+            self._teardown_tasks.add(task)
+            task.add_done_callback(self._teardown_tasks.discard)
 
     async def get_session(
         self,
@@ -664,9 +669,7 @@ class VoiceLiveManager:
                     continue
                 async with asyncio.timeout(session.expires_at - time.monotonic()):
                     await self.handle_sideband_event(session, event, spawn_tools=True)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
+        except (ConnectionClosed, OSError):
             _logger.info("Realtime sideband disconnected for %s", session.voice_session_id)
         finally:
             if session.sideband_ws is ws:
@@ -911,8 +914,14 @@ class VoiceLiveManager:
                 if receipt.response_id and receipt.status == "completed" and self._read_status:
                     response_status = await self._read_status(session.target_session_id, receipt)
                     summary = response_status.get("latest_summary")
-            except Exception:
-                return {"ok": False, "error": "forbidden", "message": "Access denied."}
+            except VoiceProviderError as exc:
+                return {"ok": False, "error": exc.code, "message": exc.safe_message}
+            except (OmnigentError, SQLAlchemyError):
+                return {
+                    "ok": False,
+                    "error": "status_unavailable",
+                    "message": "Could not read turn status.",
+                }
             turn_status = receipt.turn_status
             if (
                 turn_status == "unknown"
@@ -1171,7 +1180,7 @@ class VoiceLiveManager:
             receipt.status = "accepted"
             receipt.summary = "Dispatched to the coding session."
         item_id = ack.get("item_id") or ack.get("pending_id")
-        receipt.session_item_id = str(item_id) if isinstance(item_id, str) else None
+        receipt.session_item_id = item_id if isinstance(item_id, str) else None
         receipt.updated_at = time.time()
         session.publish_event("delegation_receipt_updated", {"receipt": receipt.to_dict()})
         return {
