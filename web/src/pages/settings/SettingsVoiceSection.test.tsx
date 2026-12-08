@@ -390,4 +390,60 @@ describe("SettingsVoiceSection", () => {
       );
     });
   });
+
+  it("saves optional live voice style instructions on blur", async () => {
+    const savedPatches: Record<string, unknown>[] = [];
+    const capsWithLive = {
+      ...mocks.serverInfo.voice,
+      custom_cloud_allowed: true,
+      conversation_providers: [
+        {
+          id: "openai-live",
+          label: "OpenAI Realtime (WebRTC + Sideband)",
+          available: true,
+          unavailable_reason: null,
+          external_data: true,
+          data_destination: "OpenAI Realtime WebRTC + server sideband",
+          models: ["gpt-realtime"],
+          default_model: "gpt-realtime",
+          voices: [{ id: "coral", label: "Coral" }],
+          default_voice: "coral",
+          supports_language: false,
+          supports_keyterms: false,
+          supports_streaming: true,
+        },
+      ],
+    };
+
+    mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/v1/voice/capabilities") {
+        return { ok: true, json: async () => capsWithLive };
+      }
+      if (path === "/v1/settings/voice" && init?.method === "PUT") {
+        const patch = JSON.parse(String(init.body)) as Record<string, unknown>;
+        savedPatches.push(patch);
+        return { ok: true, json: async () => ({ ...DEFAULT_VOICE_PREFERENCES, ...patch }) };
+      }
+      if (path === "/v1/settings/voice") {
+        return { ok: true, json: async () => DEFAULT_VOICE_PREFERENCES };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/settings/voice"]}>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+
+    const input = await screen.findByTestId("voice-conversation-instructions-input");
+    fireEvent.change(input, { target: { value: "  Keep updates to one sentence.  " } });
+    fireEvent.blur(input);
+
+    await waitFor(() => {
+      expect(savedPatches).toContainEqual({
+        conversation_instructions: "Keep updates to one sentence.",
+      });
+    });
+  });
 });

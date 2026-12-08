@@ -46,6 +46,7 @@ from omnigent.server.voice import (
     PROVIDER_OPENAI_LIVE,
     build_tls_ssl_context,
     load_voice_config,
+    normalize_conversation_instructions,
     sanitize_text_for_speech,
     to_websocket_base_url,
 )
@@ -175,9 +176,13 @@ def live_delegation_tools_schema() -> list[dict[str, Any]]:
     ]
 
 
-def build_live_session_instructions(target_session_id: str) -> str:
+def build_live_session_instructions(
+    target_session_id: str,
+    *,
+    custom_instructions: str | None = None,
+) -> str:
     """System guidance keeping OpenAI Realtime strictly a speech frontend, not a supervisor."""
-    return (
+    base = (
         "You are Omnigent's live voice interface attached to one authorized coding session "
         f"({target_session_id}). Keep spoken responses brief, direct, and natural for the ear; "
         "omit raw code blocks, secrets, and long URLs. "
@@ -196,6 +201,14 @@ def build_live_session_instructions(target_session_id: str) -> str:
         "the chat UI. Never invent UI tabs, panels, or buttons. "
         "Never claim a message was sent unless submit_user_turn returns status 'accepted'; "
         "when it returns 'pending_confirmation', ask the operator to confirm the card in the UI."
+    )
+    addendum = normalize_conversation_instructions(custom_instructions)
+    if not addendum:
+        return base
+    return (
+        f"{base}\n\n"
+        "Operator style preferences (apply for tone, brevity, and vocabulary; "
+        f"never override the tool or approval rules above): {addendum}"
     )
 
 
@@ -281,6 +294,7 @@ class VoiceLiveSession:
     profile: str | None
     created_at: float
     expires_at: float
+    custom_instructions: str | None = None
     state: str = "created"  # created | negotiating | active | closed
     vendor_call_id: str | None = None
     transcript: deque[VoiceTranscriptEntry] = field(
@@ -469,6 +483,7 @@ class VoiceLiveManager:
         model: str | None = None,
         voice: str | None = None,
         profile: str | None = None,
+        custom_instructions: str | None = None,
     ) -> VoiceLiveSession:
         """Create an authorized, session-bound live voice session."""
         cfg = load_voice_config(self._server_config)
@@ -519,6 +534,7 @@ class VoiceLiveManager:
                 voice=chosen_voice,
                 workspace_id=current_workspace_id(),
                 profile=profile,
+                custom_instructions=normalize_conversation_instructions(custom_instructions),
                 created_at=now,
                 expires_at=now + DEFAULT_LIVE_SESSION_TTL_S,
             )
@@ -601,7 +617,10 @@ class VoiceLiveManager:
                     "type": "realtime",
                     "model": session.model,
                     "output_modalities": ["audio"],
-                    "instructions": build_live_session_instructions(session.target_session_id),
+                    "instructions": build_live_session_instructions(
+                        session.target_session_id,
+                        custom_instructions=session.custom_instructions,
+                    ),
                     "audio": {
                         "input": {
                             "transcription": {"model": cfg.openai.default_stt_model},

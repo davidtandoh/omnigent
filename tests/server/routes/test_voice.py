@@ -951,3 +951,37 @@ def test_explicit_fake_requires_the_configured_fake_engine(
     app.include_router(create_dictation_router(engine_provider=FakeDictationEngine))
     with TestClient(app) as tc, tc.websocket_connect("/dictation/stream?provider=fake") as ws:
         assert ws.receive_json()["type"] == "error"
+
+
+def test_voice_settings_round_trip_conversation_instructions(
+    voice_store: UserSettingsStore,
+) -> None:
+    app = FastAPI()
+    app.include_router(
+        create_voice_router(
+            auth_provider=_FixedUserAuthProvider("alice"),
+            user_settings_store=voice_store,
+        ),
+        prefix="/v1",
+    )
+    with TestClient(app) as tc:
+        saved = tc.put(
+            "/v1/settings/voice",
+            json={"conversation_instructions": "  Be concise.\x00 Use British English.  "},
+        )
+        assert saved.status_code == 200
+        assert saved.json()["conversation_instructions"] == "Be concise. Use British English."
+
+        fetched = tc.get("/v1/settings/voice")
+        assert fetched.status_code == 200
+        assert fetched.json()["conversation_instructions"] == "Be concise. Use British English."
+
+        too_long = tc.put(
+            "/v1/settings/voice",
+            json={"conversation_instructions": "a" * 501},
+        )
+        assert too_long.status_code == 422
+
+        cleared = tc.put("/v1/settings/voice", json={"conversation_instructions": "   "})
+        assert cleared.status_code == 200
+        assert cleared.json()["conversation_instructions"] is None

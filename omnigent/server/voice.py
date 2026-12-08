@@ -118,6 +118,7 @@ DEFAULT_ELEVENLABS_VOICES: tuple[tuple[str, str], ...] = (
 DEFAULT_VOICE_PROFILE = "local"
 
 MAX_KEYTERMS = 50
+MAX_CONVERSATION_INSTRUCTIONS_CHARS = 500
 MAX_KEYTERM_CHARS = 64
 MAX_LANGUAGE_CHARS = 24
 MAX_TTS_INPUT_CHARS = 12_000
@@ -1070,9 +1071,20 @@ def default_voice_settings(config: VoiceServerConfig | None = None) -> dict[str,
         "conversation_profile": profile_id if profile and profile.conversation else "custom",
         "conversation_model": None,
         "conversation_voice": None,
+        "conversation_instructions": None,
         "conversation_turn_mode": "manual",
         "cloud_opt_in": False,
     }
+
+
+def normalize_conversation_instructions(raw: Any) -> str | None:
+    """Normalize an optional bounded live-voice style addendum."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+", "", raw).strip()
+    if not cleaned:
+        return None
+    return cleaned[:MAX_CONVERSATION_INSTRUCTIONS_CHARS]
 
 
 def normalize_voice_settings(raw: Any) -> dict[str, Any]:
@@ -1189,6 +1201,10 @@ def normalize_voice_settings(raw: Any) -> dict[str, Any]:
         else None
     )
 
+    conversation_instructions = normalize_conversation_instructions(
+        raw.get("conversation_instructions")
+    )
+
     conv_turn_raw = raw.get("conversation_turn_mode", "manual")
     conversation_turn_mode = (
         conv_turn_raw.strip().lower()
@@ -1213,6 +1229,7 @@ def normalize_voice_settings(raw: Any) -> dict[str, Any]:
         "conversation_profile": conversation_profile,
         "conversation_model": conversation_model,
         "conversation_voice": conversation_voice,
+        "conversation_instructions": conversation_instructions,
         "conversation_turn_mode": conversation_turn_mode,
         "cloud_opt_in": cloud_opt_in,
     }

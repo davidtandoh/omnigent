@@ -102,6 +102,15 @@ export const VOICE_CONVERSATION_VOICE_ENTRY = settingsEntry({
   keywords: ["conversation", "live", "voice", "coral", "realtime"],
 });
 
+export const VOICE_CONVERSATION_INSTRUCTIONS_ENTRY = settingsEntry({
+  id: "voice-conversation-instructions",
+  section: "voice",
+  label: "Live voice style instructions",
+  description:
+    "Optional tone, brevity, or vocabulary preferences appended after Omnigent’s core voice and approval rules (max 500 characters).",
+  keywords: ["conversation", "live", "prompt", "instructions", "style", "persona", "tone"],
+});
+
 export const VOICE_CONVERSATION_TURN_MODE_ENTRY = settingsEntry({
   id: "voice-conversation-turn-mode",
   section: "voice",
@@ -132,6 +141,7 @@ export const VOICE_SETTINGS = [
   VOICE_CONVERSATION_MODE_ENTRY,
   VOICE_CONVERSATION_MODEL_ENTRY,
   VOICE_CONVERSATION_VOICE_ENTRY,
+  VOICE_CONVERSATION_INSTRUCTIONS_ENTRY,
   VOICE_CONVERSATION_TURN_MODE_ENTRY,
   VOICE_CONVERSATION_PROFILE_ENTRY,
 ] as const;

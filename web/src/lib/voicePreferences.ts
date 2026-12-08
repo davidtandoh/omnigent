@@ -27,6 +27,29 @@ import { apiErrorFromResponse } from "./sessionsApi";
 export type VoiceConversationMode = "cascaded" | "live";
 export type VoiceConversationTurnMode = "manual" | "silence";
 
+export const MAX_CONVERSATION_INSTRUCTIONS_CHARS = 500;
+
+export function normalizeConversationInstructions(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  let cleaned = "";
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (
+      (code >= 0x00 && code <= 0x08) ||
+      code === 0x0b ||
+      code === 0x0c ||
+      (code >= 0x0e && code <= 0x1f) ||
+      code === 0x7f
+    ) {
+      continue;
+    }
+    cleaned += raw[i];
+  }
+  const trimmed = cleaned.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, MAX_CONVERSATION_INSTRUCTIONS_CHARS);
+}
+
 export interface VoicePreferences {
   stt_profile: string;
   tts_profile: string;
@@ -42,6 +65,7 @@ export interface VoicePreferences {
   conversation_profile: string;
   conversation_model: string | null;
   conversation_voice: string | null;
+  conversation_instructions: string | null;
   conversation_turn_mode: VoiceConversationTurnMode;
   cloud_opt_in: boolean;
 }
@@ -61,6 +85,7 @@ export const DEFAULT_VOICE_PREFERENCES: VoicePreferences = {
   conversation_profile: "custom",
   conversation_model: null,
   conversation_voice: null,
+  conversation_instructions: null,
   conversation_turn_mode: "manual",
   cloud_opt_in: false,
 };
@@ -132,6 +157,9 @@ export function normalizeVoicePreferences(raw: unknown): VoicePreferences {
     typeof obj.conversation_voice === "string" && obj.conversation_voice.trim()
       ? obj.conversation_voice.trim()
       : null;
+  const conversation_instructions = normalizeConversationInstructions(
+    obj.conversation_instructions,
+  );
   const conversation_turn_mode: VoiceConversationTurnMode =
     obj.conversation_turn_mode === "silence" ? "silence" : "manual";
   const cloud_opt_in = obj.cloud_opt_in === true;
@@ -157,6 +185,7 @@ export function normalizeVoicePreferences(raw: unknown): VoicePreferences {
     conversation_profile,
     conversation_model,
     conversation_voice,
+    conversation_instructions,
     conversation_turn_mode,
     cloud_opt_in,
   };
@@ -622,6 +651,7 @@ export interface EffectiveConversationSelection {
   provider: string;
   model: string | null;
   voice: string | null;
+  instructions: string | null;
   turnMode: VoiceConversationTurnMode;
   profile: string | null;
   isCloud: boolean;
@@ -661,6 +691,7 @@ export function resolveEffectiveConversation(
       profile: null,
       model: stt.model,
       voice: tts.voice,
+      instructions: null,
       turnMode: prefs.conversation_turn_mode,
       isCloud: stt.isCloud || tts.isCloud,
       blockedReason,
@@ -674,6 +705,7 @@ export function resolveEffectiveConversation(
   const role = caps?.profiles.find((entry) => entry.id === profile)?.conversation;
   const model = role ? role.model : prefs.conversation_model;
   const voice = role ? role.voice : prefs.conversation_voice;
+  const instructions = role || profile !== "custom" ? null : prefs.conversation_instructions;
   return {
     mode: "live",
     provider: "openai-live",
@@ -686,6 +718,7 @@ export function resolveEffectiveConversation(
       voice && (role || descriptor?.voices.some((entry) => entry.id === voice))
         ? voice
         : (descriptor?.default_voice ?? null),
+    instructions,
     turnMode: prefs.conversation_turn_mode,
     isCloud: true,
     blockedReason: selectionBlockedReason(

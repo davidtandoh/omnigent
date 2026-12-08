@@ -2835,6 +2835,18 @@
         "additionalProperties": false,
         "description": "Request payload for `POST /v1/voice/sessions`.",
         "properties": {
+          "instructions": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instructions"
+          },
           "model": {
             "anyOf": [
               {
@@ -17207,6 +17219,18 @@
             "default": false,
             "title": "Cloud Opt In",
             "type": "boolean"
+          },
+          "conversation_instructions": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conversation Instructions"
           },
           "conversation_mode": {
             "default": "cascaded",

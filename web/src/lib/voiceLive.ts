@@ -73,6 +73,7 @@ export interface StartVoiceLiveOptions {
   model?: string | null;
   voice?: string | null;
   profile?: string | null;
+  instructions?: string | null;
   audioElement?: HTMLAudioElement | null;
   onSession?: (client: VoiceLiveClient) => void;
   signal?: AbortSignal;
@@ -162,6 +163,7 @@ export class VoiceLiveClient {
           profile: options.profile,
           model: options.model,
           voice: options.voice,
+          ...(options.instructions ? { instructions: options.instructions } : {}),
         }),
       },
       routingKey,
