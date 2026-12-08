@@ -53,6 +53,10 @@ export interface VoiceConversationPanelProps {
   onSendTurn: (text: string, sessionId: string, stableId: string) => string | void;
   /** Explicitly interrupts the running coding agent (never triggered implicitly). */
   onInterruptAgent?: () => void;
+  /** Called right before the dock claims the microphone so composer dictation yields. */
+  onBeforeMicStart?: () => void;
+  /** Reports whether the voice dock currently owns the microphone. */
+  onMicActiveChange?: (active: boolean) => void;
   /** Closes the voice panel without killing any running coding work. */
   onClose: () => void;
 }
@@ -100,7 +104,12 @@ function createBrowserSpeechRecognition(): SpeechRecognitionLike | null {
 }
 
 const SILENCE_COMMIT_MS = 2_400;
-const LONG_TURN_NOTICE_S = 15;
+const MAX_BROWSER_STT_RESTARTS = 12;
+
+function isDirectShellCommandInput(text: string): boolean {
+  const trimmed = text.trimStart();
+  return trimmed.startsWith("!") && trimmed.slice(1).trim().length > 0;
+}
 
 /**
  * Session-scoped Voice Conversation dock supporting:
@@ -119,6 +128,8 @@ export function VoiceConversationPanel({
   sendDisabled = false,
   onSendTurn,
   onInterruptAgent,
+  onBeforeMicStart,
+  onMicActiveChange,
   onClose,
 }: VoiceConversationPanelProps) {
   const serverInfo = useServerInfo();
@@ -156,6 +167,7 @@ export function VoiceConversationPanel({
       ? s.activeResponse
       : null,
   );
+  const blocksLength = useChatStore((s) => (submittedId ? s.blocks.length : 0));
   const running = voiceResponse?.state === "streaming" && isAgentRunning;
   const takeRef = useRef<DictationTake | null>(null);
   const generation = useRef(0);
@@ -186,12 +198,14 @@ export function VoiceConversationPanel({
   // Live (OpenAI Realtime WebRTC + sideband) state
   const [liveState, setLiveState] = useState<"idle" | "connecting" | "active" | "error">("idle");
   const [liveMuted, setLiveMuted] = useState(false);
+  const [liveAudioBlocked, setLiveAudioBlocked] = useState(false);
   const [sidebandConnected, setSidebandConnected] = useState(false);
   const [liveCaptions, setLiveCaptions] = useState<VoiceLiveTranscriptEntry[]>([]);
   const [receipts, setReceipts] = useState<VoiceDelegationReceipt[]>([]);
   const [receiptBusyId, setReceiptBusyId] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const liveClientRef = useRef<VoiceLiveClient | null>(null);
+  const liveAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const clearSilenceTimer = useCallback(() => {
     if (silenceTimerRef.current !== null) {
@@ -250,6 +264,10 @@ export function VoiceConversationPanel({
         .join(" ")
         .trim();
       if (!text) return;
+      if (isDirectShellCommandInput(text)) {
+        setErrorMessage("Direct shell input is unavailable through voice.");
+        return;
+      }
       const id = current.onSendTurn(text, target, randomUUID().replace(/-/g, ""));
       if (!id) return;
       setDraftFinals("");
@@ -275,6 +293,7 @@ export function VoiceConversationPanel({
       setErrorMessage(effectiveStt.blockedReason);
       return;
     }
+    onBeforeMicStart?.();
     stopReadAloud();
     clearSilenceTimer();
     const version = ++generation.current;
@@ -330,13 +349,26 @@ export function VoiceConversationPanel({
       rec.interimResults = true;
       if (effectiveStt.language) rec.lang = effectiveStt.language;
       let stopped: (() => void) | undefined;
+      let manualStop = false;
+      let emptyRestarts = 0;
       take.stop = () =>
         new Promise<void>((resolve) => {
+          manualStop = true;
           stopped = resolve;
-          rec.stop();
+          try {
+            rec.stop();
+          } catch {
+            finish();
+            resolve();
+          }
         });
       take.cancel = () => {
-        rec.abort();
+        manualStop = true;
+        try {
+          rec.abort();
+        } catch {
+          // Already stopped.
+        }
         stopped?.();
       };
       rec.onspeechstart = () => {
@@ -344,6 +376,7 @@ export function VoiceConversationPanel({
       };
       rec.onresult = (event) => {
         if (takeRef.current !== take) return;
+        emptyRestarts = 0;
         let interim = "";
         for (let i = event.resultIndex; i < event.results.length; i++) {
           const result = event.results[i];
@@ -353,14 +386,28 @@ export function VoiceConversationPanel({
         if (interim) onPartial(interim);
       };
       rec.onerror = (event) => {
+        // Safari fires "no-speech" right before onend during a natural pause; let onend restart.
+        if (event.error === "no-speech" && !manualStop && takeRef.current === take) return;
+        manualStop = true;
         failed(`Browser speech recognition failed (${event.error ?? "unknown"}).`);
         stopped?.();
       };
       rec.onend = () => {
-        if (takeRef.current === take) {
-          appendFinal(draftInterimRef.current);
-          finish();
+        if (takeRef.current !== take) {
+          stopped?.();
+          return;
         }
+        if (draftInterimRef.current) appendFinal(draftInterimRef.current);
+        if (!manualStop && !take.stopping && emptyRestarts < MAX_BROWSER_STT_RESTARTS) {
+          emptyRestarts += 1;
+          try {
+            rec.start();
+            return;
+          } catch {
+            // Fall through to clean stop if browser rejects restart.
+          }
+        }
+        finish();
         stopped?.();
       };
       try {
@@ -405,6 +452,7 @@ export function VoiceConversationPanel({
     clearSilenceTimer,
     effectiveStt,
     inputReady,
+    onBeforeMicStart,
     scheduleSilenceCommit,
     serverDictationAvailable,
     setDraftInterim,
@@ -423,16 +471,17 @@ export function VoiceConversationPanel({
 
   useEffect(() => {
     if (mode !== "cascaded" || !voiceResponse || voiceResponse.state === "streaming") return;
-    setSubmittedId(null);
     const state = useChatStore.getState();
     const id = voiceResponse.responseId;
     if (
       state.conversationId !== sessionId ||
-      !id ||
       voiceResponse.state !== "completed" ||
-      state.interruptedResponseIds.includes(id)
-    )
+      (id && state.interruptedResponseIds.includes(id))
+    ) {
+      setSubmittedId(null);
       return;
+    }
+    if (!id) return;
     const bubbles = buildBubbles(
       state.blocks,
       state.activeResponse,
@@ -444,12 +493,13 @@ export function VoiceConversationPanel({
       if (bubble.kind !== "assistant" || bubble.responseId !== id) continue;
       const text = collectBubbleMarkdown(bubble.items);
       if (!text) continue;
+      setSubmittedId(null);
       void startReadAloud(`${sessionId}:${bubble.stableId}`, text, voiceScope).then((result) => {
         if (result.error) setErrorMessage(result.error);
       });
-      break;
+      return;
     }
-  }, [voiceResponse, mode, sessionId, voiceScope]);
+  }, [voiceResponse, blocksLength, mode, sessionId, voiceScope]);
 
   // Start / stop OpenAI Realtime WebRTC + sideband connection.
   const stopLiveConnection = useCallback(async () => {
@@ -461,18 +511,21 @@ export function VoiceConversationPanel({
     }
     setLiveState("idle");
     setLiveMuted(false);
+    setLiveAudioBlocked(false);
     setSidebandConnected(false);
   }, [abortPendingConnect]);
 
   const startLiveConnection = useCallback(async () => {
     if (!inputReady || liveState === "active" || connectAbortRef.current) return;
     setErrorMessage(null);
+    setLiveAudioBlocked(false);
     const liveSelection = resolveEffectiveConversation(voicePrefs, voiceCaps, "live");
     if (liveSelection.blockedReason) {
       setErrorMessage(liveSelection.blockedReason);
       showToast(liveSelection.blockedReason);
       return;
     }
+    onBeforeMicStart?.();
     stopReadAloud();
     setLiveState("connecting");
     const controller = new AbortController();
@@ -483,6 +536,7 @@ export function VoiceConversationPanel({
         model: liveSelection.model,
         voice: liveSelection.voice,
         profile: liveSelection.profile,
+        audioElement: liveAudioRef.current,
         onSession: (client) => {
           liveClientRef.current = client;
         },
@@ -523,7 +577,11 @@ export function VoiceConversationPanel({
             if (st.state === "disconnected" || st.state === "unavailable") {
               setLiveState("idle");
               setLiveMuted(false);
+              setLiveAudioBlocked(false);
             }
+          },
+          onAudioBlocked: (blocked) => {
+            setLiveAudioBlocked(blocked);
           },
           onError: (msg) => {
             setErrorMessage(msg);
@@ -554,7 +612,7 @@ export function VoiceConversationPanel({
         connectAbortRef.current = null;
       }
     }
-  }, [inputReady, liveState, sessionId, voiceCaps, voicePrefs]);
+  }, [inputReady, liveState, onBeforeMicStart, sessionId, voiceCaps, voicePrefs]);
 
   const handleConfirmReceipt = useCallback(async (receiptId: string) => {
     const client = liveClientRef.current;
@@ -628,6 +686,22 @@ export function VoiceConversationPanel({
     [abortPendingConnect, cancelTake, clearSilenceTimer, mode, stopLiveConnection],
   );
 
+  const micActive =
+    cascadedListening ||
+    cascadedConnecting ||
+    liveState === "connecting" ||
+    (liveState === "active" && !liveMuted);
+
+  useEffect(() => {
+    onMicActiveChange?.(micActive);
+  }, [micActive, onMicActiveChange]);
+
+  useEffect(() => {
+    return () => {
+      onMicActiveChange?.(false);
+    };
+  }, [onMicActiveChange]);
+
   const combinedDraft = [draftFinals, draftInterim].filter(Boolean).join(" ").trim();
   const isPlayingTts = readAloud.phase !== "idle";
   const pendingReceipts = receipts.filter((r) => r.status === "pending_confirmation");
@@ -635,17 +709,15 @@ export function VoiceConversationPanel({
   return (
     <div
       data-testid="voice-conversation-panel"
-      className="mb-2 rounded-xl border border-border bg-card/95 p-3 shadow-sm"
+      className="mb-1.5 rounded-xl border border-border/80 bg-card/95 px-2.5 py-2 shadow-xs"
     >
-      {/* Header: mode switch + target session + privacy notice + End conversation */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground">
-            <AudioLinesIcon className="size-3.5 text-primary" />
-            Voice conversation
-          </span>
+      <audio ref={liveAudioRef} autoPlay playsInline aria-hidden="true" className="sr-only" />
+
+      {/* Compact single-row control bar */}
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <div
-            className="inline-flex rounded-md border border-border bg-muted/40 p-0.5 text-xs"
+            className="inline-flex items-center rounded-md border border-border bg-muted/40 p-0.5 text-[11px]"
             role="tablist"
             aria-label="Voice conversation mode"
           >
@@ -677,12 +749,205 @@ export function VoiceConversationPanel({
                   : "text-muted-foreground hover:text-foreground",
               )}
             >
-              Live (OpenAI Realtime)
+              Live
             </button>
           </div>
-          <span className="text-xs text-muted-foreground">
-            Target: <strong className="font-medium text-foreground">{sessionLabel}</strong>
-          </span>
+
+          {mode === "cascaded" && (
+            <div className="flex flex-wrap items-center gap-1.5" data-testid="voice-cascaded-body">
+              <Button
+                type="button"
+                size="sm"
+                variant={cascadedListening ? "secondary" : "default"}
+                disabled={cascadedConnecting || !inputReady}
+                onClick={() =>
+                  cascadedListening ? void stopCascadedMic() : void startCascadedMic()
+                }
+                data-testid="voice-cascaded-mic-toggle"
+                className="h-7 px-2.5 text-xs"
+              >
+                {cascadedConnecting ? (
+                  <Loader2Icon className="mr-1 size-3 animate-spin" />
+                ) : cascadedListening ? (
+                  <MicOffIcon className="mr-1 size-3" />
+                ) : (
+                  <MicIcon className="mr-1 size-3" />
+                )}
+                {cascadedListening ? "Stop" : "Speak"}
+              </Button>
+
+              {(combinedDraft || cascadedListening) && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={!combinedDraft || sendDisabled || cascadedConnecting}
+                  onClick={() => void sendCascadedTurn()}
+                  data-testid="voice-cascaded-send"
+                  className="h-7 px-2.5 text-xs"
+                >
+                  <SendIcon className="mr-1 size-3" />
+                  Send
+                </Button>
+              )}
+
+              {combinedDraft && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => {
+                    clearSilenceTimer();
+                    setDraftFinals("");
+                    setDraftInterim("");
+                  }}
+                  data-testid="voice-cascaded-clear"
+                  className="h-7 px-2 text-xs text-muted-foreground"
+                >
+                  <Trash2Icon className="size-3" />
+                  <span className="sr-only">Clear</span>
+                </Button>
+              )}
+
+              {readAloud.phase === "ready" && readAloud.activeId && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    if (readAloud.activeId)
+                      void resumeReadAloud(readAloud.activeId).then((result) => {
+                        if (result.error) setErrorMessage(result.error);
+                      });
+                  }}
+                  className="h-7 px-2 text-xs"
+                >
+                  <PlayIcon className="mr-1 size-3" />
+                  Play reply
+                </Button>
+              )}
+
+              {isPlayingTts && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => stopReadAloud()}
+                  data-testid="voice-stop-playback"
+                  className="h-7 px-2 text-xs"
+                >
+                  <VolumeXIcon className="mr-1 size-3" />
+                  Stop playback
+                </Button>
+              )}
+
+              {queued && <span className="text-[11px] text-muted-foreground">Queued</span>}
+              {running && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                  <Loader2Icon className="size-3 animate-spin" />
+                  Working ({agentElapsedS}s)
+                </span>
+              )}
+              {cascadedListening && !combinedDraft && !running && (
+                <span className="text-[11px] text-muted-foreground">Listening…</span>
+              )}
+            </div>
+          )}
+
+          {mode === "live" && (
+            <div className="flex flex-wrap items-center gap-1.5" data-testid="voice-live-body">
+              {liveState !== "active" ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={liveState === "connecting" || !inputReady}
+                  onClick={() => void startLiveConnection()}
+                  data-testid="voice-live-connect"
+                  className="h-7 px-2.5 text-xs"
+                >
+                  {liveState === "connecting" ? (
+                    <Loader2Icon className="mr-1 size-3 animate-spin" />
+                  ) : (
+                    <AudioLinesIcon className="mr-1 size-3" />
+                  )}
+                  {liveState === "connecting" ? "Connecting…" : "Connect"}
+                </Button>
+              ) : (
+                <>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={liveMuted ? "secondary" : "default"}
+                    onClick={() => {
+                      const nextMuted = !liveMuted;
+                      setLiveMuted(nextMuted);
+                      liveClientRef.current?.setMuted(nextMuted);
+                    }}
+                    data-testid="voice-live-mute"
+                    className="h-7 px-2.5 text-xs"
+                  >
+                    {liveMuted ? (
+                      <MicOffIcon className="mr-1 size-3" />
+                    ) : (
+                      <MicIcon className="mr-1 size-3" />
+                    )}
+                    {liveMuted ? "Unmute" : "Mute"}
+                  </Button>
+                  {liveAudioBlocked && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="default"
+                      onClick={() => {
+                        void liveClientRef.current?.resumeAudio().then((ok) => {
+                          if (ok) setLiveAudioBlocked(false);
+                        });
+                      }}
+                      data-testid="voice-live-enable-audio"
+                      className="h-7 px-2.5 text-xs"
+                    >
+                      <PlayIcon className="mr-1 size-3" />
+                      Enable audio
+                    </Button>
+                  )}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => liveClientRef.current?.interruptPlayback()}
+                    data-testid="voice-live-stop-playback"
+                    className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
+                  >
+                    <VolumeXIcon className="mr-1 size-3" />
+                    Stop playback
+                  </Button>
+                  <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                    <span
+                      className={cn(
+                        "size-1.5 rounded-full",
+                        liveMuted ? "bg-muted-foreground/50" : "bg-emerald-500",
+                      )}
+                    />
+                    {liveMuted ? "Muted" : sidebandConnected ? "Live" : "Connected"}
+                  </span>
+                </>
+              )}
+            </div>
+          )}
+
+          {isAgentRunning && onInterruptAgent && (
+            <Button
+              type="button"
+              size="sm"
+              variant="destructive"
+              onClick={onInterruptAgent}
+              data-testid="voice-interrupt-agent"
+              className="h-7 px-2 text-xs"
+            >
+              <OctagonXIcon className="mr-1 size-3" />
+              Interrupt agent
+            </Button>
+          )}
         </div>
 
         <Button
@@ -691,315 +956,134 @@ export function VoiceConversationPanel({
           variant="ghost"
           onClick={handleEndConversation}
           data-testid="voice-end-conversation"
+          aria-label="End conversation"
           className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground"
         >
           <PhoneOffIcon className="mr-1 size-3.5" />
-          End conversation
+          End
         </Button>
       </div>
 
-      {/* Provider & privacy disclosure */}
-      <p className="mt-1.5 text-[11px] text-muted-foreground" data-testid="voice-privacy-notice">
-        {effectiveConv.label} · Destination: {effectiveConv.dataDestination}. Ending or muting voice
-        never stops running agent tasks.
-      </p>
-
       {errorMessage && (
-        <p className="mt-2 rounded-md bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
+        <p className="mt-1.5 rounded-md bg-destructive/10 px-2 py-1 text-xs text-destructive">
           {errorMessage}
         </p>
       )}
 
-      {/* Turn-based (Cascaded) Body */}
-      {mode === "cascaded" && (
-        <div className="mt-2.5 space-y-2" data-testid="voice-cascaded-body">
-          <div className="rounded-lg border border-border/70 bg-muted/20 px-2.5 py-2 text-xs">
-            {combinedDraft ? (
-              <div className="space-y-1">
-                <textarea
-                  aria-label="Spoken turn draft"
-                  data-testid="voice-cascaded-draft"
-                  rows={2}
-                  value={draftFinals}
-                  onChange={(e) => {
-                    clearSilenceTimer();
-                    setDraftFinals(e.target.value);
-                  }}
-                  className="w-full resize-y bg-transparent text-xs text-foreground outline-none"
-                />
-                {draftInterim && (
-                  <p className="text-muted-foreground" data-testid="voice-cascaded-interim">
-                    {draftInterim}
-                  </p>
-                )}
-              </div>
-            ) : queued ? (
-              <p className="text-muted-foreground">Voice turn queued</p>
-            ) : running ? (
-              <p className="flex items-center gap-1.5 text-muted-foreground">
-                <Loader2Icon className="size-3.5 animate-spin" />
-                Agent is working ({agentElapsedS}s)
-                {agentElapsedS >= LONG_TURN_NOTICE_S
-                  ? " — still running; you can keep waiting or interrupt explicitly."
-                  : "…"}
+      {/* Turn-based editable draft (only shown when text exists) */}
+      {mode === "cascaded" && combinedDraft && (
+        <div className="mt-1.5 rounded-lg border border-border/60 bg-muted/20 px-2.5 py-1.5 text-xs">
+          <textarea
+            aria-label="Spoken turn draft"
+            data-testid="voice-cascaded-draft"
+            rows={2}
+            value={draftFinals}
+            onChange={(e) => {
+              clearSilenceTimer();
+              setDraftFinals(e.target.value);
+            }}
+            className="w-full resize-y bg-transparent text-xs text-foreground outline-none"
+          />
+          {draftInterim && (
+            <p className="text-muted-foreground" data-testid="voice-cascaded-interim">
+              {draftInterim}
+            </p>
+          )}
+        </div>
+      )}
+
+      {/* Live captions (only shown once speech arrives) */}
+      {mode === "live" && liveCaptions.length > 0 && (
+        <div
+          className="mt-1.5 max-h-24 space-y-0.5 overflow-y-auto rounded-lg border border-border/60 bg-muted/20 px-2.5 py-1.5 text-xs"
+          data-testid="voice-live-captions"
+        >
+          {liveCaptions.map((entry) => (
+            <p key={entry.entry_id} className="leading-snug">
+              <span className="font-medium text-foreground">
+                {entry.role === "user" ? "You: " : "Voice: "}
+              </span>
+              <span className={cn(!entry.final && "text-muted-foreground")}>{entry.text}</span>
+            </p>
+          ))}
+        </div>
+      )}
+
+      {/* Pending delegation confirmation cards (full verbatim instruction visible) */}
+      {mode === "live" &&
+        pendingReceipts.map((receipt) => (
+          <div
+            key={receipt.receipt_id}
+            data-testid={`voice-receipt-confirm-${receipt.receipt_id}`}
+            className="mt-1.5 flex flex-wrap items-start justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-xs"
+          >
+            <div className="min-w-0 flex-1">
+              <p className="flex items-center gap-1 font-medium text-foreground">
+                <ShieldCheckIcon className="size-3.5 text-amber-600 dark:text-amber-400" />
+                Confirm dispatch to {sessionLabel}
               </p>
-            ) : (
-              <p className="text-muted-foreground">
-                {cascadedListening
-                  ? "Listening… speak naturally; pause to think, then confirm & send."
-                  : "Tap Start speaking to dictate a turn for this agent."}
-              </p>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              size="sm"
-              variant={cascadedListening ? "secondary" : "default"}
-              disabled={cascadedConnecting || !inputReady}
-              onClick={() => (cascadedListening ? void stopCascadedMic() : void startCascadedMic())}
-              data-testid="voice-cascaded-mic-toggle"
-            >
-              {cascadedConnecting ? (
-                <Loader2Icon className="mr-1.5 size-3.5 animate-spin" />
-              ) : cascadedListening ? (
-                <MicOffIcon className="mr-1.5 size-3.5" />
-              ) : (
-                <MicIcon className="mr-1.5 size-3.5" />
-              )}
-              {cascadedListening ? "Stop listening" : "Start speaking"}
-            </Button>
-
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={!combinedDraft || sendDisabled || cascadedConnecting}
-              onClick={() => void sendCascadedTurn()}
-              data-testid="voice-cascaded-send"
-            >
-              <SendIcon className="mr-1.5 size-3.5" />
-              Confirm & send
-            </Button>
-
-            {combinedDraft && (
+              <pre
+                data-testid={`voice-receipt-instruction-${receipt.receipt_id}`}
+                className="mt-1 max-h-28 overflow-y-auto whitespace-pre-wrap break-words rounded bg-background/60 p-1.5 font-sans text-xs text-foreground"
+              >
+                {receipt.instruction}
+              </pre>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                disabled={!receipt.instruction?.trim() || receiptBusyId === receipt.receipt_id}
+                onClick={() => void handleConfirmReceipt(receipt.receipt_id)}
+                data-testid={`voice-receipt-approve-${receipt.receipt_id}`}
+                className="h-7 px-2.5 text-xs"
+              >
+                <CheckIcon className="mr-1 size-3" />
+                Confirm & dispatch
+              </Button>
               <Button
                 type="button"
                 size="sm"
                 variant="ghost"
-                onClick={() => {
-                  clearSilenceTimer();
-                  setDraftFinals("");
-                  setDraftInterim("");
-                }}
-                data-testid="voice-cascaded-clear"
+                disabled={receiptBusyId === receipt.receipt_id}
+                onClick={() => void handleCancelReceipt(receipt.receipt_id)}
+                data-testid={`voice-receipt-cancel-${receipt.receipt_id}`}
+                className="h-7 px-2 text-xs"
               >
-                <Trash2Icon className="mr-1.5 size-3.5" />
-                Clear
+                <XIcon className="mr-1 size-3" />
+                Cancel
               </Button>
-            )}
-
-            {readAloud.phase === "ready" && readAloud.activeId && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  if (readAloud.activeId)
-                    void resumeReadAloud(readAloud.activeId).then((result) => {
-                      if (result.error) setErrorMessage(result.error);
-                    });
-                }}
-              >
-                <PlayIcon className="mr-1.5 size-3.5" />
-                Play reply
-              </Button>
-            )}
-            {isPlayingTts && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => stopReadAloud()}
-                data-testid="voice-stop-playback"
-              >
-                <VolumeXIcon className="mr-1.5 size-3.5" />
-                Stop playback
-              </Button>
-            )}
-
-            {isAgentRunning && onInterruptAgent && (
-              <Button
-                type="button"
-                size="sm"
-                variant="destructive"
-                onClick={onInterruptAgent}
-                data-testid="voice-interrupt-agent"
-              >
-                <OctagonXIcon className="mr-1.5 size-3.5" />
-                Interrupt agent
-              </Button>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* Live (OpenAI Realtime WebRTC + Sideband) Body */}
-      {mode === "live" && (
-        <div className="mt-2.5 space-y-2.5" data-testid="voice-live-body">
-          {/* Live captions */}
-          <div
-            className="max-h-32 space-y-1 overflow-y-auto rounded-lg border border-border/70 bg-muted/20 px-2.5 py-2 text-xs"
-            data-testid="voice-live-captions"
-          >
-            {liveCaptions.length === 0 ? (
-              <p className="text-muted-foreground">
-                {liveState === "active"
-                  ? `Connected${sidebandConnected ? " · sideband delegation ready" : ""}. Speak naturally to discuss status or delegate work.`
-                  : liveState === "connecting"
-                    ? "Negotiating WebRTC media and server sideband…"
-                    : "Click Connect live voice to start a full-duplex OpenAI Realtime session attached to this agent."}
-              </p>
-            ) : (
-              liveCaptions.map((entry) => (
-                <p key={entry.entry_id} className="leading-relaxed">
-                  <span className="font-medium text-foreground">
-                    {entry.role === "user" ? "You: " : "Voice: "}
-                  </span>
-                  <span className={cn(!entry.final && "text-muted-foreground")}>{entry.text}</span>
-                </p>
-              ))
-            )}
-          </div>
-
-          {/* Pending delegation confirmation cards (full verbatim instruction visible) */}
-          {pendingReceipts.map((receipt) => (
-            <div
-              key={receipt.receipt_id}
-              data-testid={`voice-receipt-confirm-${receipt.receipt_id}`}
-              className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-2 text-xs"
-            >
-              <div className="min-w-0 flex-1">
-                <p className="flex items-center gap-1 font-medium text-foreground">
-                  <ShieldCheckIcon className="size-3.5 text-amber-600 dark:text-amber-400" />
-                  Confirm dispatch to {sessionLabel}
-                </p>
-                <pre
-                  data-testid={`voice-receipt-instruction-${receipt.receipt_id}`}
-                  className="mt-1 max-h-32 overflow-y-auto whitespace-pre-wrap break-words rounded bg-background/60 p-1.5 font-sans text-xs text-foreground"
-                >
-                  {receipt.instruction}
-                </pre>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={!receipt.instruction?.trim() || receiptBusyId === receipt.receipt_id}
-                  onClick={() => void handleConfirmReceipt(receipt.receipt_id)}
-                  data-testid={`voice-receipt-approve-${receipt.receipt_id}`}
-                >
-                  <CheckIcon className="mr-1 size-3.5" />
-                  Confirm & dispatch
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="ghost"
-                  disabled={receiptBusyId === receipt.receipt_id}
-                  onClick={() => void handleCancelReceipt(receipt.receipt_id)}
-                  data-testid={`voice-receipt-cancel-${receipt.receipt_id}`}
-                >
-                  <XIcon className="mr-1 size-3.5" />
-                  Cancel
-                </Button>
-              </div>
             </div>
-          ))}
-
-          {/* Recent receipt status pills */}
-          {receipts.filter((r) => r.status !== "pending_confirmation").length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
-              {receipts
-                .filter((r) => r.status !== "pending_confirmation")
-                .slice(0, 3)
-                .map((r) => (
-                  <span
-                    key={r.receipt_id}
-                    className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/40 px-2 py-0.5 text-[11px] text-muted-foreground"
-                  >
-                    {r.status}: {r.message_preview.slice(0, 48)}
-                  </span>
-                ))}
-            </div>
-          )}
-
-          {/* Distinct live controls */}
-          <div className="flex flex-wrap items-center gap-2">
-            {liveState !== "active" ? (
-              <Button
-                type="button"
-                size="sm"
-                disabled={liveState === "connecting" || !inputReady}
-                onClick={() => void startLiveConnection()}
-                data-testid="voice-live-connect"
-              >
-                {liveState === "connecting" ? (
-                  <Loader2Icon className="mr-1.5 size-3.5 animate-spin" />
-                ) : (
-                  <AudioLinesIcon className="mr-1.5 size-3.5" />
-                )}
-                {liveState === "connecting" ? "Connecting…" : "Connect live voice"}
-              </Button>
-            ) : (
-              <>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={liveMuted ? "secondary" : "default"}
-                  onClick={() => {
-                    const nextMuted = !liveMuted;
-                    setLiveMuted(nextMuted);
-                    liveClientRef.current?.setMuted(nextMuted);
-                  }}
-                  data-testid="voice-live-mute"
-                >
-                  {liveMuted ? (
-                    <MicOffIcon className="mr-1.5 size-3.5" />
-                  ) : (
-                    <MicIcon className="mr-1.5 size-3.5" />
-                  )}
-                  {liveMuted ? "Unmute mic" : "Mute mic"}
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => liveClientRef.current?.interruptPlayback()}
-                  data-testid="voice-live-stop-playback"
-                >
-                  <VolumeXIcon className="mr-1.5 size-3.5" />
-                  Stop playback
-                </Button>
-              </>
-            )}
-
-            {isAgentRunning && onInterruptAgent && (
-              <Button
-                type="button"
-                size="sm"
-                variant="destructive"
-                onClick={onInterruptAgent}
-                data-testid="voice-interrupt-agent"
-              >
-                <OctagonXIcon className="mr-1.5 size-3.5" />
-                Interrupt agent
-              </Button>
-            )}
           </div>
-        </div>
-      )}
+        ))}
+
+      {/* Recent receipt status pills */}
+      {mode === "live" &&
+        receipts.filter((r) => r.status !== "pending_confirmation").length > 0 && (
+          <div className="mt-1.5 flex flex-wrap gap-1">
+            {receipts
+              .filter((r) => r.status !== "pending_confirmation")
+              .slice(0, 3)
+              .map((r) => (
+                <span
+                  key={r.receipt_id}
+                  className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/40 px-2 py-0.5 text-[10.5px] text-muted-foreground"
+                >
+                  {r.status}: {r.message_preview.slice(0, 48)}
+                </span>
+              ))}
+          </div>
+        )}
+
+      {/* Subtle single-line provider & privacy footer */}
+      <p
+        className="mt-1.5 truncate text-[10.5px] text-muted-foreground/80"
+        data-testid="voice-privacy-notice"
+        title={`${effectiveConv.label} · Destination: ${effectiveConv.dataDestination}. Ending or muting voice never stops running agent tasks.`}
+      >
+        {effectiveConv.label} · {effectiveConv.dataDestination} · Ending voice never stops agent
+        tasks
+      </p>
     </div>
   );
 }

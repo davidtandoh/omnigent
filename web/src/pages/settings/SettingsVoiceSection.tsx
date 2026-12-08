@@ -577,11 +577,12 @@ function VoiceSettings({ scope }: { scope: string }) {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <SettingsEntryLabel entry={VOICE_STT_PROVIDER_ENTRY} />
               <Select
-                disabled={prefs.stt_profile !== "custom"}
+                disabled={prefs.stt_profile !== "custom" && prefs.stt_profile !== "local"}
                 value={stt.provider}
                 onValueChange={(value) => {
                   const desc = findProvider(sttProviders, value);
                   void persistPrefs({
+                    stt_profile: "custom",
                     stt_provider: value,
                     stt_model: desc?.default_model ?? null,
                   });
@@ -737,11 +738,12 @@ function VoiceSettings({ scope }: { scope: string }) {
             <div className="flex flex-wrap items-center justify-between gap-3">
               <SettingsEntryLabel entry={VOICE_TTS_PROVIDER_ENTRY} />
               <Select
-                disabled={prefs.tts_profile !== "custom"}
+                disabled={prefs.tts_profile !== "custom" && prefs.tts_profile !== "local"}
                 value={tts.provider}
                 onValueChange={(value) => {
                   const desc = findProvider(ttsProviders, value);
                   void persistPrefs({
+                    tts_profile: "custom",
                     tts_provider: value,
                     tts_model: desc?.default_model ?? null,
                     tts_voice: desc?.default_voice ?? null,

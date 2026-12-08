@@ -428,5 +428,88 @@ describe("VoiceConversationPanel", () => {
     fireEvent.click(screen.getByTestId("voice-live-stop-playback"));
     expect(mocks.liveInterruptPlayback).toHaveBeenCalledTimes(1);
     expect(onInterruptAgent).not.toHaveBeenCalled();
+
+    // Autoplay-blocked Safari audio surfaces an explicit Enable audio control.
+    act(() => mocks.liveCallbacks?.onAudioBlocked?.(true));
+    expect(screen.getByTestId("voice-live-enable-audio")).toBeInTheDocument();
+  });
+
+  it("auto-restarts browser speech recognition across pauses and rejects direct shell input", async () => {
+    mocks.voiceSettings = {
+      ...DEFAULT_VOICE_PREFERENCES,
+      stt_profile: "custom",
+      stt_provider: "browser",
+    };
+    await fetchVoiceCapabilities();
+    await fetchVoiceSettings();
+
+    let starts = 0;
+    const recognition = {
+      continuous: false,
+      interimResults: false,
+      lang: "",
+      onresult: null as ((event: unknown) => void) | null,
+      onerror: null as ((event: { error?: string }) => void) | null,
+      onend: null as (() => void) | null,
+      onspeechstart: null as (() => void) | null,
+      start: () => {
+        starts += 1;
+      },
+      stop: () => {
+        recognition.onend?.();
+      },
+      abort: () => {
+        recognition.onend?.();
+      },
+    };
+    vi.stubGlobal(
+      "SpeechRecognition",
+      vi.fn(function () {
+        return recognition;
+      }),
+    );
+
+    const onSendTurn = vi.fn();
+    const onBeforeMicStart = vi.fn();
+    const onMicActiveChange = vi.fn();
+    try {
+      render(
+        <VoiceConversationPanel
+          sessionId="sess_1"
+          sessionLabel="Voice"
+          isAgentRunning={false}
+          onSendTurn={onSendTurn}
+          onBeforeMicStart={onBeforeMicStart}
+          onMicActiveChange={onMicActiveChange}
+          onClose={vi.fn()}
+        />,
+      );
+
+      fireEvent.click(screen.getByTestId("voice-cascaded-mic-toggle"));
+      expect(onBeforeMicStart).toHaveBeenCalledTimes(1);
+      expect(starts).toBe(1);
+
+      // Safari pause emits no-speech + onend; panel restarts instead of dropping dictation.
+      act(() => {
+        recognition.onerror?.({ error: "no-speech" });
+        recognition.onend?.();
+      });
+      expect(starts).toBe(2);
+
+      // Direct shell command prefix is rejected on cascaded voice send.
+      act(() => {
+        recognition.onresult?.({
+          resultIndex: 0,
+          results: { length: 1, 0: { isFinal: true, 0: { transcript: "!pwd" } } },
+        });
+      });
+      fireEvent.click(screen.getByTestId("voice-cascaded-send"));
+      await waitFor(() =>
+        expect(screen.getByText(/direct shell input is unavailable/i)).toBeInTheDocument(),
+      );
+      expect(onSendTurn).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

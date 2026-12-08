@@ -570,6 +570,15 @@ def create_voice_router(
             return allowed_model, allowed_voice
         return model, voice
 
+    async def _recheck_live_policy(user_id: str | None, session: Any) -> None:
+        try:
+            await live_selection(user_id, session.profile, session.model, session.voice)
+        except HTTPException as exc:
+            raise VoiceProviderError("policy_denied", str(exc.detail)) from exc
+
+    if user_settings_store is not None:
+        manager.set_policy_check(_recheck_live_policy)
+
     @router.post(
         "/voice/sessions",
         status_code=201,

@@ -533,7 +533,9 @@ async def test_build_app_voice_live_manager_reads_paged_data_live_status_and_hex
     assert status_res["ok"] is True
     assert status_res["status"] == "running"
     assert status_res["latest_summary"] == "All checks green."
-    assert list_calls == [("sess/1", 10, None, None, "desc", "message")]
+    assert status_res["recent_activity"] == ["Note: All checks green."]
+    assert status_res["pending_approvals"] == 0
+    assert list_calls == [("sess/1", 20, None, None, "desc", None)]
 
     turn_res = await manager.execute_delegation(
         session,
@@ -716,3 +718,145 @@ def test_shared_voice_uses_named_conversation_profile(tmp_path: Path) -> None:
         result = client.post("/v1/voice/sessions", json=body)
         assert result.status_code == 201
         assert result.json()["voice"] == "ash"
+
+
+async def test_live_progress_breadcrumbs_hangup_benign_cancel_and_policy_revocation(
+    tmp_path: Path,
+) -> None:
+    """In-flight turns report sanitized breadcrumbs; hangup & consent revocation work."""
+
+    @dataclass
+    class _ToolData:
+        name: str
+        arguments: str
+
+    @dataclass
+    class _Item:
+        id: str
+        type: str
+        data: Any
+
+    @dataclass
+    class _Page:
+        data: list[_Item]
+
+    @dataclass
+    class _Activity:
+        live_status: str
+        pending_elicitations_count: int = 1
+
+    @dataclass
+    class _Conv:
+        title: str = "Fix Voice"
+
+    class _ProgressStore:
+        def get_conversation(self, session_id: str) -> _Conv | None:
+            return _Conv() if session_id == "sess_prog" else None
+
+        def get_session_activity(self, session_ids: list[str]) -> dict[str, _Activity]:
+            return {sid: _Activity(live_status="running") for sid in session_ids}
+
+        def get_item(self, session_id: str, item_id: str) -> _Item | None:
+            del session_id
+            return _Item(id=item_id, type="message", data=None)
+
+        def list_items(self, *args: Any) -> _Page:
+            del args
+            return _Page(
+                data=[
+                    _Item("i1", "function_call", _ToolData("shell", "echo sk-secret-token")),
+                    _Item("i2", "function_call", _ToolData("shell", "pytest -q")),
+                    _Item("i3", "function_call", _ToolData("Edit", '{"path":"a.py"}')),
+                ]
+            )
+
+    posted_urls: list[str] = []
+
+    def http_handler(request: httpx.Request) -> httpx.Response:
+        posted_urls.append(str(request.url))
+        if request.url.path.endswith("/hangup"):
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(
+            201,
+            headers={"Location": "/v1/realtime/calls/rtc_hangup_1"},
+            text="v=0\r\ns=answer\r\n",
+        )
+
+    ws = _FakeSidebandWs()
+
+    async def fake_ws(url: str, headers: dict[str, str], timeout: float) -> _FakeSidebandWs:
+        del url, headers, timeout
+        return ws
+
+    app = FastAPI()
+
+    @app.post("/v1/sessions/{session_id:path}/events")
+    async def _recv(session_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        del session_id, body
+        return {"queued": True, "item_id": "anchor_1"}
+
+    manager = build_app_voice_live_manager(
+        app=app,
+        server_config=None,
+        conversation_store=_ProgressStore(),
+        permission_store=None,
+    )
+    manager._http_client_factory = lambda timeout, verify: httpx.AsyncClient(
+        transport=httpx.MockTransport(http_handler), timeout=timeout
+    )
+    manager._ws_connector = fake_ws
+
+    session = await manager.create_session(actor_user_id="alice", target_session_id="sess_prog")
+    await manager.negotiate_webrtc(
+        session.voice_session_id, actor_user_id="alice", sdp_offer="v=0\r\ns=offer\r\n"
+    )
+
+    # Benign response_cancel_not_active is suppressed; real errors emit UI error events.
+    stream = manager.subscribe_events(session.voice_session_id, actor_user_id="alice")
+    await anext(stream)
+    await manager.handle_sideband_event(
+        session,
+        {
+            "type": "error",
+            "error": {"code": "response_cancel_not_active", "type": "invalid_request_error"},
+        },
+    )
+    await manager.handle_sideband_event(
+        session,
+        {"type": "error", "error": {"code": "rate_limit_exceeded", "type": "rate_limit_error"}},
+    )
+    err_evt = await asyncio.wait_for(anext(stream), timeout=1)
+    assert err_evt["type"] == "error"
+
+    submitted = await manager.execute_delegation(
+        session, tool_name="submit_user_turn", arguments={"instruction": "Run tests now"}
+    )
+    assert "instruction" not in submitted["receipt"]
+    rid = submitted["receipt"]["receipt_id"]
+    await manager.confirm_receipt(session.voice_session_id, rid, actor_user_id="alice")
+
+    # While running (accepted, not completed), get_turn_status returns sanitized breadcrumbs.
+    progress = await manager.execute_delegation(
+        session, tool_name="get_turn_status", arguments={"receipt_id": rid}
+    )
+    assert progress["ok"] is True
+    assert progress["session_status"] == "running"
+    assert progress["pending_approvals"] == 1
+    assert progress["steps_since_dispatch"] == 3
+    assert progress["recent_activity"] == ["Tool: shell (×2)", "Tool: Edit"]
+    assert "sk-secret-token" not in json.dumps(progress)
+
+    # Policy revocation blocks further tool calls and confirmations.
+    async def deny_policy(_uid: str | None, _sess: Any) -> None:
+        raise VoiceProviderError("policy_denied", "Cloud voice disabled.")
+
+    manager.set_policy_check(deny_policy)
+    revoked = await manager.execute_delegation(
+        session, tool_name="get_session_status", arguments={}
+    )
+    assert revoked["ok"] is False
+    assert revoked["error"] == "policy_denied"
+
+    await stream.aclose()
+    await manager.close_session(session.voice_session_id, actor_user_id="alice")
+    assert any(u.endswith("/v1/realtime/calls/rtc_hangup_1/hangup") for u in posted_urls)

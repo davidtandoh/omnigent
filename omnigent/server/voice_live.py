@@ -77,11 +77,14 @@ ALLOWED_DELEGATION_TOOLS = frozenset({"get_session_status", "submit_user_turn", 
 # Callback types injected from the FastAPI app / tests so the live controller
 # stays decoupled from HTTP internals while enforcing real session policies.
 AuthCheckFn = Callable[[str | None, str, str], Awaitable[None]]
+PolicyCheckFn = Callable[[str | None, "VoiceLiveSession"], Awaitable[None]]
 ReadStatusFn = Callable[[str, "VoiceDelegationReceipt | None"], Awaitable[dict[str, Any]]]
 DispatchTurnFn = Callable[
     [str | None, str, str, str, Mapping[str, str]], Awaitable[dict[str, Any]]
 ]
 HttpClientFactory = Callable[[httpx.Timeout, Any], httpx.AsyncClient]
+LIVE_REVALIDATE_INTERVAL_S = 20.0
+MAX_RECENT_ACTIVITY_ITEMS = 6
 
 
 def max_live_sessions() -> int:
@@ -180,6 +183,10 @@ def build_live_session_instructions(target_session_id: str) -> str:
         "Omit raw code blocks, secrets, and long URLs when speaking. "
         "Use get_session_status to check progress, submit_user_turn to delegate new work or "
         "follow-up steering, and get_turn_status to check a delegated request. "
+        "When reporting progress, use recent_activity, steps_since_dispatch, elapsed_s, and "
+        "latest_summary to describe what the agent is currently doing. "
+        "If pending_approvals is greater than zero, tell the operator right away that the coding "
+        "agent is waiting for visual approval in the Omnigent UI. "
         "Never claim a task was dispatched unless submit_user_turn returns status 'accepted'. "
         "If status is 'pending_confirmation', inform the operator to confirm in the Omnigent UI. "
         "Never attempt to approve merges, deploys, credential changes, or destructive operations "
@@ -223,6 +230,15 @@ class VoiceDelegationReceipt:
             "summary": self.summary,
             "created_at": round(self.created_at, 3),
             "updated_at": round(self.updated_at, 3),
+        }
+
+    def to_tool_dict(self) -> dict[str, Any]:
+        """Minimal, speech-safe receipt payload sent to external voice providers."""
+        return {
+            "receipt_id": self.receipt_id,
+            "status": self.status,
+            "message_preview": self.message_preview,
+            "summary": sanitize_text_for_speech(self.summary)[:240] if self.summary else None,
         }
 
 
@@ -356,6 +372,7 @@ class VoiceLiveManager:
         *,
         server_config: Mapping[str, Any] | None = None,
         auth_check: AuthCheckFn | None = None,
+        policy_check: PolicyCheckFn | None = None,
         read_status: ReadStatusFn | None = None,
         dispatch_turn: DispatchTurnFn | None = None,
         http_client_factory: HttpClientFactory | None = None,
@@ -363,6 +380,7 @@ class VoiceLiveManager:
     ) -> None:
         self._server_config = server_config
         self._auth_check = auth_check
+        self._policy_check = policy_check
         self._read_status = read_status
         self._dispatch_turn = dispatch_turn
         self._http_client_factory = http_client_factory or _default_http_client
@@ -371,8 +389,34 @@ class VoiceLiveManager:
         self._teardown_tasks: set[asyncio.Task[None]] = set()
         self._lock = asyncio.Lock()
 
+    def set_policy_check(self, policy_check: PolicyCheckFn | None) -> None:
+        self._policy_check = policy_check
+
+    async def _hangup_vendor_call(self, call_id: str) -> None:
+        """Best-effort hangup on OpenAI Realtime so closed calls terminate cleanly."""
+        try:
+            cfg = load_voice_config(self._server_config)
+            if cfg.openai is None:
+                return
+            api_key, _ = await asyncio.to_thread(cfg.openai.credential)
+            if not api_key:
+                return
+            base = cfg.openai.base_url.rstrip("/")
+            url = f"{base}/v1/realtime/calls/{quote(call_id, safe='')}/hangup"
+            verify = build_tls_ssl_context(url)
+            timeout = httpx.Timeout(connect=3.0, read=3.0, write=3.0, pool=3.0)
+            client = self._http_client_factory(timeout, verify)
+            try:
+                await client.post(url, headers={"Authorization": f"Bearer {api_key}"})
+            finally:
+                await client.aclose()
+        except Exception:  # noqa: BLE001 - teardown must stay non-fatal
+            _logger.debug("Best-effort Realtime call hangup skipped for call_id=%s", call_id)
+
     async def _teardown_session(self, session: VoiceLiveSession) -> None:
         session.state = "closed"
+        call_id = session.vendor_call_id
+        session.vendor_call_id = None
         if session.expiry_timer:
             session.expiry_timer.cancel()
         session.close_event_streams()
@@ -398,6 +442,8 @@ class VoiceLiveManager:
         if ws is not None:
             with contextlib.suppress(Exception):
                 await ws.close()
+        if call_id:
+            await self._hangup_vendor_call(call_id)
         session.close_event_streams()
 
     async def _prune_expired(self) -> None:
@@ -549,10 +595,15 @@ class VoiceLiveManager:
                 session_config = {
                     "type": "realtime",
                     "model": session.model,
+                    "output_modalities": ["audio"],
                     "instructions": build_live_session_instructions(session.target_session_id),
                     "audio": {
                         "input": {
                             "transcription": {"model": cfg.openai.default_stt_model},
+                            "turn_detection": {
+                                "type": "server_vad",
+                                "create_response": True,
+                            },
                         },
                         "output": {
                             "voice": session.voice,
@@ -722,6 +773,49 @@ class VoiceLiveManager:
             return
         etype = str(event.get("type", ""))
 
+        if etype == "error":
+            err = event.get("error") if isinstance(event.get("error"), Mapping) else {}
+            vendor_code = str(err.get("code") or "")
+            vendor_type = str(err.get("type") or "")
+            if vendor_code == "response_cancel_not_active":
+                _logger.debug(
+                    "Ignoring benign response_cancel_not_active for %s",
+                    session.voice_session_id,
+                )
+                return
+            _logger.warning(
+                "Realtime sideband error for %s: code=%s type=%s",
+                session.voice_session_id,
+                vendor_code or "unknown",
+                vendor_type or "unknown",
+            )
+            _, safe_msg = classify_provider_error(
+                provider="openai",
+                status_code=None,
+                vendor_code=vendor_code or None,
+                vendor_type=vendor_type or None,
+            )
+            session.publish_event("error", {"message": safe_msg})
+            return
+
+        if etype in {
+            "session.created",
+            "session.updated",
+            "input_audio_buffer.speech_started",
+            "input_audio_buffer.speech_stopped",
+            "response.done",
+        }:
+            status = None
+            if etype == "response.done" and isinstance(event.get("response"), Mapping):
+                status = event["response"].get("status")
+            _logger.info(
+                "Realtime sideband event for %s: type=%s status=%s",
+                session.voice_session_id,
+                etype,
+                status,
+            )
+            return
+
         if etype == "conversation.item.input_audio_transcription.delta":
             item_id = str(event.get("item_id") or "user")
             delta = str(event.get("delta") or "")
@@ -883,6 +977,16 @@ class VoiceLiveManager:
                 "message": "That action is not permitted through voice.",
             }
 
+        if self._policy_check is not None:
+            try:
+                await self._policy_check(session.actor_user_id, session)
+            except Exception:  # noqa: BLE001 - fail closed when cloud consent or policy changes
+                return {
+                    "ok": False,
+                    "error": "policy_denied",
+                    "message": "Cloud voice policy no longer allows this session.",
+                }
+
         if tool_name == "get_session_status":
             try:
                 if self._auth_check is not None:
@@ -911,9 +1015,21 @@ class VoiceLiveManager:
                         session.actor_user_id, session.target_session_id, "read"
                     )
                 summary = None
-                if receipt.response_id and receipt.status == "completed" and self._read_status:
+                progress: dict[str, Any] = {}
+                if (
+                    receipt.status in {"dispatching", "accepted", "completed"}
+                    and self._read_status is not None
+                ):
                     response_status = await self._read_status(session.target_session_id, receipt)
                     summary = response_status.get("latest_summary")
+                    for key in (
+                        "status",
+                        "pending_approvals",
+                        "recent_activity",
+                        "steps_since_dispatch",
+                    ):
+                        if key in response_status:
+                            progress[key] = response_status[key]
             except VoiceProviderError as exc:
                 return {"ok": False, "error": exc.code, "message": exc.safe_message}
             except (OmnigentError, SQLAlchemyError):
@@ -931,12 +1047,23 @@ class VoiceLiveManager:
                 )
             ):
                 turn_status = "queued"
-            return {
+            result: dict[str, Any] = {
                 "ok": True,
-                "receipt": receipt.to_dict(),
+                "receipt": receipt.to_tool_dict(),
                 "turn_status": turn_status,
                 "latest_summary": summary,
             }
+            if receipt.status in {"dispatching", "accepted", "completed"}:
+                result["elapsed_s"] = max(0, int(time.time() - receipt.created_at))
+                if "status" in progress:
+                    result["session_status"] = progress["status"]
+                if "pending_approvals" in progress:
+                    result["pending_approvals"] = progress["pending_approvals"]
+                if "recent_activity" in progress:
+                    result["recent_activity"] = progress["recent_activity"]
+                if "steps_since_dispatch" in progress:
+                    result["steps_since_dispatch"] = progress["steps_since_dispatch"]
+            return result
 
         # tool_name == "submit_user_turn"
         instruction = arguments.get("instruction")
@@ -982,7 +1109,7 @@ class VoiceLiveManager:
                 return {
                     "ok": True,
                     "duplicate": True,
-                    "receipt": existing.to_dict(),
+                    "receipt": existing.to_tool_dict(),
                 }
 
             if len(session.receipts) >= MAX_RECEIPTS_PER_SESSION:
@@ -1016,7 +1143,11 @@ class VoiceLiveManager:
             session.publish_event(
                 "delegation_confirmation_required", {"receipt": receipt.to_dict()}
             )
-            return {"ok": True, "status": "pending_confirmation", "receipt": receipt.to_dict()}
+            return {
+                "ok": True,
+                "status": "pending_confirmation",
+                "receipt": receipt.to_tool_dict(),
+            }
 
     async def _observe_turns(
         self, session: VoiceLiveSession, events: AsyncGenerator[dict[str, Any], None]
@@ -1066,6 +1197,15 @@ class VoiceLiveManager:
         session = await self.get_session(
             voice_session_id, actor_user_id=actor_user_id, require_level="edit"
         )
+        if self._policy_check is not None:
+            try:
+                await self._policy_check(actor_user_id, session)
+            except VoiceProviderError:
+                raise
+            except Exception as exc:
+                raise VoiceProviderError(
+                    "policy_denied", "Cloud voice policy no longer allows this session."
+                ) from exc
         async with session.lock:
             receipt = session.receipts.get(receipt_id)
             if receipt is None:
@@ -1210,11 +1350,26 @@ class VoiceLiveManager:
             last_seq = session.seq
             yield {"type": "snapshot", "session": session.snapshot()}
             while True:
+                remaining = session.expires_at - time.monotonic()
+                if remaining <= 0:
+                    return
+                wait_s = min(remaining, LIVE_REVALIDATE_INTERVAL_S)
                 try:
-                    async with asyncio.timeout(session.expires_at - time.monotonic()):
+                    async with asyncio.timeout(wait_s):
                         item = await queue.get()
                 except TimeoutError:
-                    return
+                    if session.expired or session.state == "closed":
+                        return
+                    try:
+                        if self._auth_check is not None:
+                            await self._auth_check(
+                                actor_user_id, session.target_session_id, "read"
+                            )
+                        if self._policy_check is not None:
+                            await self._policy_check(actor_user_id, session)
+                    except Exception:  # noqa: BLE001 - close stream when access/policy revoked
+                        return
+                    continue
                 if item is None or session.expired:
                     return
                 seq = item["seq"]
@@ -1292,6 +1447,71 @@ def _extract_item_text(item: Any) -> str:
     return ""
 
 
+def _extract_reasoning_text(item: Any) -> str:
+    data = getattr(item, "data", None)
+    summary = getattr(data, "summary", None)
+    if isinstance(summary, list):
+        parts: list[str] = []
+        for entry in summary:
+            text = getattr(entry, "text", None)
+            if isinstance(text, str) and text.strip():
+                parts.append(text.strip())
+            elif isinstance(entry, Mapping) and isinstance(entry.get("text"), str):
+                parts.append(str(entry["text"]).strip())
+        if parts:
+            return " ".join(parts)
+    if isinstance(summary, str) and summary.strip():
+        return summary.strip()
+    return _extract_item_text(item)
+
+
+def _summarize_activity_item(item: Any) -> str | None:
+    """Build a bounded, speech-safe progress breadcrumb without leaking raw tool args/outputs."""
+    kind = str(getattr(item, "type", "") or "")
+    data = getattr(item, "data", None)
+    if kind == "function_call":
+        raw_name = getattr(data, "name", None)
+        if isinstance(raw_name, str) and raw_name.strip():
+            safe_name = re.sub(r"[^A-Za-z0-9_.:-]+", " ", raw_name).strip()[:64]
+            if safe_name:
+                return f"Tool: {safe_name}"
+        return "Tool call"
+    if kind == "reasoning":
+        text = sanitize_text_for_speech(_extract_reasoning_text(item))
+        if text:
+            return f"Thinking: {text[:140]}"
+        return None
+    if (
+        kind == "message"
+        and getattr(data, "role", None) == "assistant"
+        and not getattr(data, "is_meta", False)
+        and not getattr(data, "interrupted", False)
+    ):
+        text = sanitize_text_for_speech(_extract_item_text(item))
+        if text:
+            return f"Note: {text[:160]}"
+    return None
+
+
+def _build_recent_activity(items: list[Any]) -> list[str]:
+    """Collapse consecutive identical tool names into compact speech-safe breadcrumbs."""
+    breadcrumbs: list[str] = []
+    last_label: str | None = None
+    repeat_count = 0
+    for item in items:
+        label = _summarize_activity_item(item)
+        if not label:
+            continue
+        if label == last_label and label.startswith("Tool: "):
+            repeat_count += 1
+            breadcrumbs[-1] = f"{label} (×{repeat_count})"
+        else:
+            last_label = label
+            repeat_count = 1
+            breadcrumbs.append(label)
+    return breadcrumbs[-MAX_RECENT_ACTIVITY_ITEMS:]
+
+
 def build_app_voice_live_manager(
     *,
     app: Any,
@@ -1345,19 +1565,26 @@ def build_app_voice_live_manager(
         items_page = await asyncio.to_thread(
             conversation_store.list_items,
             target_session_id,
-            10,
+            20,
             anchor.id if anchor else None,
             None,
             "asc" if anchor else "desc",
-            "message",
+            None,
         )
+        raw_items = list(items_page.data or [])
+        chronological = raw_items if anchor else list(reversed(raw_items))
         latest_summary: str | None = None
-        items = reversed(items_page.data) if anchor else items_page.data
-        for item in items:
-            if receipt and item.response_id != receipt.response_id:
+        for item in reversed(chronological):
+            if (
+                receipt
+                and receipt.status == "completed"
+                and receipt.response_id
+                and getattr(item, "response_id", None) != receipt.response_id
+            ):
                 continue
             if (
-                getattr(item.data, "role", None) == "assistant"
+                getattr(item, "type", "message") == "message"
+                and getattr(item.data, "role", None) == "assistant"
                 and not getattr(item.data, "is_meta", False)
                 and not getattr(item.data, "interrupted", False)
             ):
@@ -1365,12 +1592,27 @@ def build_app_voice_live_manager(
                 if text:
                     latest_summary = sanitize_text_for_speech(text)[:500]
                     break
+        recent_activity = _build_recent_activity(chronological)
+        pending_approvals = int(
+            getattr(activity, "pending_elicitations_count", None)
+            or getattr(conv, "pending_elicitations_count", None)
+            or 0
+        )
         status_label = getattr(activity, "live_status", None) or "idle"
-        return {
+        result: dict[str, Any] = {
             "target_session_id": target_session_id,
             "status": str(status_label),
+            "pending_approvals": pending_approvals,
             "latest_summary": latest_summary,
+            "recent_activity": recent_activity,
         }
+        if receipt is not None:
+            result["steps_since_dispatch"] = sum(
+                1
+                for item in chronological
+                if getattr(item, "type", "") in {"function_call", "message"}
+            )
+        return result
 
     async def _dispatch_turn(
         _actor_user_id: str | None,
