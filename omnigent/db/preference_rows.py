@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from sqlalchemy import LargeBinary, select, type_coerce
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -46,3 +47,31 @@ def upsert_preference_row(session: Session, *, user_id: str, key: str, value: st
             )
         )
     session.execute(stmt)
+
+
+def lock_preference_value(session: Session, *, user_id: str, key: str, initial: str) -> bytes:
+    """Lock a preference and return its stored bytes, initializing a missing row."""
+    values = {
+        "workspace_id": current_workspace_id(),
+        "user_id": user_id,
+        "key": key,
+        "value": initial,
+    }
+    dialect = session.get_bind().dialect.name
+    statement: Insert
+    if dialect == "mysql":
+        statement = mysql_insert(SqlPreference).values(**values).on_duplicate_key_update(key=key)
+    elif dialect == "sqlite":
+        statement = sqlite_insert(SqlPreference).values(**values).on_conflict_do_nothing()
+    else:
+        statement = pg_insert(SqlPreference).values(**values).on_conflict_do_nothing()
+    session.execute(statement)
+    return session.execute(
+        select(type_coerce(SqlPreference.value, LargeBinary))
+        .where(
+            SqlPreference.workspace_id == current_workspace_id(),
+            SqlPreference.user_id == user_id,
+            SqlPreference.key == key,
+        )
+        .with_for_update()
+    ).scalar_one()

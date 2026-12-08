@@ -2,6 +2,16 @@ import { formatLocalReviewComments } from "@/lib/localReviewComments";
 import { requestLocalReviewContext, updateLocalReviewContext } from "@/lib/localReviewContext";
 import { create } from "zustand";
 import { SHIFT_KEY } from "@/components/KeyboardShortcut";
+import type * as VoicePreferencesModule from "@/lib/voicePreferences";
+
+vi.mock("@/lib/voicePreferences", async (importOriginal) => {
+  const voice = await importOriginal<typeof VoicePreferencesModule>();
+  return {
+    ...voice,
+    useVoiceInputReady: () => true,
+    useVoicePreferences: () => voice.DEFAULT_VOICE_PREFERENCES,
+  };
+});
 import type { SkillSummary, SkillsStatus } from "@/lib/types";
 
 import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";

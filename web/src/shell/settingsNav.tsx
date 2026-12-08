@@ -15,6 +15,7 @@ import {
   DownloadIcon,
   GitBranchIcon,
   KeyboardIcon,
+  MicIcon,
   PaletteIcon,
   PlugIcon,
   SettingsIcon,
@@ -44,6 +45,7 @@ export type SettingsSectionId =
   | "custom-agents"
   | "general"
   | "git"
+  | "voice"
   | "integrations"
   | "mcp"
   | "shortcuts"
@@ -63,6 +65,7 @@ const SECTION_IDS: readonly SettingsSectionId[] = [
   "custom-agents",
   "general",
   "git",
+  "voice",
   "integrations",
   "mcp",
   "shortcuts",
@@ -125,6 +128,7 @@ export function settingsNavGroups(
     { id: "general", label: "General", icon: SettingsIcon },
     { id: "appearance", label: "Appearance", icon: PaletteIcon },
     { id: "git", label: "Git", icon: GitBranchIcon },
+    { id: "voice", label: "Voice", icon: MicIcon },
     { id: "shortcuts", label: "Keyboard shortcuts", icon: KeyboardIcon, hideOnMobile: true },
     { id: "import", label: "Import sessions", icon: DownloadIcon },
   ];
