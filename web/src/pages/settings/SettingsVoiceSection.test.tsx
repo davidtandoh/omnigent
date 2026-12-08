@@ -284,9 +284,12 @@ describe("SettingsVoiceSection", () => {
       </MemoryRouter>,
     );
     for (const profile of profiles) {
+      // oxlint-disable-next-line no-await-in-loop -- Each selection uses the same control.
       const select = await screen.findByTestId("voice-profile-select");
       fireEvent.keyDown(select, { key: "Enter" });
+      // oxlint-disable-next-line no-await-in-loop -- Wait for the open menu.
       fireEvent.click(await screen.findByRole("option", { name: profile.label }));
+      // oxlint-disable-next-line no-await-in-loop -- Finish saving before the next selection.
       await waitFor(() => expect([saved.stt_profile, saved.tts_profile]).toContain(profile.id));
     }
     expect(saved).toMatchObject({

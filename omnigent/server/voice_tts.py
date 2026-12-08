@@ -166,7 +166,7 @@ class OpenAITTSEngine:
             )
         except TimeoutError:
             raise VoiceProviderError("timeout", "OpenAI speech connection timed out.") from None
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - sanitize all connection errors
             status = getattr(getattr(exc, "response", exc), "status_code", None)
             raise VoiceProviderError(
                 *classify_provider_error(provider=PROVIDER_OPENAI, status_code=status)

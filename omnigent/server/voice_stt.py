@@ -41,7 +41,7 @@ from omnigent.server.voice import (
     to_websocket_base_url,
 )
 
-_transport_logger = logging.Logger("omnigent.voice.transport")
+_transport_logger = logging.Logger("omnigent.voice.transport")  # noqa: LOG001 - keep it unregistered
 _transport_logger.disabled = True
 
 OPENAI_PCM_RATE = 24_000

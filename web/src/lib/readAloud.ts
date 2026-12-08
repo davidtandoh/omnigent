@@ -238,6 +238,7 @@ async function playStreamingWav(
           offset = 44;
         }
         while (offset + 1 < bytes.length) {
+          // oxlint-disable-next-line no-await-in-loop -- Wait for a playback slot.
           if (queued.length === 2) await queued.shift();
           signal.throwIfAborted();
           const count = Math.min(Math.floor((bytes.length - offset) / 2), sampleRate / 4);
@@ -311,6 +312,7 @@ export async function startReadAloud(
       const timeout = setTimeout(() => controller.abort(), VOICE_DISCOVERY_TIMEOUT_MS);
       try {
         while (!voices.length) {
+          // oxlint-disable-next-line no-await-in-loop -- Refresh the list after each change.
           await nextMediaEvent(synthesis, "voiceschanged", controller.signal);
           voices = synthesis.getVoices();
         }

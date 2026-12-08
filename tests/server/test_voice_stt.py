@@ -147,7 +147,8 @@ def test_sanitize_text_for_speech_omits_code_tables_urls_and_secrets() -> None:
     assert "docs" in spoken
 
     spoken = sanitize_text_for_speech(
-        "Summary\n\n    private_query()\n\n|Name|\n|---|\n|private_cell|\nAuthorization: Basic YTpi"
+        "Summary\n\n    private_query()\n\n"
+        "|Name|\n|---|\n|private_cell|\nAuthorization: Basic YTpi"
     )
     assert "private_query" not in spoken
     assert "private_cell" not in spoken
@@ -643,7 +644,10 @@ async def test_elevenlabs_retention_warning_stops_stream(monkeypatch: pytest.Mon
     ws.push(
         {
             "message_type": "warning",
-            "warning": "Zero retention mode was requested (enable_logging=false) but was not applied. This session is still being logged.",
+            "warning": (
+                "Zero retention mode was requested (enable_logging=false) but was not applied. "
+                "This session is still being logged."
+            ),
         }
     )
     event = await asyncio.wait_for(anext(stream.events()), timeout=2.0)
@@ -831,7 +835,11 @@ async def test_voice_websocket_keeps_handshake_and_payloads_out_of_debug_logs(
         await socket.send(await socket.recv())
 
     async with websockets.serve(
-        echo, "127.0.0.1", 0, ssl=tls, logger=logging.Logger("test-peer", logging.WARNING)
+        echo,
+        "127.0.0.1",
+        0,
+        ssl=tls,
+        logger=logging.Logger("test-peer", logging.WARNING),  # noqa: LOG001 - isolate peer logging
     ) as peer:
         port = peer.sockets[0].getsockname()[1]
         ws = await default_ws_connect(
