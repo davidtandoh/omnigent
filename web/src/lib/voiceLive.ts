@@ -64,6 +64,7 @@ export interface VoiceLiveCallbacks {
   onTranscript?: (entry: VoiceLiveTranscriptEntry) => void;
   onReceipt?: (receipt: VoiceDelegationReceipt) => void;
   onConnectionState?: (state: { state: string; sideband_connected?: boolean }) => void;
+  onAudioBlocked?: (blocked: boolean) => void;
   onError?: (message: string) => void;
 }
 
@@ -72,6 +73,7 @@ export interface StartVoiceLiveOptions {
   model?: string | null;
   voice?: string | null;
   profile?: string | null;
+  audioElement?: HTMLAudioElement | null;
   onSession?: (client: VoiceLiveClient) => void;
   signal?: AbortSignal;
   callbacks?: VoiceLiveCallbacks;
@@ -128,6 +130,7 @@ export class VoiceLiveClient {
   private transport: AbortController | null = null;
   private mediaStream: MediaStream | null = null;
   private dataChannel: RTCDataChannel | null = null;
+  private audioElement: HTMLAudioElement | null = null;
   private ended = false;
   private connectedBefore = false;
 
@@ -177,14 +180,15 @@ export class VoiceLiveClient {
     return client;
   }
 
-  async connect({ signal, callbacks }: StartVoiceLiveOptions): Promise<void> {
+  async connect({ signal, callbacks, audioElement }: StartVoiceLiveOptions): Promise<void> {
     signal?.throwIfAborted();
     if (this.ended || this.transport) throw new Error("Voice session is unavailable.");
     const transport = new AbortController();
     this.transport = transport;
     let ws: WebSocket | undefined;
     let pc: RTCPeerConnection | undefined;
-    let audio: HTMLAudioElement | undefined;
+    let audio: HTMLAudioElement | undefined = audioElement ?? undefined;
+    let ownsAudio = false;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     const abort = () => transport.abort(signal?.reason);
     const drop = () => {
@@ -201,12 +205,17 @@ export class VoiceLiveClient {
         this.mediaStream?.getTracks().forEach((track) => track.stop());
         this.mediaStream = null;
         this.dataChannel = null;
+        this.audioElement = null;
         ws?.close();
         pc?.close();
         if (audio) {
           audio.pause();
           audio.srcObject = null;
+          if (ownsAudio && audio.parentNode) {
+            audio.parentNode.removeChild(audio);
+          }
         }
+        callbacks?.onAudioBlocked?.(false);
       },
       { once: true },
     );
@@ -313,13 +322,34 @@ export class VoiceLiveClient {
       pc.oniceconnectionstatechange = () => {
         if (["failed", "closed", "disconnected"].includes(pc!.iceConnectionState)) drop();
       };
-      audio = document.createElement("audio");
+      if (!audio) {
+        audio = document.createElement("audio");
+        audio.hidden = true;
+        ownsAudio = true;
+        if (document.body) document.body.appendChild(audio);
+      }
       audio.autoplay = true;
+      audio.muted = false;
+      audio.setAttribute("playsinline", "");
+      if ("playsInline" in audio) {
+        (audio as HTMLAudioElement & { playsInline: boolean }).playsInline = true;
+      }
+      this.audioElement = audio;
       pc.ontrack = (event) => {
-        if (!transport.signal.aborted && audio && event.streams[0]) {
-          audio.srcObject = event.streams[0];
-          void audio.play().catch(() => {});
-        }
+        if (transport.signal.aborted || !audio) return;
+        const remoteStream =
+          event.streams?.[0] ?? (event.track ? new MediaStream([event.track]) : null);
+        if (!remoteStream) return;
+        audio.srcObject = remoteStream;
+        audio.muted = false;
+        void Promise.resolve(audio.play()).then(
+          () => {
+            if (!transport.signal.aborted) callbacks?.onAudioBlocked?.(false);
+          },
+          () => {
+            if (!transport.signal.aborted) callbacks?.onAudioBlocked?.(true);
+          },
+        );
       };
       for (const track of stream.getTracks()) pc.addTrack(track, stream);
       this.dataChannel = pc.createDataChannel("oai-events");
@@ -356,6 +386,18 @@ export class VoiceLiveClient {
 
   setMuted(muted: boolean): void {
     for (const track of this.mediaStream?.getAudioTracks() ?? []) track.enabled = !muted;
+  }
+
+  async resumeAudio(): Promise<boolean> {
+    const audio = this.audioElement;
+    if (!audio) return false;
+    audio.muted = false;
+    try {
+      await audio.play();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   interruptPlayback(): void {

@@ -2844,7 +2844,11 @@ function ComposerImpl(
   const [dictating, setDictating] = useState(false);
   // Session-scoped voice conversation dock (Turn-based cascaded / OpenAI Realtime).
   const [voiceConversationOpen, setVoiceConversationOpen] = useState(false);
-  useEffect(() => setVoiceConversationOpen(false), [conversationId]);
+  const [voiceDockMicActive, setVoiceDockMicActive] = useState(false);
+  useEffect(() => {
+    setVoiceConversationOpen(false);
+    setVoiceDockMicActive(false);
+  }, [conversationId]);
   // On mobile, programmatic focus immediately summons the software keyboard.
   // Keep desktop's fast-type affordance, but let mobile users explicitly tap
   // the composer when switching back from Terminal or changing sessions.
@@ -4572,7 +4576,12 @@ function ComposerImpl(
               return onSend(text, undefined, undefined, stableId);
             }}
             onInterruptAgent={isWorking ? onStop : undefined}
-            onClose={() => setVoiceConversationOpen(false)}
+            onBeforeMicStart={() => micRef.current?.endTake()}
+            onMicActiveChange={setVoiceDockMicActive}
+            onClose={() => {
+              setVoiceDockMicActive(false);
+              setVoiceConversationOpen(false);
+            }}
           />
         </div>
       )}
@@ -4945,7 +4954,13 @@ function ComposerImpl(
                 ref={micRef}
                 className="size-8 md:size-7"
                 enableHotkey
-                disabled={disabled || isReadOnly || hasPendingElicitation || composerLockedByBtw}
+                disabled={
+                  disabled ||
+                  isReadOnly ||
+                  hasPendingElicitation ||
+                  composerLockedByBtw ||
+                  voiceDockMicActive
+                }
                 onVoiceStart={() => {
                   voiceSnapshotRef.current = value;
                 }}
