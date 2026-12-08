@@ -27,8 +27,8 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { BotIcon, FileTextIcon, Loader2Icon, XIcon } from "lucide-react";
-import { Tooltip, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { AudioLinesIcon, BotIcon, FileTextIcon, Loader2Icon, XIcon } from "lucide-react";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   composerSendShortcutKeys,
   ESC_KEY,
@@ -266,6 +266,7 @@ import {
   type WorkspaceFile,
 } from "@/hooks/useWorkspaceChangedFiles";
 import { ComposerMicButton, type ComposerMicButtonHandle } from "@/components/ComposerMicButton";
+import { VoiceConversationPanel } from "@/components/VoiceConversationPanel";
 import { ComposerAttachments } from "@/components/ComposerAttachments";
 import { ComposerLocalReviewChips } from "@/components/composer/ComposerLocalReviewChips";
 import { isSubagentRoutingSession } from "@/components/CostRoutingControl";
@@ -2826,6 +2827,8 @@ function ComposerImpl(
   const micRef = useRef<ComposerMicButtonHandle>(null);
   // While dictation listens, Esc cancels the take instead of interrupting the turn.
   const [dictating, setDictating] = useState(false);
+  // Session-scoped voice conversation dock (Slice 3 cascaded / Slice 4 GPT-Live).
+  const [voiceConversationOpen, setVoiceConversationOpen] = useState(false);
   // On mobile, programmatic focus immediately summons the software keyboard.
   // Keep desktop's fast-type affordance, but let mobile users explicitly tap
   // the composer when switching back from Terminal or changing sessions.
@@ -4525,6 +4528,20 @@ function ComposerImpl(
           </ComposerWorkspaceBar>
         )}
       </div>
+      {voiceConversationOpen && composerSession?.id && !isReadOnly && !composerLockedByBtw && (
+        <div className={cn("mx-auto", COMPOSER_COLUMN_WIDTH)}>
+          <VoiceConversationPanel
+            sessionId={composerSession.id}
+            sessionLabel={composerSession.title || composerSession.id}
+            isAgentRunning={isWorking}
+            onSendTurn={(text) => {
+              onSend(text);
+            }}
+            onInterruptAgent={isWorking ? onStop : undefined}
+            onClose={() => setVoiceConversationOpen(false)}
+          />
+        </div>
+      )}
       <ChatComposer
         appearance={isMobile ? "glass" : "default"}
         hasContent={
@@ -4933,6 +4950,32 @@ function ComposerImpl(
                   submit({ voiceDraft, resetNativeInputSession: true });
                 }}
               />
+              {composerSession?.id && !isReadOnly && !composerLockedByBtw && (
+                <TooltipProvider>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant={voiceConversationOpen ? "secondary" : "ghost"}
+                        disabled={disabled || hasPendingElicitation}
+                        aria-pressed={voiceConversationOpen}
+                        aria-label="Voice conversation"
+                        data-testid="composer-voice-conversation-toggle"
+                        onClick={() => setVoiceConversationOpen((open) => !open)}
+                        className="size-8 mobile-touch-target md:size-7"
+                      >
+                        <AudioLinesIcon className="size-4" data-icon-size="16" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      {voiceConversationOpen
+                        ? "Hide voice conversation"
+                        : "Voice conversation (Turn-based or GPT-Live)"}
+                    </TooltipContent>
+                  </Tooltip>
+                </TooltipProvider>
+              )}
               <TooltipProvider>
                 <Tooltip>
                   <TooltipTrigger asChild>

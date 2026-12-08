@@ -45,6 +45,11 @@ import {
 } from "@/lib/voicePreferences";
 import {
   VOICE_CLOUD_OPT_IN_ENTRY,
+  VOICE_CONVERSATION_CONFIRM_ENTRY,
+  VOICE_CONVERSATION_MODE_ENTRY,
+  VOICE_CONVERSATION_MODEL_ENTRY,
+  VOICE_CONVERSATION_TURN_MODE_ENTRY,
+  VOICE_CONVERSATION_VOICE_ENTRY,
   VOICE_STT_KEYTERMS_ENTRY,
   VOICE_STT_LANGUAGE_ENTRY,
   VOICE_STT_MODEL_ENTRY,
@@ -205,6 +210,7 @@ export function SettingsVoiceSection() {
 
   const sttProviders = useMemo(() => caps?.transcription_providers ?? [], [caps]);
   const ttsProviders = useMemo(() => caps?.synthesis_providers ?? [], [caps]);
+  const conversationProviders = useMemo(() => caps?.conversation_providers ?? [], [caps]);
   const profiles = useMemo(() => caps?.profiles ?? [], [caps]);
 
   const selectedSttDescriptor = useMemo(
@@ -214,6 +220,10 @@ export function SettingsVoiceSection() {
   const selectedTtsDescriptor = useMemo(
     () => findProvider(ttsProviders, prefs.tts_provider),
     [ttsProviders, prefs.tts_provider],
+  );
+  const openaiLiveDescriptor = useMemo(
+    () => findProvider(conversationProviders, "openai-live"),
+    [conversationProviders],
   );
 
   const cloudPolicyAllows = caps?.allow_cloud !== false;
@@ -799,6 +809,176 @@ export function SettingsVoiceSection() {
               )}
               {isTestingAudio ? "Stop test" : "Test read aloud"}
             </Button>
+          </div>
+        </SettingsGroup>
+      </div>
+
+      {/* Voice Conversation (Slices 3 & 4) */}
+      <div className="mt-6">
+        <SettingsGroup
+          title="Voice Conversation (Turn-based & GPT-Live)"
+          testId="settings-group-voice-conversation"
+        >
+          <SettingsItem entry={VOICE_CONVERSATION_MODE_ENTRY}>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <SettingsEntryLabel entry={VOICE_CONVERSATION_MODE_ENTRY} />
+              <Select
+                value={prefs.conversation_mode}
+                onValueChange={(value) => {
+                  const nextMode = value === "live" ? "live" : "cascaded";
+                  void persistPrefs({
+                    ...prefs,
+                    profile: "custom",
+                    conversation_mode: nextMode,
+                    conversation_provider: nextMode === "live" ? "openai-live" : "cascaded",
+                    conversation_model:
+                      nextMode === "live"
+                        ? (prefs.conversation_model ?? openaiLiveDescriptor?.default_model ?? null)
+                        : prefs.conversation_model,
+                    conversation_voice:
+                      nextMode === "live"
+                        ? (prefs.conversation_voice ?? openaiLiveDescriptor?.default_voice ?? null)
+                        : prefs.conversation_voice,
+                  });
+                }}
+              >
+                <SelectTrigger
+                  {...settingsControlProps(VOICE_CONVERSATION_MODE_ENTRY)}
+                  className="w-60"
+                  data-testid="voice-conversation-mode-select"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="cascaded">Turn-based (STT → Agent → TTS)</SelectItem>
+                  <SelectItem
+                    value="live"
+                    disabled={openaiLiveDescriptor ? !openaiLiveDescriptor.available : false}
+                  >
+                    Live (OpenAI GPT-Live WebRTC)
+                    {openaiLiveDescriptor && !openaiLiveDescriptor.available
+                      ? " (Unavailable)"
+                      : ""}
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <p className="mt-2 text-xs text-muted-foreground">
+              Open a session and click the waveform button beside the composer microphone to start a
+              voice conversation attached to that agent.
+            </p>
+          </SettingsItem>
+
+          <div className="mt-4 border-t border-border pt-4">
+            <SettingsItem entry={VOICE_CONVERSATION_TURN_MODE_ENTRY}>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <SettingsEntryLabel entry={VOICE_CONVERSATION_TURN_MODE_ENTRY} />
+                <Select
+                  value={prefs.conversation_turn_mode}
+                  onValueChange={(value) =>
+                    void persistPrefs({
+                      ...prefs,
+                      profile: "custom",
+                      conversation_turn_mode: value === "silence" ? "silence" : "manual",
+                    })
+                  }
+                >
+                  <SelectTrigger
+                    {...settingsControlProps(VOICE_CONVERSATION_TURN_MODE_ENTRY)}
+                    className="w-60"
+                    data-testid="voice-conversation-turn-mode-select"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="manual">Manual confirm (Push-to-talk)</SelectItem>
+                    <SelectItem value="silence">Auto-send after silence pause</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </SettingsItem>
+          </div>
+
+          {openaiLiveDescriptor && openaiLiveDescriptor.models.length > 0 && (
+            <div className="mt-4 border-t border-border pt-4">
+              <SettingsItem entry={VOICE_CONVERSATION_MODEL_ENTRY}>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <SettingsEntryLabel entry={VOICE_CONVERSATION_MODEL_ENTRY} />
+                  <Select
+                    value={prefs.conversation_model ?? openaiLiveDescriptor.default_model ?? ""}
+                    onValueChange={(value) =>
+                      void persistPrefs({ ...prefs, profile: "custom", conversation_model: value })
+                    }
+                  >
+                    <SelectTrigger
+                      {...settingsControlProps(VOICE_CONVERSATION_MODEL_ENTRY)}
+                      className="w-60"
+                      data-testid="voice-conversation-model-select"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {openaiLiveDescriptor.models.map((model) => (
+                        <SelectItem key={model} value={model}>
+                          {model}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </SettingsItem>
+            </div>
+          )}
+
+          {openaiLiveDescriptor && openaiLiveDescriptor.voices.length > 0 && (
+            <div className="mt-4 border-t border-border pt-4">
+              <SettingsItem entry={VOICE_CONVERSATION_VOICE_ENTRY}>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <SettingsEntryLabel entry={VOICE_CONVERSATION_VOICE_ENTRY} />
+                  <Select
+                    value={prefs.conversation_voice ?? openaiLiveDescriptor.default_voice ?? ""}
+                    onValueChange={(value) =>
+                      void persistPrefs({ ...prefs, profile: "custom", conversation_voice: value })
+                    }
+                  >
+                    <SelectTrigger
+                      {...settingsControlProps(VOICE_CONVERSATION_VOICE_ENTRY)}
+                      className="w-60"
+                      data-testid="voice-conversation-voice-select"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {openaiLiveDescriptor.voices.map((voice) => (
+                        <SelectItem key={voice.id} value={voice.id}>
+                          {voice.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </SettingsItem>
+            </div>
+          )}
+
+          <div className="mt-4 border-t border-border pt-4">
+            <SettingsItem entry={VOICE_CONVERSATION_CONFIRM_ENTRY}>
+              <div className="flex items-start justify-between gap-4">
+                <SettingsEntryLabel entry={VOICE_CONVERSATION_CONFIRM_ENTRY} />
+                <Switch
+                  {...settingsControlProps(VOICE_CONVERSATION_CONFIRM_ENTRY)}
+                  data-testid="voice-conversation-confirm-switch"
+                  checked={prefs.conversation_confirm_dispatch}
+                  onCheckedChange={(checked) =>
+                    void persistPrefs({
+                      ...prefs,
+                      profile: "custom",
+                      conversation_confirm_dispatch: checked,
+                    })
+                  }
+                />
+              </div>
+            </SettingsItem>
           </div>
         </SettingsGroup>
       </div>

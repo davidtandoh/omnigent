@@ -13,15 +13,25 @@ Routes mounted under ``/v1``:
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
 import logging
 import os
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import (
+    APIRouter,
+    HTTPException,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+    WebSocketException,
+)
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette import status
 
 from omnigent.debug_logging import debug_event
 from omnigent.errors import ErrorCode, OmnigentError
@@ -43,6 +53,7 @@ from omnigent.server.voice import (
     store_voice_credential,
     voice_capabilities,
 )
+from omnigent.server.voice_live import MAX_SDP_CHARS, VoiceLiveManager, extract_auth_headers
 from omnigent.server.voice_stt import VoiceProviderError
 from omnigent.server.voice_tts import (
     SynthesisProvider,
@@ -92,17 +103,51 @@ class VoiceSettingsPayload(BaseModel):
     tts_voice: str | None = Field(default=None, max_length=64)
     tts_speed: float = Field(default=DEFAULT_TTS_SPEED, ge=MIN_TTS_SPEED, le=MAX_TTS_SPEED)
     tts_sanitize_mode: str = Field(default=DEFAULT_SANITIZE_MODE, max_length=32)
+    conversation_mode: str = Field(default="cascaded", max_length=32)
+    conversation_provider: str = Field(default="cascaded", max_length=64)
+    conversation_model: str | None = Field(default=None, max_length=128)
+    conversation_voice: str | None = Field(default=None, max_length=64)
+    conversation_turn_mode: str = Field(default="manual", max_length=32)
+    conversation_confirm_dispatch: bool = True
     cloud_opt_in: bool = False
 
 
+class CreateVoiceSessionPayload(BaseModel):
+    """Request payload for ``POST /v1/voice/sessions``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target_session_id: str = Field(min_length=1, max_length=128)
+    model: str | None = Field(default=None, max_length=128)
+    voice: str | None = Field(default=None, max_length=64)
+    confirm_dispatch: bool = True
+
+
+class NegotiateVoiceSessionPayload(BaseModel):
+    """WebRTC SDP offer payload for ``POST /v1/voice/sessions/{id}/negotiate``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sdp: str = Field(min_length=1, max_length=MAX_SDP_CHARS)
+
+
 def _http_status_for_voice_error(code: str) -> int:
-    if code in {"empty_text", "invalid_voice", "unsupported_provider", "unknown_profile"}:
+    if code in {
+        "empty_text",
+        "invalid_voice",
+        "unsupported_provider",
+        "unknown_profile",
+        "invalid_sdp",
+        "invalid_state",
+    }:
         return 400
+    if code == "not_found":
+        return 404
     if code in {"auth_failed", "api_key_missing"}:
         return 503
-    if code in {"voice_disabled", "cloud_disabled", "provider_disabled"}:
+    if code in {"voice_disabled", "cloud_disabled", "provider_disabled", "forbidden"}:
         return 403
-    if code == "rate_limited":
+    if code in {"rate_limited", "capacity_reached"}:
         return 429
     if code == "model_unavailable":
         return 400
@@ -140,10 +185,12 @@ def create_voice_router(
     server_config: Mapping[str, Any] | None = None,
     user_settings_store: UserSettingsStore | None = None,
     tts_provider_resolver: Callable[[str], SynthesisProvider] | None = None,
+    live_manager: VoiceLiveManager | None = None,
 ) -> APIRouter:
-    """Build the router carrying voice capabilities, TTS, and user voice settings."""
+    """Build the router for voice capabilities, TTS, live sessions, and settings."""
     router = APIRouter()
     tts_slots = asyncio.Semaphore(_max_tts_streams())
+    manager = live_manager or VoiceLiveManager(server_config=server_config)
 
     @router.get("/voice/capabilities")
     async def get_voice_capabilities(request: Request) -> dict[str, Any]:
@@ -364,5 +411,130 @@ def create_voice_router(
                 "X-Voice-Provider": stream.provider_id,
             },
         )
+
+    @router.post("/voice/sessions", status_code=201)
+    async def create_voice_session(
+        request: Request, body: CreateVoiceSessionPayload
+    ) -> dict[str, Any]:
+        """Create an authorized, session-bound GPT-Live conversation session."""
+        user_id = require_user(request, auth_provider)
+        try:
+            session = await manager.create_session(
+                actor_user_id=user_id,
+                target_session_id=body.target_session_id.strip(),
+                model=body.model,
+                voice=body.voice,
+                confirm_dispatch=body.confirm_dispatch,
+                auth_headers=extract_auth_headers(request.headers),
+            )
+            return session.snapshot()
+        except VoiceProviderError as exc:
+            raise HTTPException(
+                status_code=_http_status_for_voice_error(exc.code), detail=exc.safe_message
+            ) from exc
+
+    @router.get("/voice/sessions/{voice_session_id}")
+    async def get_voice_session(request: Request, voice_session_id: str) -> dict[str, Any]:
+        """Return bounded live session context and outstanding receipts (rechecks auth)."""
+        user_id = require_user(request, auth_provider)
+        try:
+            session = await manager.get_session(
+                voice_session_id, actor_user_id=user_id, require_level="read"
+            )
+            return session.snapshot()
+        except VoiceProviderError as exc:
+            raise HTTPException(
+                status_code=_http_status_for_voice_error(exc.code), detail=exc.safe_message
+            ) from exc
+
+    @router.post("/voice/sessions/{voice_session_id}/negotiate")
+    async def negotiate_voice_session(
+        request: Request, voice_session_id: str, body: NegotiateVoiceSessionPayload
+    ) -> dict[str, Any]:
+        """Relay WebRTC SDP offer to OpenAI and attach server-side sideband control."""
+        user_id = require_user(request, auth_provider)
+        try:
+            return await manager.negotiate_webrtc(
+                voice_session_id, actor_user_id=user_id, sdp_offer=body.sdp
+            )
+        except VoiceProviderError as exc:
+            raise HTTPException(
+                status_code=_http_status_for_voice_error(exc.code), detail=exc.safe_message
+            ) from exc
+
+    @router.post("/voice/sessions/{voice_session_id}/receipts/{receipt_id}/confirm")
+    async def confirm_voice_receipt(
+        request: Request, voice_session_id: str, receipt_id: str
+    ) -> dict[str, Any]:
+        """Explicitly confirm and dispatch a pending live voice delegation receipt."""
+        user_id = require_user(request, auth_provider)
+        try:
+            return await manager.confirm_receipt(
+                voice_session_id,
+                receipt_id,
+                actor_user_id=user_id,
+                auth_headers=extract_auth_headers(request.headers),
+            )
+        except VoiceProviderError as exc:
+            raise HTTPException(
+                status_code=_http_status_for_voice_error(exc.code), detail=exc.safe_message
+            ) from exc
+
+    @router.post("/voice/sessions/{voice_session_id}/receipts/{receipt_id}/cancel")
+    async def cancel_voice_receipt(
+        request: Request, voice_session_id: str, receipt_id: str
+    ) -> dict[str, Any]:
+        """Cancel a pending live voice delegation receipt without dispatching."""
+        user_id = require_user(request, auth_provider)
+        try:
+            return await manager.cancel_receipt(
+                voice_session_id, receipt_id, actor_user_id=user_id
+            )
+        except VoiceProviderError as exc:
+            raise HTTPException(
+                status_code=_http_status_for_voice_error(exc.code), detail=exc.safe_message
+            ) from exc
+
+    @router.delete("/voice/sessions/{voice_session_id}")
+    async def close_voice_session(request: Request, voice_session_id: str) -> dict[str, Any]:
+        """Close the live voice session & sideband without cancelling coding agent work."""
+        user_id = require_user(request, auth_provider)
+        try:
+            return await manager.close_session(voice_session_id, actor_user_id=user_id)
+        except VoiceProviderError as exc:
+            raise HTTPException(
+                status_code=_http_status_for_voice_error(exc.code), detail=exc.safe_message
+            ) from exc
+
+    @router.websocket("/voice/sessions/{voice_session_id}/events")
+    async def voice_session_events(websocket: WebSocket, voice_session_id: str) -> None:
+        """Stream normalized live voice captions and delegation receipt events."""
+        user_id: str | None = None
+        if auth_provider is not None:
+            user_id = auth_provider.get_user_id(websocket)
+            if user_id is None:
+                raise WebSocketException(
+                    code=status.WS_1008_POLICY_VIOLATION,
+                    reason="authentication required",
+                )
+        try:
+            await manager.get_session(
+                voice_session_id, actor_user_id=user_id, require_level="read"
+            )
+        except VoiceProviderError:
+            raise WebSocketException(
+                code=status.WS_1008_POLICY_VIOLATION,
+                reason="voice session unavailable",
+            ) from None
+
+        await websocket.accept()
+        try:
+            async for event in manager.subscribe_events(voice_session_id, actor_user_id=user_id):
+                await websocket.send_text(json.dumps(event))
+        except WebSocketDisconnect:
+            return
+        except Exception:  # noqa: BLE001
+            with contextlib.suppress(RuntimeError):
+                await websocket.close()
 
     return router

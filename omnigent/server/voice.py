@@ -39,7 +39,9 @@ PROVIDER_BROWSER = "browser"
 PROVIDER_SHERPA = ENGINE_SHERPA
 PROVIDER_REMOTE = ENGINE_REMOTE
 PROVIDER_OPENAI = "openai"
+PROVIDER_OPENAI_LIVE = "openai-live"
 PROVIDER_ELEVENLABS = "elevenlabs"
+PROVIDER_CASCADED = "cascaded"
 PROVIDER_FAKE = ENGINE_FAKE
 
 # Stable machine-readable unavailability reasons (supplementing dictation.py).
@@ -57,6 +59,7 @@ OPENAI_BASE_URL_ENV = "OMNIGENT_VOICE_OPENAI_BASE_URL"
 OPENAI_STT_MODEL_ENV = "OMNIGENT_VOICE_OPENAI_STT_MODEL"
 OPENAI_TTS_MODEL_ENV = "OMNIGENT_VOICE_OPENAI_TTS_MODEL"
 OPENAI_TTS_VOICE_ENV = "OMNIGENT_VOICE_OPENAI_TTS_VOICE"
+OPENAI_LIVE_MODEL_ENV = "OMNIGENT_VOICE_OPENAI_LIVE_MODEL"
 
 ELEVENLABS_API_KEY_ENV = "ELEVENLABS_API_KEY"
 ELEVENLABS_VOICE_API_KEY_ENV = "OMNIGENT_VOICE_ELEVENLABS_API_KEY"
@@ -84,6 +87,11 @@ DEFAULT_OPENAI_TTS_MODELS: tuple[str, ...] = (
     "gpt-4o-mini-tts",
     "tts-1",
     "tts-1-hd",
+)
+DEFAULT_OPENAI_LIVE_MODELS: tuple[str, ...] = (
+    "gpt-live-1.1",
+    "gpt-realtime",
+    "gpt-4o-realtime-preview",
 )
 DEFAULT_OPENAI_VOICES: tuple[tuple[str, str], ...] = (
     ("coral", "Coral"),
@@ -132,6 +140,8 @@ DEFAULT_TTS_SPEED = 1.0
 DEFAULT_SANITIZE_MODE = "speech_safe"
 VALID_SANITIZE_MODES = frozenset({"speech_safe", "plain"})
 VALID_TURN_DETECTION_MODES = frozenset({"server_vad", "manual"})
+VALID_CONVERSATION_MODES = frozenset({"cascaded", "live"})
+VALID_CONVERSATION_TURN_MODES = frozenset({"manual", "silence"})
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 _SAFE_VOICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -315,6 +325,8 @@ class CloudProviderConfig:
     default_tts_model: str
     voices: tuple[VoiceOption, ...]
     default_voice: str
+    live_models: tuple[str, ...] = ()
+    default_live_model: str | None = None
     timeout_s: float = 15.0
 
     @property
@@ -386,6 +398,7 @@ class VoiceProfileSpec:
     label: str
     transcription: VoiceRoleSpec | None = None
     synthesis: VoiceRoleSpec | None = None
+    conversation: VoiceRoleSpec | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -393,6 +406,7 @@ class VoiceProfileSpec:
             "label": self.label,
             "transcription": self.transcription.to_dict() if self.transcription else None,
             "synthesis": self.synthesis.to_dict() if self.synthesis else None,
+            "conversation": self.conversation.to_dict() if self.conversation else None,
         }
 
 
@@ -494,6 +508,8 @@ def _parse_cloud_provider(
     default_tts_models: tuple[str, ...],
     tts_voice_env: str,
     default_voices: tuple[tuple[str, str], ...],
+    live_model_env: str | None = None,
+    default_live_models: tuple[str, ...] = (),
 ) -> CloudProviderConfig:
     cfg = raw if isinstance(raw, Mapping) else {}
     enabled = cfg.get("enabled", True) is not False
@@ -552,6 +568,19 @@ def _parse_cloud_provider(
     if default_voice not in {v.id for v in voices} and _SAFE_VOICE_ID_RE.match(default_voice):
         voices = (VoiceOption(id=default_voice, label=default_voice), *voices)
 
+    live_models = _coerce_str_tuple(cfg.get("live_models"), default_live_models)
+    default_live_model: str | None = None
+    if live_models or live_model_env:
+        env_live = os.environ.get(live_model_env, "").strip() if live_model_env else ""
+        cfg_live = (
+            str(cfg.get("default_live_model", "")).strip()
+            if isinstance(cfg.get("default_live_model"), str)
+            else ""
+        )
+        default_live_model = env_live or cfg_live or (live_models[0] if live_models else None)
+        if default_live_model and default_live_model not in live_models:
+            live_models = (default_live_model, *live_models)
+
     timeout_raw = cfg.get("timeout_s", 15.0)
     timeout_s = (
         float(timeout_raw)
@@ -573,6 +602,8 @@ def _parse_cloud_provider(
         default_tts_model=default_tts_model,
         voices=voices,
         default_voice=default_voice,
+        live_models=live_models,
+        default_live_model=default_live_model,
         timeout_s=min(timeout_s, 60.0),
     )
 
@@ -601,6 +632,8 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
         default_tts_models=DEFAULT_OPENAI_TTS_MODELS,
         tts_voice_env=OPENAI_TTS_VOICE_ENV,
         default_voices=DEFAULT_OPENAI_VOICES,
+        live_model_env=OPENAI_LIVE_MODEL_ENV,
+        default_live_models=DEFAULT_OPENAI_LIVE_MODELS,
     )
     elevenlabs_cfg = _parse_cloud_provider(
         PROVIDER_ELEVENLABS,
@@ -633,6 +666,7 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
                 label=label,
                 transcription=_parse_role(raw_profile.get("transcription")),
                 synthesis=_parse_role(raw_profile.get("synthesis")),
+                conversation=_parse_role(raw_profile.get("conversation")),
             )
 
     if DEFAULT_VOICE_PROFILE not in profiles:
@@ -864,6 +898,53 @@ def voice_capabilities(
         },
     ]
 
+    conversation_providers: list[dict[str, Any]] = [
+        {
+            "id": PROVIDER_CASCADED,
+            "label": "Turn-based (STT → Agent → TTS)",
+            "roles": ["conversation"],
+            "available": cfg.enabled,
+            "unavailable_reason": None if cfg.enabled else REASON_VOICE_DISABLED,
+            "external_data": False,
+            "data_destination": "Uses selected dictation & read-aloud providers",
+            "streaming": True,
+            "models": [],
+            "default_model": None,
+            "voices": [],
+            "default_voice": None,
+            "supports_language": True,
+            "supports_keyterms": True,
+            "supports_speed": True,
+            "transport": "cascaded",
+            "turn_modes": ["manual", "silence"],
+            "supports_barge_in": False,
+            "supports_delegation": False,
+        },
+        {
+            "id": PROVIDER_OPENAI_LIVE,
+            "label": "OpenAI GPT-Live (WebRTC + Sideband)",
+            "roles": ["conversation"],
+            "available": openai_ok,
+            "unavailable_reason": openai_reason,
+            "external_data": True,
+            "data_destination": "OpenAI Realtime WebRTC + server sideband",
+            "streaming": True,
+            "models": list(cfg.openai.live_models) if cfg.openai else [],
+            "default_model": cfg.openai.default_live_model if cfg.openai else None,
+            "voices": [v.to_dict() for v in cfg.openai.voices] if cfg.openai else [],
+            "default_voice": cfg.openai.default_voice if cfg.openai else None,
+            "supports_language": False,
+            "supports_keyterms": False,
+            "supports_speed": False,
+            "transport": "webrtc_sideband",
+            "turn_modes": ["full_duplex"],
+            "supports_barge_in": True,
+            "supports_delegation": True,
+            "credential_source": openai_cred_source,
+            "can_manage_credentials": manage_allowed,
+        },
+    ]
+
     default_dictation_available, _ = engine_availability()
     return {
         "enabled": cfg.enabled,
@@ -874,6 +955,7 @@ def voice_capabilities(
         "profiles": [profile.to_dict() for profile in cfg.profiles.values()],
         "transcription_providers": transcription_providers,
         "synthesis_providers": synthesis_providers,
+        "conversation_providers": conversation_providers,
     }
 
 
@@ -928,6 +1010,12 @@ def default_voice_settings() -> dict[str, Any]:
         "tts_voice": None,
         "tts_speed": DEFAULT_TTS_SPEED,
         "tts_sanitize_mode": DEFAULT_SANITIZE_MODE,
+        "conversation_mode": "cascaded",
+        "conversation_provider": PROVIDER_CASCADED,
+        "conversation_model": None,
+        "conversation_voice": None,
+        "conversation_turn_mode": "manual",
+        "conversation_confirm_dispatch": True,
         "cloud_opt_in": False,
     }
 
@@ -1021,6 +1109,51 @@ def normalize_voice_settings(raw: Any) -> dict[str, Any]:
 
     cloud_opt_in = raw.get("cloud_opt_in") is True
 
+    conv_mode_raw = raw.get("conversation_mode", "cascaded")
+    conversation_mode = (
+        conv_mode_raw.strip().lower()
+        if isinstance(conv_mode_raw, str)
+        and conv_mode_raw.strip().lower() in VALID_CONVERSATION_MODES
+        else "cascaded"
+    )
+
+    valid_conv_providers = {PROVIDER_CASCADED, PROVIDER_OPENAI_LIVE}
+    conv_provider_raw = raw.get("conversation_provider", PROVIDER_CASCADED)
+    conversation_provider = (
+        conv_provider_raw.strip().lower()
+        if isinstance(conv_provider_raw, str)
+        and conv_provider_raw.strip().lower() in valid_conv_providers
+        else PROVIDER_CASCADED
+    )
+
+    conv_model_raw = raw.get("conversation_model")
+    conversation_model = (
+        conv_model_raw.strip()
+        if isinstance(conv_model_raw, str)
+        and conv_model_raw.strip()
+        and _SAFE_ID_RE.match(conv_model_raw.strip())
+        else None
+    )
+
+    conv_voice_raw = raw.get("conversation_voice")
+    conversation_voice = (
+        conv_voice_raw.strip()
+        if isinstance(conv_voice_raw, str)
+        and conv_voice_raw.strip()
+        and _SAFE_VOICE_ID_RE.match(conv_voice_raw.strip())
+        else None
+    )
+
+    conv_turn_raw = raw.get("conversation_turn_mode", "manual")
+    conversation_turn_mode = (
+        conv_turn_raw.strip().lower()
+        if isinstance(conv_turn_raw, str)
+        and conv_turn_raw.strip().lower() in VALID_CONVERSATION_TURN_MODES
+        else "manual"
+    )
+
+    conversation_confirm_dispatch = raw.get("conversation_confirm_dispatch") is not False
+
     return {
         "profile": profile,
         "stt_provider": stt_provider,
@@ -1032,6 +1165,12 @@ def normalize_voice_settings(raw: Any) -> dict[str, Any]:
         "tts_voice": tts_voice,
         "tts_speed": tts_speed,
         "tts_sanitize_mode": tts_sanitize_mode,
+        "conversation_mode": conversation_mode,
+        "conversation_provider": conversation_provider,
+        "conversation_model": conversation_model,
+        "conversation_voice": conversation_voice,
+        "conversation_turn_mode": conversation_turn_mode,
+        "conversation_confirm_dispatch": conversation_confirm_dispatch,
         "cloud_opt_in": cloud_opt_in,
     }
 
