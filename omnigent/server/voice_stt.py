@@ -37,7 +37,8 @@ from omnigent.server.voice import (
     to_websocket_base_url,
 )
 
-_logger = logging.getLogger(__name__)
+_transport_logger = logging.Logger("omnigent.voice.transport")
+_transport_logger.disabled = True
 
 OPENAI_PCM_RATE = 24_000
 ELEVENLABS_PCM_RATE = SAMPLE_RATE  # 16 kHz native
@@ -274,6 +275,7 @@ async def default_ws_connect(url: str, headers: dict[str, str], open_timeout: fl
     sig = inspect.signature(websockets.connect)
     kwargs: dict[str, Any] = {
         "ssl": build_tls_ssl_context(url),
+        "logger": _transport_logger,
         "open_timeout": open_timeout,
         "close_timeout": 3.0,
         "max_size": 4 * 1024 * 1024,
@@ -310,28 +312,12 @@ class _CloudSTTStreamBase:
         self._queue: asyncio.Queue[DictationStreamEvent | None] = asyncio.Queue(
             maxsize=MAX_EVENT_QUEUE_SIZE + 2
         )
-        self._emitted_segments: set[str] = set()
-        self._emitted_segment_order: deque[str] = deque()
         self._audio_bytes_sent = 0
         self._started = False
         self._stopping = False
         self._closed = False
         self._error: VoiceProviderError | None = None
-        self._stop_confirmed = False
         self._finish_event = asyncio.Event()
-
-    def _remember_segment(self, segment_id: str | None) -> bool:
-        """Return True if *segment_id* is new; False if already finalized."""
-        if not segment_id:
-            return True
-        if segment_id in self._emitted_segments:
-            return False
-        self._emitted_segments.add(segment_id)
-        self._emitted_segment_order.append(segment_id)
-        if len(self._emitted_segment_order) > MAX_DEDUP_SEGMENTS:
-            oldest = self._emitted_segment_order.popleft()
-            self._emitted_segments.discard(oldest)
-        return True
 
     def _enqueue_event(self, event: DictationStreamEvent) -> None:
         if self._error is not None or self._closed:
@@ -385,8 +371,6 @@ class _CloudSTTStreamBase:
         except VoiceProviderError:
             raise
         except TimeoutError as exc:
-            if self._stop_confirmed and self._error is None:
-                return ""
             raise VoiceProviderError("timeout", "Timed out finalizing dictation.") from exc
         except Exception as exc:
             raise VoiceProviderError("connection_failed", "Failed to finalize dictation.") from exc
@@ -456,6 +440,8 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
         self._api_key = api_key
         self._options = options
         self._resampler = Pcm16Resampler(in_rate=SAMPLE_RATE, out_rate=OPENAI_PCM_RATE)
+        self._emitted_segments: set[str] = set()
+        self._emitted_segment_order: deque[str] = deque()
         self._item_deltas: dict[str, str] = {}
         self._successors: dict[str | None, str] = {}
         self._transcripts: dict[str, str] = {}
@@ -466,7 +452,7 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
         self._awaiting_commit = False
 
     def _build_session_update(self) -> dict[str, Any]:
-        model = self._options.model or "gpt-live-transcribe"
+        model = self._options.model
         live = model == "gpt-live-transcribe"
         transcription: dict[str, Any] = {"model": model}
         if self._options.language:
@@ -624,7 +610,10 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
             ) is not None and item in self._transcripts:
                 del self._successors[self._last_item]
                 self._last_item = item
-                self._remember_segment(item)
+                self._emitted_segments.add(item)
+                self._emitted_segment_order.append(item)
+                if len(self._emitted_segment_order) > MAX_DEDUP_SEGMENTS:
+                    self._emitted_segments.discard(self._emitted_segment_order.popleft())
                 self._emit_final(self._transcripts.pop(item), segment_id=item)
             if max(len(self._successors), len(self._transcripts)) > MAX_DEDUP_SEGMENTS:
                 self._emit_error("transcript_overflow", "Too many pending dictation segments.")
@@ -732,11 +721,15 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
         self._options = options
         self._carry_byte = b""
         self._stop_commit_sent = False
+        self._manual_commit_confirmed = False
+        self._last_signal_sample = 0
+        self._confirmed_sample = 0
 
     def _build_url(self) -> str:
         ws_base = to_websocket_base_url(self._base_url)
-        params: dict[str, str | tuple[str, ...]] = {
-            "model_id": self._options.model or "scribe_v3_live",
+        params: dict[str, str | tuple[str, ...] | None] = {
+            "model_id": self._options.model,
+            "include_timestamps": "true",
             "audio_format": "pcm_16000",
             "commit_strategy": "manual" if self._options.turn_detection == "manual" else "vad",
         }
@@ -752,15 +745,48 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
             params["keyterms"] = self._options.keyterms
         return f"{ws_base}/v1/speech-to-text/realtime?{urlencode(params, doseq=True)}"
 
-    def _logging_rejected(self, event: Mapping[str, Any]) -> bool:
-        if self._options.enable_logging is not False:
-            return False
-        config = event.get("config")
-        return (isinstance(config, dict) and config.get("enable_logging") is True) or (
-            event.get("message_type") == "warning"
-            and "Zero retention mode was requested (enable_logging=false) but was not applied"
-            in str(event.get("warning", ""))
-        )
+    def _check_event(self, event: Mapping[str, Any]) -> None:
+        kind = event.get("message_type")
+        if self._options.enable_logging is False:
+            config = event.get("config")
+            if (
+                kind == "session_started"
+                and (not isinstance(config, Mapping) or config.get("enable_logging") is not False)
+            ) or (
+                kind == "warning"
+                and "Zero retention mode was requested (enable_logging=false) but was not applied"
+                in str(event.get("warning", ""))
+            ):
+                raise VoiceProviderError(
+                    "retention_unavailable",
+                    "ElevenLabs could not confirm zero-retention audio logging settings.",
+                )
+
+        if kind == "unaccepted_terms":
+            raise VoiceProviderError(
+                kind, "Accept the ElevenLabs account terms before starting dictation."
+            )
+        if kind == "queue_overflow":
+            raise VoiceProviderError(
+                kind, "ElevenLabs could not process incoming audio in time. Start a new take."
+            )
+        if kind in {
+            "error",
+            "auth_error",
+            "quota_exceeded",
+            "rate_limited",
+            "commit_throttled",
+            "input_error",
+            "transcriber_error",
+            "resource_exhausted",
+            "session_time_limit_exceeded",
+            "invalid_request",
+            "chunk_size_exceeded",
+            "insufficient_audio_activity",
+        }:
+            raise VoiceProviderError(
+                *classify_provider_error(provider=PROVIDER_ELEVENLABS, vendor_code=kind)
+            )
 
     async def start(self) -> None:
         url = self._build_url()
@@ -791,26 +817,9 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
                 event = _safe_json_loads(raw)
                 if event is None:
                     continue
-                mtype = str(event.get("message_type") or event.get("type") or "")
-                if self._logging_rejected(event):
-                    raise VoiceProviderError(
-                        "retention_unavailable", "ElevenLabs could not disable audio logging."
-                    )
-                if mtype == "session_started":
+                self._check_event(event)
+                if event.get("message_type") == "session_started":
                     break
-                if mtype in {
-                    "auth_error",
-                    "quota_exceeded",
-                    "rate_limited",
-                    "input_error",
-                    "error",
-                }:
-                    code, msg = classify_provider_error(
-                        provider=PROVIDER_ELEVENLABS,
-                        vendor_code=mtype,
-                        vendor_type=mtype,
-                    )
-                    raise VoiceProviderError(code, msg)
         except BaseException:
             await self.close()
             raise
@@ -837,6 +846,8 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
                 self._handle_vendor_event(event)
                 if self._error is not None:
                     return
+        except VoiceProviderError as exc:
+            self._emit_error(exc.code, exc.safe_message)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - network drop ends the take cleanly
@@ -847,46 +858,26 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
                 )
 
     def _handle_vendor_event(self, event: Mapping[str, Any]) -> None:
-        mtype = str(event.get("message_type") or event.get("type") or "")
-        if mtype == "partial_transcript":
-            # ElevenLabs partials are full replacement previews for the active segment.
-            text = str(event.get("text") or "").strip()
-            if self._stop_commit_sent and text:
-                self._stop_confirmed = False
-            self._emit_partial(text)
-            return
-
-        if self._logging_rejected(event):
-            self._emit_error(
-                "retention_unavailable", "ElevenLabs could not disable audio logging."
-            )
-            return
-
-        if mtype == "committed_transcript":
-            segment_id = event.get("segment_id")
-            if isinstance(segment_id, str) and not self._remember_segment(segment_id):
-                return
-            self._emit_final(str(event.get("text") or ""), segment_id=segment_id)
-            if self._stop_commit_sent:
-                self._stop_confirmed = True
+        self._check_event(event)
+        kind = event.get("message_type")
+        if kind == "partial_transcript":
+            self._emit_partial(str(event.get("text") or "").strip())
+        elif kind == "committed_transcript":
+            self._emit_final(str(event.get("text") or ""))
+            if (
+                self._stop_commit_sent
+                and self._options.turn_detection == "manual"
+                and self._audio_bytes_sent < ELEVENLABS_MANUAL_WINDOW_BYTES
+            ):
+                self._manual_commit_confirmed = True
+                self._finish_event.set()
+        elif kind == "committed_transcript_with_timestamps":
+            for word in event.get("words") or ():
+                end = word.get("end")
+                if isinstance(end, (int, float)) and 0 <= end <= MAX_AUDIO_SECONDS:
+                    end_sample = min(self._audio_bytes_sent // 2, round(end * ELEVENLABS_PCM_RATE))
+                    self._confirmed_sample = max(self._confirmed_sample, end_sample)
             self._finish_event.set()
-            return
-
-        if mtype in {
-            "auth_error",
-            "quota_exceeded",
-            "rate_limited",
-            "input_error",
-            "transcriber_error",
-            "commit_throttled",
-            "error",
-        }:
-            code, msg = classify_provider_error(
-                provider=PROVIDER_ELEVENLABS,
-                vendor_code=mtype,
-                vendor_type=mtype,
-            )
-            self._emit_error(code, msg)
 
     async def feed_pcm16(self, data: bytes) -> None:
         self._check_audio_budget(data)
@@ -901,6 +892,10 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
         if not buf:
             return
 
+        last_signal_byte = len(buf.rstrip(b"\0"))
+        if last_signal_byte:
+            start_sample = self._audio_bytes_sent // 2 - len(buf) // 2
+            self._last_signal_sample = start_sample + (last_signal_byte + 1) // 2
         await self._send_chunk(buf, commit=False)
 
     async def _send_chunk(self, data: bytes, *, commit: bool) -> None:
@@ -921,21 +916,13 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
             ) from exc
 
     async def _flush(self) -> None:
-        if self._audio_bytes_sent < 2:
+        if self._confirmed_sample >= self._last_signal_sample:
             return
         self._stop_commit_sent = True
-        try:
-            await self._send_chunk(b"", commit=True)
-        except BaseException:
-            self._stop_confirmed = False
-            raise
-        while True:
-            if (
-                self._stop_confirmed
-                and self._options.turn_detection == "manual"
-                and self._audio_bytes_sent < ELEVENLABS_MANUAL_WINDOW_BYTES
-            ):
-                return
+        await self._send_chunk(b"", commit=True)
+        while (
+            not self._manual_commit_confirmed and self._confirmed_sample < self._last_signal_sample
+        ):
             if self._error is not None:
                 raise self._error
             self._finish_event.clear()

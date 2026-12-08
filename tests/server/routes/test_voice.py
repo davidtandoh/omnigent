@@ -411,6 +411,7 @@ async def test_elevenlabs_tts_streams_audio_and_classifies_errors(
         seen_requests[0][0]
         == "https://api.elevenlabs.io/v1/text-to-speech/EXAVITQu4vr4xnSDxMaL/stream?enable_logging=false"
     )
+    assert seen_requests[0][2]["voice_settings"] == {"speed": 1.0}
     assert seen_requests[0][1]["xi-api-key"] == "el-tts-secret-456"
 
     # Rate limit error is classified cleanly without leaking credentials.
@@ -683,6 +684,66 @@ def test_authenticated_server_without_permission_store_cannot_write_keys(
     with TestClient(app) as tc, pytest.raises(OmnigentError) as denied:
         tc.delete("/v1/voice/providers/openai/credential")
     assert denied.value.code == ErrorCode.FORBIDDEN
+
+
+async def test_disconnect_cancels_synthesis_before_first_audio(
+    voice_store: UserSettingsStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from starlette.types import Message
+
+    monkeypatch.setenv("OMNIGENT_VOICE_MAX_TTS_STREAMS", "1")
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class WaitingProvider:
+        provider_id = "openai"
+
+        async def synthesize(self, options: SynthesisRequest) -> Any:
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+    provider = WaitingProvider()
+    app = FastAPI()
+    app.include_router(
+        create_voice_router(
+            auth_provider=_FixedUserAuthProvider("reader"),
+            server_config={"voice": {"allow_cloud": True}},
+            user_settings_store=voice_store,
+            tts_provider_resolver=lambda _: provider,
+        )
+    )
+    voice_store.save_voice_settings({"cloud_opt_in": True}, user_id="reader")
+
+    body = json.dumps({"provider": "openai", "text": "Hello"}).encode()
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/voice/tts",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json")],
+    }
+
+    async def receive() -> Message:
+        if not started.is_set() and not received.is_set():
+            received.set()
+            return {"type": "http.request", "body": body}
+        await started.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        pytest.fail("Audio was sent after disconnect")
+
+    for _ in range(2):
+        received = asyncio.Event()
+        started.clear()
+        cancelled.clear()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(app(scope, receive, send), timeout=2)
+        assert cancelled.is_set()
 
 
 async def test_read_aloud_releases_slot_before_first_body_write() -> None:

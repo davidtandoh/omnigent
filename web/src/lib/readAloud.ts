@@ -320,7 +320,7 @@ export async function startReadAloud(
       }
     }
     if (scope !== voiceScopeKey() || playbackSeq !== seq) return { ok: false };
-    const language = (prefs.stt_language ?? navigator.language).toLowerCase();
+    const language = navigator.language.toLowerCase();
     const localVoices = voices.filter((voice) => voice.localService);
     const voice =
       localVoices.find((v) => v.lang.toLowerCase() === language) ??

@@ -124,6 +124,35 @@ class VoiceCredentialPayload(BaseModel):
     api_key: str = Field(min_length=8, max_length=512, json_schema_extra={"writeOnly": True})
 
 
+async def _open_synthesis_stream(
+    request: Request, provider: SynthesisProvider, options: SynthesisRequest
+) -> SynthesisStream:
+    opening = asyncio.create_task(provider.synthesize(options))
+
+    async def watch_disconnect() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            continue
+        opening.cancel()
+
+    watcher = asyncio.create_task(watch_disconnect())
+    stream = None
+    try:
+        try:
+            stream = await opening
+        finally:
+            watcher.cancel()
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(watcher, return_exceptions=True)
+        if not watcher.cancelled():
+            raise asyncio.CancelledError
+        return stream
+    except BaseException:
+        if stream is not None:
+            with anyio.CancelScope(shield=True):
+                await stream.aclose()
+        raise
+
+
 class _VoiceStreamResponse(StreamingResponse):
     def __init__(
         self,
@@ -224,6 +253,10 @@ def create_voice_router(
             await asyncio.to_thread(store_voice_credential, normalized_provider, body.api_key)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (OmnigentError, OSError):
+            raise HTTPException(
+                503, "The server could not update the provider credential."
+            ) from None
         _logger.info(
             "voice provider credential updated: provider=%s",
             normalized_provider,
@@ -399,7 +432,9 @@ def create_voice_router(
                 provider = tts_provider_resolver(provider_id)
             else:
                 provider = resolve_tts_provider(provider_id, server_config=server_config)
-            stream = await provider.synthesize(
+            stream = await _open_synthesis_stream(
+                request,
+                provider,
                 SynthesisRequest(
                     text=body.text,
                     truncated=body.truncated,
@@ -407,7 +442,7 @@ def create_voice_router(
                     model=model,
                     voice=voice,
                     speed=speed,
-                )
+                ),
             )
         except asyncio.CancelledError:
             tts_slots.release()

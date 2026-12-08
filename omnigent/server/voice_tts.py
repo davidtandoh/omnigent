@@ -343,11 +343,7 @@ class ElevenLabsTTSEngine:
         payload = {
             "text": sanitized,
             "model_id": model,
-            "voice_settings": {
-                "stability": 0.45,
-                "similarity_boost": 0.75,
-                "speed": speed,
-            },
+            "voice_settings": {"speed": speed},
         }
         headers = {
             "xi-api-key": api_key,

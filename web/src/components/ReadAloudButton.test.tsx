@@ -78,6 +78,7 @@ vi.mock("@/lib/voicePreferences", async (importOriginal) => {
     useLiveVoiceCapabilities: () => mocks.serverInfo.voice,
     useVoicePreferences: () => ({
       ...original.DEFAULT_VOICE_PREFERENCES,
+      stt_language: "ja",
       tts_profile: mocks.cloud ? mocks.ttsProfile : "local",
       tts_provider: mocks.cloud ? "openai" : "browser",
       cloud_opt_in: mocks.cloud,

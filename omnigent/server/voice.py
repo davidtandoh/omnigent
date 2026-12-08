@@ -125,8 +125,10 @@ _SAFE_LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
 
 
 # Speech-safe text sanitization patterns.
-_FENCED_CODE_RE = re.compile(
-    r"(^|\n)[ \t]*(?:```|~~~)[^\n]*\n[\s\S]*?(?:\n[ \t]*(?:```|~~~)[ \t]*(?=\n|$)|$)"
+_FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+_FORMATTED_LABEL_RE = re.compile(r"(\*\*|__)([\w .-]+)([:=]?)\1")
+_SPEECH_AUTHORIZATION_RE = re.compile(
+    r"""(?i)\bauthorization\b["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]+)"""
 )
 _INDENTED_CODE_RE = re.compile(r"(?m)^(?:(?: {4}|\t)[^\n]*(?:\n|$))+")
 _PRIVATE_KEY_RE = re.compile(
@@ -197,7 +199,7 @@ def store_voice_credential(provider_id: str, api_key: str) -> None:
         raise ValueError("API key must not be empty or contain whitespace")
     from omnigent.onboarding import secrets
 
-    secrets.store_secret(secret_name, cleaned)
+    secrets.store_secret(secret_name, cleaned, require_keyring_confirmation=True)
 
 
 def delete_voice_credential(provider_id: str) -> None:
@@ -207,7 +209,7 @@ def delete_voice_credential(provider_id: str) -> None:
         raise ValueError(f"Unsupported voice credential provider: {provider_id!r}")
     from omnigent.onboarding import secrets
 
-    secrets.delete_secret(secret_name)
+    secrets.delete_secret(secret_name, require_keyring_confirmation=True)
 
 
 def _resolve_secret_with_source(
@@ -574,7 +576,11 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
     if isinstance(raw_profiles, Mapping):
         for profile_id, raw_profile in raw_profiles.items():
             pid = str(profile_id).strip()
-            if not pid or not _SAFE_ID_RE.match(pid) or not isinstance(raw_profile, Mapping):
+            if (
+                pid == "custom"
+                or not _SAFE_ID_RE.match(pid)
+                or not isinstance(raw_profile, Mapping)
+            ):
                 continue
             label = (
                 str(raw_profile.get("label", "")).strip()
@@ -1033,12 +1039,23 @@ def normalize_voice_settings(raw: Any) -> dict[str, Any]:
     }
 
 
-def _strip_markdown_tables(text: str) -> str:
-    """Replace pipe-delimited markdown tables with a concise spoken placeholder."""
+def _omit_markdown_blocks(text: str) -> str:
     lines = text.splitlines()
     out: list[str] = []
     idx = 0
+    fence = ""
     while idx < len(lines):
+        marker = _FENCE_RE.match(lines[idx])
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+            idx += 1
+            continue
+        if marker:
+            fence = marker[1]
+            out.append("Code block omitted.")
+            idx += 1
+            continue
         if idx + 1 < len(lines) and "|" in lines[idx] and _TABLE_SEP_RE.match(lines[idx + 1]):
             idx += 2
             while idx < len(lines) and "|" in lines[idx] and lines[idx].strip():
@@ -1056,11 +1073,12 @@ TRUNCATION_NOTICE = "... reply truncated for read-aloud"
 def sanitize_text_for_speech(text: str) -> str:
     """Return speech-safe prose before applying the provider length limit."""
     cleaned = _PRIVATE_KEY_RE.sub("Redacted private key.", text)
+    cleaned = _omit_markdown_blocks(cleaned)
+    cleaned = _FORMATTED_LABEL_RE.sub(r"\2\3", cleaned)
+    cleaned = _SPEECH_AUTHORIZATION_RE.sub("redacted secret", cleaned)
     cleaned = _SECRET_TOKEN_RE.sub("redacted secret", cleaned)
     cleaned = redact_log_text(cleaned).replace("[REDACTED]", "redacted secret")
-    cleaned = _FENCED_CODE_RE.sub(lambda m: f"{m.group(1)}Code block omitted.\n", cleaned)
     cleaned = _INDENTED_CODE_RE.sub("Code block omitted.\n", cleaned)
-    cleaned = _strip_markdown_tables(cleaned)
     cleaned = _MARKDOWN_LINK_RE.sub(r"\1", cleaned)
     cleaned = _BARE_URL_RE.sub("link", cleaned)
     cleaned = _INLINE_CODE_RE.sub(

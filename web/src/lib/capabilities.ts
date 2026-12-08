@@ -763,6 +763,13 @@ function parseVoiceRole(raw: unknown): VoiceRoleCapability | null {
 export function parseVoiceCapabilities(raw: unknown): VoiceCapabilities | null {
   if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
   const data = raw as Record<string, unknown>;
+  if (
+    typeof data.enabled !== "boolean" ||
+    !Array.isArray(data.profiles) ||
+    !Array.isArray(data.transcription_providers) ||
+    !Array.isArray(data.synthesis_providers)
+  )
+    return null;
   const profiles = Array.isArray(data.profiles)
     ? data.profiles.flatMap((p): VoiceProfileCapability[] => {
         if (p === null || typeof p !== "object" || Array.isArray(p)) return [];

@@ -13,6 +13,7 @@ import {
   parseVoiceCapabilities,
   type VoiceCapabilities,
   type VoiceProviderCapability,
+  type VoiceRoleCapability,
 } from "./capabilities";
 import { authenticatedFetch, getCurrentUserId, subscribeIdentity } from "./identity";
 import { getBasePath } from "./basePath";
@@ -139,7 +140,7 @@ export function voiceScopeKey(): string {
 function newVoiceState(scope: string) {
   return {
     scope,
-    preferences: DEFAULT_VOICE_PREFERENCES,
+    preferences: null as VoicePreferences | null,
     draft: null as VoicePreferences | null,
     capabilities: null as VoiceCapabilities | null,
     revision: 0,
@@ -196,7 +197,33 @@ export function useLiveVoiceCapabilities(): VoiceCapabilities | null {
 }
 
 export function readVoicePreferences(): VoicePreferences {
-  return state && isCurrent(state) ? state.preferences : DEFAULT_VOICE_PREFERENCES;
+  return (state && isCurrent(state) && state.preferences) || DEFAULT_VOICE_PREFERENCES;
+}
+
+export function useVoiceInputReady(): boolean {
+  return useSyncExternalStore(
+    subscribe,
+    () => Boolean(state && isCurrent(state) && state.preferences && state.capabilities),
+    () => false,
+  );
+}
+
+function parseServerPreferences(raw: unknown): VoicePreferences {
+  if (
+    !raw ||
+    typeof raw !== "object" ||
+    !("stt_provider" in raw) ||
+    typeof raw.stt_provider !== "string" ||
+    !VALID_STT_PROVIDERS.has(raw.stt_provider) ||
+    !("tts_provider" in raw) ||
+    typeof raw.tts_provider !== "string" ||
+    !VALID_TTS_PROVIDERS.has(raw.tts_provider) ||
+    !("cloud_opt_in" in raw) ||
+    typeof raw.cloud_opt_in !== "boolean"
+  ) {
+    throw new Error("Server returned invalid voice settings.");
+  }
+  return normalizeVoicePreferences(raw);
 }
 
 export function resetVoicePreferencesCache(): void {
@@ -231,7 +258,7 @@ export async function fetchVoiceSettings(): Promise<VoicePreferences | null> {
   try {
     const res = await authenticatedFetch("/v1/settings/voice");
     if (!res.ok) return null;
-    const saved = normalizeVoicePreferences(await res.json());
+    const saved = parseServerPreferences(await res.json());
     if (!isCurrent(owner) || version !== owner.revision) return null;
     owner.preferences = saved;
     notifyListeners();
@@ -248,7 +275,7 @@ export function saveVoiceSettings(
   const owner = currentState(scope);
   const version = ++owner.revision;
   owner.draft = normalizeVoicePreferences({ ...(owner.draft ?? owner.preferences), ...patch });
-  owner.preferences = { ...owner.preferences, cloud_opt_in: false };
+  if (owner.preferences) owner.preferences = { ...owner.preferences, cloud_opt_in: false };
   notifyListeners();
   const result = owner.saves
     .then(async () => {
@@ -259,7 +286,7 @@ export function saveVoiceSettings(
         body: JSON.stringify(patch),
       });
       if (!res.ok) throw await apiErrorFromResponse(res);
-      const saved = normalizeVoicePreferences(await res.json());
+      const saved = parseServerPreferences(await res.json());
       if (isCurrent(owner) && version === owner.revision) owner.preferences = saved;
     })
     .finally(() => {
@@ -341,6 +368,7 @@ export interface EffectiveSttSelection {
   provider: string;
   model: string | null;
   language: string | null;
+  keyterms: string[];
   isCloud: boolean;
   /** Non-null when an explicit selection cannot run and must fail closed. */
   blockedReason: string | null;
@@ -413,11 +441,33 @@ function selectionBlockedReason(
     : null;
 }
 
+export function sttProfileSettings(id: string, role: VoiceRoleCapability) {
+  return {
+    stt_profile: id,
+    stt_provider: role.provider,
+    stt_model: role.model ?? null,
+    stt_language: role.language ?? null,
+    stt_keyterms: role.keyterms ?? [],
+  };
+}
+
+export function ttsProfileSettings(id: string, role: VoiceRoleCapability) {
+  return {
+    tts_profile: id,
+    tts_provider: role.provider,
+    tts_model: role.model ?? null,
+    tts_voice: role.voice ?? null,
+    tts_speed: role.speed ?? 1,
+  };
+}
+
 export function resolveEffectiveStt(
   prefs: VoicePreferences,
   caps: VoiceCapabilities | null | undefined,
 ): EffectiveSttSelection {
-  const provider = prefs.stt_provider;
+  const role = caps?.profiles.find((profile) => profile.id === prefs.stt_profile)?.transcription;
+  const settings = role ? sttProfileSettings(prefs.stt_profile, role) : prefs;
+  const provider = settings.stt_provider;
   const descriptor = findProvider(caps?.transcription_providers, provider);
   const isCloud = isCloudVoiceProvider(provider);
   const label = descriptor?.label ?? (provider === "auto" ? "Automatic dictation" : provider);
@@ -433,10 +483,12 @@ export function resolveEffectiveStt(
   return {
     provider,
     model:
-      prefs.stt_model && (!descriptor?.models.length || descriptor.models.includes(prefs.stt_model))
-        ? prefs.stt_model
+      settings.stt_model &&
+      (role || !descriptor?.models.length || descriptor.models.includes(settings.stt_model))
+        ? settings.stt_model
         : (descriptor?.default_model ?? null),
-    language: prefs.stt_language,
+    language: settings.stt_language,
+    keyterms: settings.stt_keyterms,
     isCloud,
     blockedReason: selectionBlockedReason(
       provider,
@@ -471,19 +523,24 @@ export function resolveEffectiveTts(
   prefs: VoicePreferences,
   caps: VoiceCapabilities | null | undefined,
 ): EffectiveTtsSelection {
-  const provider = prefs.tts_provider;
+  const role = caps?.profiles.find((profile) => profile.id === prefs.tts_profile)?.synthesis;
+  const settings = role ? ttsProfileSettings(prefs.tts_profile, role) : prefs;
+  const provider = settings.tts_provider;
   const descriptor = findProvider(caps?.synthesis_providers, provider);
   const supportedVoice =
-    !descriptor?.voices.length || descriptor.voices.some((v) => v.id === prefs.tts_voice);
+    !descriptor?.voices.length || descriptor.voices.some((v) => v.id === settings.tts_voice);
   return {
     provider,
     model:
-      prefs.tts_model && (!descriptor?.models.length || descriptor.models.includes(prefs.tts_model))
-        ? prefs.tts_model
+      settings.tts_model &&
+      (role || !descriptor?.models.length || descriptor.models.includes(settings.tts_model))
+        ? settings.tts_model
         : (descriptor?.default_model ?? null),
     voice:
-      prefs.tts_voice && supportedVoice ? prefs.tts_voice : (descriptor?.default_voice ?? null),
-    speed: effectiveSpeechSpeed(provider, prefs.tts_speed),
+      settings.tts_voice && (role || supportedVoice)
+        ? settings.tts_voice
+        : (descriptor?.default_voice ?? null),
+    speed: effectiveSpeechSpeed(provider, settings.tts_speed),
     isCloud: isCloudVoiceProvider(provider),
     blockedReason: selectionBlockedReason(
       provider,
@@ -497,16 +554,15 @@ export function resolveEffectiveTts(
   };
 }
 
-const FENCED_CODE_RE =
-  /(^|\n)[ \t]*(?:```|~~~)[^\n]*\n[\s\S]*?(?:\n[ \t]*(?:```|~~~)[ \t]*(?=\n|$)|$)/g;
+const FENCE_RE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
+const FORMATTED_LABEL_RE = /(\*\*|__)([\w .-]+)([:=]?)\1/g;
 const PRIVATE_KEY_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi;
 const SECRET_TOKEN_RE =
   /\bsk_[A-Za-z0-9_-]{8,}\b|\bsk-[A-Za-z0-9_-]{10,}\b|\bdapi[A-Za-z0-9]{10,}\b|\bAIza[A-Za-z0-9_-]{20,}\b|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bAKIA[0-9A-Z]{16}\b|\bxox[baprs]-[A-Za-z0-9-]{10,}\b|\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\b|\bBearer\s+\S+/gi;
 const OPAQUE_SECRET_RE =
   /(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]{32,}(?![A-Za-z0-9_]))(?=[A-Za-z0-9_]*[a-z])(?=[A-Za-z0-9_]*[A-Z])(?=[A-Za-z0-9_]*[0-9])[A-Za-z0-9_]{32,}(?![A-Za-z0-9_])/g;
-const AUTHORIZATION_RE =
-  /\bauthorization\b["']?[ \t]*[:=][ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]+)/gi;
+const AUTHORIZATION_RE = /\bauthorization\b["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]+)/gi;
 const NAMED_SECRET_RE =
   /(?<![\w.-])[\w.-]*(?:token|api(?:[_-]|[ \t]+)?key|secret|password|credential)\b["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|(?:(?:basic|bearer)\s+)?\S+)/gi;
 const MARKDOWN_LINK_RE = /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g;
@@ -519,10 +575,23 @@ const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
 const EMPHASIS_RE = /(\*\*|__|\*|~~)/g;
 
 function omitMarkdownBlocks(text: string): string {
-  const lines = text.split("\n");
+  const lines = text.split(/\r\n?|\n/);
   const out: string[] = [];
   let i = 0;
+  let fence = "";
   while (i < lines.length) {
+    const marker = FENCE_RE.exec(lines[i]);
+    if (fence) {
+      if (marker && marker[1].startsWith(fence) && !marker[2].trim()) fence = "";
+      i++;
+      continue;
+    }
+    if (marker) {
+      fence = marker[1];
+      out.push("Code block omitted.");
+      i++;
+      continue;
+    }
     if (/^(?: {4}|\t)/.test(lines[i]) && (i === 0 || !lines[i - 1].trim())) {
       do {
         i++;
@@ -557,14 +626,12 @@ export function sanitizeTextForSpeech(text: string): {
   requestText: string;
   truncated: boolean;
 } {
-  let cleaned = text
-    .replace(PRIVATE_KEY_RE, "Redacted private key.")
+  let cleaned = omitMarkdownBlocks(text.replace(PRIVATE_KEY_RE, "Redacted private key."))
+    .replace(FORMATTED_LABEL_RE, "$2$3")
     .replace(AUTHORIZATION_RE, "redacted secret")
     .replace(NAMED_SECRET_RE, "redacted secret")
     .replace(SECRET_TOKEN_RE, "redacted secret")
     .replace(OPAQUE_SECRET_RE, "redacted secret");
-  cleaned = cleaned.replace(FENCED_CODE_RE, "$1Code block omitted.\n");
-  cleaned = omitMarkdownBlocks(cleaned);
   cleaned = cleaned.replace(MARKDOWN_LINK_RE, "$1");
   cleaned = cleaned.replace(BARE_URL_RE, "link");
   cleaned = cleaned.replace(INLINE_CODE_RE, (_m, inner: string) =>

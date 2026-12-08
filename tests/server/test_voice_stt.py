@@ -17,7 +17,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 from array import array
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -42,6 +44,7 @@ from omnigent.server.voice_stt import (
     Pcm16Resampler,
     STTStreamOptions,
     VoiceProviderError,
+    default_ws_connect,
 )
 
 
@@ -149,6 +152,15 @@ def test_sanitize_text_for_speech_omits_code_tables_urls_and_secrets() -> None:
     assert "private_query" not in spoken
     assert "private_cell" not in spoken
     assert "YTpi" not in spoken
+
+    markdown = (
+        "**Password:** hidden-value\n"
+        "~~~~python\n```\nprivate_line\n~~~\nmore_code\n~~~~~\nPublic summary"
+    )
+    spoken = sanitize_text_for_speech(markdown)
+    assert "hidden-value" not in spoken
+    assert "private_line" not in spoken and "more_code" not in spoken
+    assert "Public summary" in spoken
 
     sensitive = "password='two words' sk_abcdefghijklmnop ----"
     assert "two words" not in sanitize_text_for_speech(sensitive)
@@ -369,7 +381,13 @@ async def test_elevenlabs_stt_contract_flow_revisions_and_delayed_commit(
         captured_connect["url"] = url
         captured_connect["headers"] = headers
         ws = _ScriptedFakeWs(on_send=on_send)
-        ws.push({"message_type": "session_started", "session_id": "s1"})
+        ws.push(
+            {
+                "message_type": "session_started",
+                "session_id": "s1",
+                "config": {"enable_logging": expected_logging != "false"},
+            }
+        )
         ws_holder.append(ws)
         return ws
 
@@ -397,6 +415,7 @@ async def test_elevenlabs_stt_contract_flow_revisions_and_delayed_commit(
     query = parse_qs(urlsplit(captured_connect["url"]).query)
     assert query["keyterms"] == ["Omnigent"]
     assert query["commit_strategy"] == [expected_strategy]
+    assert query["include_timestamps"] == ["true"]
     assert query.get("enable_logging") == (
         [expected_logging] if expected_logging is not None else None
     )
@@ -417,23 +436,34 @@ async def test_elevenlabs_stt_contract_flow_revisions_and_delayed_commit(
 
     earlier = {
         "message_type": "committed_transcript",
-        "segment_id": "prior",
         "text": "Earlier segment.",
     }
     ws.push(earlier)
-    ws.push(earlier)
     assert await asyncio.wait_for(anext(events_iter), timeout=2.0) == DictationStreamEvent(
-        kind="final", text="Earlier segment.", segment_id="prior"
+        kind="final", text="Earlier segment."
     )
-    stream._stop_timeout_s = 0.2
     finish = asyncio.create_task(stream.finish())
     if expected_strategy == "vad":
         assert (
             await asyncio.wait_for(anext(events_iter), timeout=2.0)
         ).text == "delayed VAD segment"
+        ws.push(
+            {
+                "message_type": "committed_transcript_with_timestamps",
+                "text": "delayed VAD segment",
+                "words": [{"end": 18.0}],
+            }
+        )
         ws.push({"message_type": "partial_transcript", "text": "committed"})
         ws.push({"message_type": "committed_transcript", "text": "committed tail"})
-    assert await finish == ""
+        ws.push(
+            {
+                "message_type": "committed_transcript_with_timestamps",
+                "text": "committed tail",
+                "words": [{"end": 20.01}],
+            }
+        )
+    assert await asyncio.wait_for(finish, timeout=2) == ""
     assert [event.text async for event in events_iter if event.kind == "final"] == [
         "committed tail"
     ]
@@ -452,6 +482,11 @@ async def test_elevenlabs_stt_contract_flow_revisions_and_delayed_commit(
             PROVIDER_OPENAI,
             {"type": "error", "error": {"code": "rate_limit_exceeded", "message": "too fast"}},
             "rate_limited",
+        ),
+        (
+            PROVIDER_ELEVENLABS,
+            {"message_type": "unaccepted_terms", "error": "private"},
+            "unaccepted_terms",
         ),
         (
             PROVIDER_ELEVENLABS,
@@ -624,3 +659,108 @@ async def test_elevenlabs_retention_warning_stops_stream(monkeypatch: pytest.Mon
         await stream.feed_pcm16(bytes(3200))
     assert not ws.sent
     await stream.close()
+
+
+@pytest.mark.parametrize("config", [{}, {"enable_logging": True}, {"enable_logging": None}])
+async def test_retention_must_be_confirmed_before_sending_audio(
+    monkeypatch: pytest.MonkeyPatch, config: dict[str, object]
+) -> None:
+    monkeypatch.setenv(ELEVENLABS_API_KEY_ENV, "test-credential")
+    ws = _ScriptedFakeWs()
+    ws.push({"message_type": "session_started", "config": config})
+
+    async def connect(*args: object) -> _ScriptedFakeWs:
+        return ws
+
+    provider_config = load_voice_config().elevenlabs
+    assert provider_config is not None
+    engine = ElevenLabsScribeSTTEngine(provider_config, ws_connector=connect)
+    stream = engine.create_async_stream(STTStreamOptions(enable_logging=False))
+    with pytest.raises(VoiceProviderError, match="logging"):
+        await stream.start()
+    assert ws.closed and not ws.sent
+
+
+@pytest.mark.parametrize("failure", ["timeout", "queue_overflow"])
+async def test_delayed_scribe_final_does_not_confirm_later_audio(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    monkeypatch.setenv(ELEVENLABS_API_KEY_ENV, "test-credential")
+
+    def on_send(ws: _ScriptedFakeWs, msg: dict[str, Any]) -> None:
+        if msg["commit"]:
+            ws.push({"message_type": "committed_transcript", "text": "First."})
+            ws.push(
+                {
+                    "message_type": "committed_transcript_with_timestamps",
+                    "text": "First.",
+                    "words": [{"end": 0.2}],
+                }
+            )
+            if failure != "timeout":
+                ws.push({"message_type": failure, "error": "private transcript"})
+
+    ws = _ScriptedFakeWs(on_send=on_send)
+    ws.push({"message_type": "session_started"})
+
+    async def connect(*args: object) -> _ScriptedFakeWs:
+        return ws
+
+    config = load_voice_config().elevenlabs
+    assert config is not None
+    engine = ElevenLabsScribeSTTEngine(config, ws_connector=connect)
+    stream = engine.create_async_stream()
+    stream._stop_timeout_s = 0.05
+    await stream.start()
+    await stream.feed_pcm16(_pcm_chunk([250] * 16000))
+    with pytest.raises(VoiceProviderError) as raised:
+        await stream.finish()
+    assert raised.value.code == failure
+    assert "private transcript" not in str(raised.value)
+    assert [event.text async for event in stream.events()] == ["First."]
+
+
+def test_custom_is_reserved_for_individual_voice_settings() -> None:
+    cfg = load_voice_config(
+        {
+            "voice": {
+                "profiles": {"custom": {"synthesis": {"provider": "openai"}}},
+                "default_profile": "custom",
+            }
+        }
+    )
+    assert "custom" not in cfg.profiles
+    assert cfg.default_profile == "local"
+
+
+async def test_voice_websocket_keeps_handshake_and_payloads_out_of_debug_logs(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import websockets
+
+    from omnigent.inner.egress.ca import ensure_ca
+    from omnigent.inner.egress.certs import HostCertCache
+
+    ca, key = ensure_ca(cache_dir=tmp_path)
+    tls = HostCertCache(ca, key).get_ssl_context("localhost")
+    monkeypatch.setattr(voice.certifi, "where", lambda: str(ca))
+    monkeypatch.setenv("no_proxy", "localhost")
+    caplog.set_level(logging.DEBUG)
+
+    async def echo(socket: Any) -> None:
+        await socket.send(await socket.recv())
+
+    async with websockets.serve(
+        echo, "127.0.0.1", 0, ssl=tls, logger=logging.Logger("test-peer", logging.WARNING)
+    ) as peer:
+        port = peer.sockets[0].getsockname()[1]
+        ws = await default_ws_connect(
+            f"wss://localhost:{port}/?hint=private-hint", {"xi-api-key": "private-credential"}, 3
+        )
+        try:
+            await ws.send("private dictated words")
+            assert await ws.recv() == "private dictated words"
+        finally:
+            await ws.close()
+    for private in ("private-hint", "private-credential", "private dictated words"):
+        assert private not in caplog.text

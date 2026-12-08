@@ -244,7 +244,12 @@ describe("voice policy and role bindings", () => {
     [0.5, 0.7],
     [1.1, 1.1],
   ])("reports the effective ElevenLabs speed for %s", (speed, expected) => {
-    const prefs = { ...DEFAULT_VOICE_PREFERENCES, tts_provider: "elevenlabs", tts_speed: speed };
+    const prefs = {
+      ...DEFAULT_VOICE_PREFERENCES,
+      tts_profile: "custom",
+      tts_provider: "elevenlabs",
+      tts_speed: speed,
+    };
     expect(resolveEffectiveTts(prefs, SAMPLE_CAPS).speed).toBe(expected);
   });
 });
@@ -355,6 +360,9 @@ describe("sanitizeTextForSpeech", () => {
       "### Build passed",
       "Key sk-proj-secretvalue1234567890",
       "Authorization: Basic dTpw",
+      "**Password:** example-private-value",
+      "__API key__: private-phrase",
+      "~~~~example\r\n```\r\nsensitive-code\r\n~~~\r\nprivate-source\r\n~~~~~",
       "Access token dapi1234567890abc",
       "",
       "    command contains sensitive-code",
@@ -373,7 +381,7 @@ describe("sanitizeTextForSpeech", () => {
 
     const { text: spoken } = sanitizeTextForSpeech(input);
     expect(spoken).not.toMatch(
-      /private-material|hidden phrase|sk_samplecredential|dTpw|dapi123|sensitive-code|private-column/,
+      /private-material|hidden phrase|sk_samplecredential|dTpw|dapi123|sensitive-code|private-column|example-private-value|private-phrase|private-source/,
     );
     expect(spoken).not.toContain("sk-proj-secretvalue1234567890");
     expect(spoken).toContain("redacted secret");

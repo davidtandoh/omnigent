@@ -21,6 +21,7 @@ import { useApproveHotkey } from "@/hooks/useApproveHotkey";
 import type { AnyBlock } from "@/lib/blocks";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
+import * as identity from "@/lib/identity";
 import * as voicePreferences from "@/lib/voicePreferences";
 import type { DictationSessionEvents, DictationStartOptions } from "@/lib/dictation";
 import { isMacPlatform } from "@/lib/hotkeys";
@@ -138,6 +139,7 @@ function resultEvent(transcript: string) {
 }
 
 beforeEach(() => {
+  vi.spyOn(voicePreferences, "useVoiceInputReady").mockReturnValue(true);
   installSpeechRecognition();
   installDictationSession();
   // The visualizer's getUserMedia is best-effort; reject so no AudioContext
@@ -153,6 +155,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.mocked(voicePreferences.useVoiceInputReady).mockRestore?.();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
   // Restore navigator.mediaDevices so the stub never leaks to other test files.
@@ -169,6 +172,57 @@ afterEach(() => {
 });
 
 describe("ComposerMicButton", () => {
+  it.each([true, false])(
+    "waits for the account's mic destination (settings available: %s)",
+    async (success) => {
+      vi.mocked(voicePreferences.useVoiceInputReady).mockRestore();
+      voicePreferences.resetVoicePreferencesCache();
+      let resolveSettings!: (response: Response) => void;
+      const settings = new Promise<Response>((resolve) => {
+        resolveSettings = resolve;
+      });
+      const fetch = vi.spyOn(identity, "authenticatedFetch").mockImplementation(async (path) =>
+        path === "/v1/settings/voice"
+          ? settings
+          : Response.json({
+              enabled: true,
+              profiles: [],
+              transcription_providers: [],
+              synthesis_providers: [],
+            }),
+      );
+      try {
+        render(<ComposerMicButton onTranscript={vi.fn()} />);
+        const mic = screen.getByRole("button", { name: "Voice dictation" });
+        expect(mic).toBeDisabled();
+        fireEvent.click(mic);
+        expect(startSpy).not.toHaveBeenCalled();
+        await act(async () =>
+          resolveSettings(
+            success
+              ? Response.json({
+                  ...voicePreferences.DEFAULT_VOICE_PREFERENCES,
+                  stt_profile: "custom",
+                  stt_provider: "sherpa",
+                })
+              : new Response(null, { status: 503 }),
+          ),
+        );
+        fireEvent.click(mic);
+        expect(startSpy).not.toHaveBeenCalled();
+        if (success) {
+          expect(sessionStartMock).toHaveBeenCalledOnce();
+          expect(sessionStartMock.mock.calls[0][2]?.provider).toBe("sherpa");
+        } else {
+          expect(mic).toBeDisabled();
+          expect(sessionStartMock).not.toHaveBeenCalled();
+        }
+      } finally {
+        fetch.mockRestore();
+        voicePreferences.resetVoicePreferencesCache();
+      }
+    },
+  );
   it("renders nothing when the browser has no SpeechRecognition support", () => {
     vi.stubGlobal("SpeechRecognition", undefined);
     vi.stubGlobal("webkitSpeechRecognition", undefined);

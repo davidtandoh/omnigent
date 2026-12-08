@@ -16,6 +16,7 @@ import {
   resolveEffectiveStt,
   useLiveVoiceCapabilities,
   useVoiceScope,
+  useVoiceInputReady,
   voiceScopeKey,
   useVoicePreferences,
 } from "@/lib/voicePreferences";
@@ -186,7 +187,8 @@ function ComposerMicButtonImpl(
   const scope = useVoiceScope();
   const voicePrefs = useVoicePreferences();
   const voiceCaps = useLiveVoiceCapabilities();
-  const disabled = composerDisabled || voiceCaps?.enabled === false;
+  const voiceReady = useVoiceInputReady();
+  const disabled = composerDisabled || !voiceReady || voiceCaps?.enabled === false;
   const effectiveStt = resolveEffectiveStt(voicePrefs, voiceCaps);
   const explicitServerProvider =
     effectiveStt.provider !== "auto" && effectiveStt.provider !== "browser";
@@ -603,7 +605,7 @@ function ComposerMicButtonImpl(
       return;
     }
     try {
-      if (voiceScopeKey() !== scope) {
+      if (disabledRef.current || voiceScopeKey() !== scope) {
         serverBusyRef.current = false;
         return;
       }
@@ -742,7 +744,13 @@ function ComposerMicButtonImpl(
         void toggleServer();
         return;
       }
-      if (voiceScopeKey() !== scope || voiceCaps?.enabled === false || localPolicyBlock) return;
+      if (
+        !voiceReady ||
+        voiceScopeKey() !== scope ||
+        voiceCaps?.enabled === false ||
+        localPolicyBlock
+      )
+        return;
       // Explicit server/cloud STT selection bypasses Web Speech and fails closed if blocked.
       if (explicitServerProvider) {
         void toggleServer();
@@ -802,6 +810,7 @@ function ComposerMicButtonImpl(
       explicitServerProvider,
       effectiveStt.provider,
       scope,
+      voiceReady,
       voiceCaps?.enabled,
       localPolicyBlock,
     ],
@@ -926,10 +935,12 @@ function ComposerMicButtonImpl(
     : browserTake
       ? a11yLabel + " (your browser may send audio to its speech service)"
       : a11yLabel;
-  const tooltip = browserUnavailable
-    ? "Browser dictation is unavailable on this device."
-    : (error ??
-      (connecting ? "Starting voice input…" : isListening ? "Send dictation" : idleTooltip));
+  const tooltip = !voiceReady
+    ? "Voice settings must load before dictation can start."
+    : browserUnavailable
+      ? "Browser dictation is unavailable on this device."
+      : (error ??
+        (connecting ? "Starting voice input…" : isListening ? "Send dictation" : idleTooltip));
 
   return (
     <KeyboardShortcutTooltip
@@ -941,7 +952,7 @@ function ComposerMicButtonImpl(
         size="icon"
         variant="ghost"
         disabled={disabled || browserUnavailable}
-        title={browserUnavailable ? tooltip : undefined}
+        title={!voiceReady || browserUnavailable ? tooltip : undefined}
         onClick={() => toggle(isListening || sessionRef.current !== null)}
         aria-pressed={isListening}
         // While listening, Escape cancels dictation before page-wide shortcuts see it.

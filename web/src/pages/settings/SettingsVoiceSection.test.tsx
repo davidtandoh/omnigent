@@ -173,7 +173,7 @@ describe("SettingsVoiceSection", () => {
     window.localStorage?.clear?.();
     resetVoicePreferencesCache();
     mocks.hostFetch.mockReset();
-    let settings = { ...DEFAULT_VOICE_PREFERENCES };
+    let settings = { ...DEFAULT_VOICE_PREFERENCES, stt_profile: "custom", stt_provider: "openai" };
     mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
       if (path === "/v1/voice/capabilities") {
         return { ok: true, json: async () => mocks.serverInfo.voice };
@@ -183,7 +183,7 @@ describe("SettingsVoiceSection", () => {
         return { ok: true, json: async () => settings };
       }
       if (path === "/v1/settings/voice") {
-        return { ok: true, json: async () => DEFAULT_VOICE_PREFERENCES };
+        return { ok: true, json: async () => settings };
       }
       return { ok: false, status: 404 };
     });
@@ -222,8 +222,47 @@ describe("SettingsVoiceSection", () => {
     );
     expect(updates.map(([, init]) => JSON.parse(String(init.body)))).toEqual([
       { cloud_opt_in: true },
-      { stt_profile: "custom", stt_keyterms: ["Omnigent", "Keel", "pytest"] },
+      { stt_keyterms: ["Omnigent", "Keel", "pytest"] },
     ]);
+  });
+
+  it("uses current profile values until each role explicitly switches to Custom", async () => {
+    const profile = {
+      id: "approved",
+      label: "Approved",
+      transcription: { provider: "sherpa" },
+      synthesis: { provider: "openai", voice: "coral", speed: 1.15 },
+    };
+    let saved = {
+      ...DEFAULT_VOICE_PREFERENCES,
+      stt_profile: profile.id,
+      tts_profile: profile.id,
+      tts_speed: 0.75,
+      tts_voice: "outdated",
+    };
+    const caps = { ...mocks.serverInfo.voice, profiles: [profile] };
+    mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/v1/voice/capabilities") return Response.json(caps);
+      if (init?.method === "PUT") saved = { ...saved, ...JSON.parse(String(init.body)) };
+      return Response.json(saved);
+    });
+    render(
+      <MemoryRouter>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+    const voice = await screen.findByTestId("voice-tts-voice-select");
+    expect(voice).toHaveTextContent("Coral");
+    expect(voice).toBeDisabled();
+    expect(screen.queryByTestId("voice-stt-language-input")).toBeNull();
+    expect(screen.queryByTestId("voice-stt-keyterms-input")).toBeNull();
+    const speed = screen.getByTestId("voice-tts-speed-select");
+    expect(speed).toHaveTextContent("1.15");
+    expect(speed).toBeDisabled();
+    fireEvent.click(screen.getByTestId("voice-tts-custom"));
+    await waitFor(() => expect(saved.tts_profile).toBe("custom"));
+    expect(speed).toBeEnabled();
+    expect(saved).toMatchObject({ stt_profile: "approved", tts_speed: 1.15, tts_voice: "coral" });
   });
 
   it("lets the operator delete a stored key while a configured key takes precedence", async () => {

@@ -162,7 +162,9 @@ def test_working_keyring_does_not_read_corrupt_fallback(
 
 
 @pytest.mark.parametrize("locked", [False, True])
-def test_delete_attempts_both_backends(monkeypatch: pytest.MonkeyPatch, locked: bool) -> None:
+def test_confirmed_delete_attempts_both_backends(
+    monkeypatch: pytest.MonkeyPatch, locked: bool
+) -> None:
     name = "example"
     secrets.store_secret(name, "fallback")
     monkeypatch.delenv("OMNIGENT_DISABLE_KEYRING")
@@ -176,9 +178,39 @@ def test_delete_attempts_both_backends(monkeypatch: pytest.MonkeyPatch, locked: 
     monkeypatch.setattr(keyring, "delete_password", remove)
     if locked:
         with pytest.raises(OmnigentError):
-            secrets.delete_secret(name)
+            secrets.delete_secret(name, require_keyring_confirmation=True)
     else:
-        secrets.delete_secret(name)
+        secrets.delete_secret(name, require_keyring_confirmation=True)
         assert name not in keychain
     monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
     assert secrets.load_secret(name) is None
+
+
+def test_file_secret_removal_without_keyring(monkeypatch: pytest.MonkeyPatch) -> None:
+    secrets.store_secret("cursor", "file-key")
+    monkeypatch.delenv("OMNIGENT_DISABLE_KEYRING")
+
+    def unavailable(*args: object) -> None:
+        raise keyring.errors.NoKeyringError()
+
+    monkeypatch.setattr(keyring, "delete_password", unavailable)
+    secrets.delete_secret("cursor")
+    monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
+    assert secrets.load_secret("cursor") is None
+
+
+def test_locked_keyring_cannot_shadow_a_successful_voice_rotation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.voice import store_voice_credential
+
+    monkeypatch.delenv("OMNIGENT_DISABLE_KEYRING")
+
+    def locked(*args: object) -> None:
+        raise keyring.errors.KeyringLocked()
+
+    monkeypatch.setattr(keyring, "set_password", locked)
+    with pytest.raises(OmnigentError):
+        store_voice_credential("openai", "replacement")
+    monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
+    assert secrets.load_secret("voice_openai_api_key") is None
