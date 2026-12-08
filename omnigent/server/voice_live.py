@@ -47,6 +47,7 @@ from omnigent.server.voice import (
     build_tls_ssl_context,
     load_voice_config,
     normalize_conversation_instructions,
+    openai_wire_voice,
     sanitize_text_for_speech,
     to_websocket_base_url,
 )
@@ -500,14 +501,13 @@ class VoiceLiveManager:
             raise VoiceProviderError(code, "OpenAI API key is not configured on the server.")
 
         chosen_model = (model or "").strip() or cfg.openai.default_live_model
-        if not chosen_model or chosen_model not in cfg.openai.live_models:
+        if not chosen_model or not cfg.openai.allows_live_model(chosen_model):
             raise VoiceProviderError(
                 "model_unavailable",
                 f"Live model {chosen_model!r} is not enabled on this server.",
             )
         chosen_voice = (voice or "").strip() or cfg.openai.default_voice
-        allowed_voices = {v.id for v in cfg.openai.voices}
-        if allowed_voices and chosen_voice not in allowed_voices:
+        if not cfg.openai.allows_voice(chosen_voice):
             raise VoiceProviderError(
                 "invalid_voice", f"Voice {chosen_voice!r} is not enabled on this server."
             )
@@ -630,7 +630,7 @@ class VoiceLiveManager:
                             },
                         },
                         "output": {
-                            "voice": session.voice,
+                            "voice": openai_wire_voice(session.voice),
                         },
                     },
                     "tools": live_delegation_tools_schema(),

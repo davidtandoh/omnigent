@@ -112,6 +112,96 @@ function credentialSourceLabel(source: string | undefined): string | null {
   }
 }
 
+const CUSTOM_OPTION_VALUE = "__custom__";
+
+function PresetOrCustomSelect({
+  value,
+  options,
+  allowsCustom,
+  disabled,
+  placeholder,
+  selectTestId,
+  customInputTestId,
+  controlProps,
+  onCommit,
+}: {
+  value: string;
+  options: readonly { id: string; label: string }[];
+  allowsCustom: boolean;
+  disabled?: boolean;
+  placeholder: string;
+  selectTestId: string;
+  customInputTestId: string;
+  controlProps: Record<string, unknown>;
+  onCommit: (next: string) => void;
+}) {
+  const isPreset = options.some((opt) => opt.id === value);
+  const [editingCustom, setEditingCustom] = useState(Boolean(value && !isPreset));
+  const [draft, setDraft] = useState(isPreset ? "" : value);
+
+  useEffect(() => {
+    const matchesPreset = options.some((opt) => opt.id === value);
+    if (value && !matchesPreset) {
+      setEditingCustom(true);
+      setDraft(value);
+    } else if (matchesPreset) {
+      setEditingCustom(false);
+    }
+  }, [options, value]);
+
+  const commitDraft = () => {
+    const trimmed = draft.trim();
+    if (trimmed && trimmed !== value) {
+      onCommit(trimmed);
+    }
+  };
+
+  const showCustomInput = allowsCustom && editingCustom && !disabled;
+
+  return (
+    <div className="flex flex-col items-end gap-2">
+      <Select
+        disabled={disabled}
+        value={editingCustom && allowsCustom ? CUSTOM_OPTION_VALUE : value}
+        onValueChange={(next) => {
+          if (next === CUSTOM_OPTION_VALUE) {
+            setEditingCustom(true);
+            setDraft(isPreset ? "" : value);
+            return;
+          }
+          setEditingCustom(false);
+          onCommit(next);
+        }}
+      >
+        <SelectTrigger {...controlProps} className="w-60" data-testid={selectTestId}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {options.map((opt) => (
+            <SelectItem key={opt.id} value={opt.id}>
+              {opt.label}
+            </SelectItem>
+          ))}
+          {allowsCustom && <SelectItem value={CUSTOM_OPTION_VALUE}>Custom ID…</SelectItem>}
+        </SelectContent>
+      </Select>
+      {showCustomInput && (
+        <Input
+          className="w-60"
+          placeholder={placeholder}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={commitDraft}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") commitDraft();
+          }}
+          data-testid={customInputTestId}
+        />
+      )}
+    </div>
+  );
+}
+
 /**
  * Voice Settings section (``/settings/voice``).
  *
@@ -257,8 +347,13 @@ function VoiceSettings({ scope }: { scope: string }) {
   const canCustomizeStt = prefs.stt_profile === "custom" && sttCustomAllowed;
   const canCustomizeTts = prefs.tts_profile === "custom" && ttsCustomAllowed;
   const speed = tts.speed;
+  const speedBounds = {
+    min: selectedTtsDescriptor?.min_speed,
+    max: selectedTtsDescriptor?.max_speed,
+  };
   const selectableSpeeds = SPEED_OPTIONS.filter(
-    (opt) => effectiveSpeechSpeed(tts.provider, Number(opt.value)) === Number(opt.value),
+    (opt) =>
+      effectiveSpeechSpeed(tts.provider, Number(opt.value), speedBounds) === Number(opt.value),
   );
   const selectedProfile = profiles.find(
     (profile) =>
@@ -644,35 +739,28 @@ function VoiceSettings({ scope }: { scope: string }) {
             )}
           </SettingsItem>
 
-          {selectedSttDescriptor && selectedSttDescriptor.models.length > 0 && (
-            <div className="mt-4 border-t border-border pt-4">
-              <SettingsItem entry={VOICE_STT_MODEL_ENTRY}>
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <SettingsEntryLabel entry={VOICE_STT_MODEL_ENTRY} />
-                  <Select
-                    disabled={!canCustomizeStt}
-                    value={stt.model ?? ""}
-                    onValueChange={(value) => void persistPrefs({ stt_model: value })}
-                  >
-                    <SelectTrigger
-                      {...settingsControlProps(VOICE_STT_MODEL_ENTRY)}
-                      className="w-60"
-                      data-testid="voice-stt-model-select"
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {selectedSttDescriptor.models.map((model) => (
-                        <SelectItem key={model} value={model}>
-                          {model}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              </SettingsItem>
-            </div>
-          )}
+          {selectedSttDescriptor &&
+            (selectedSttDescriptor.models.length > 0 ||
+              selectedSttDescriptor.allows_custom_models) && (
+              <div className="mt-4 border-t border-border pt-4">
+                <SettingsItem entry={VOICE_STT_MODEL_ENTRY}>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <SettingsEntryLabel entry={VOICE_STT_MODEL_ENTRY} />
+                    <PresetOrCustomSelect
+                      disabled={!canCustomizeStt}
+                      value={stt.model ?? ""}
+                      options={selectedSttDescriptor.models.map((m) => ({ id: m, label: m }))}
+                      allowsCustom={selectedSttDescriptor.allows_custom_models === true}
+                      placeholder="Enter provider model ID"
+                      selectTestId="voice-stt-model-select"
+                      customInputTestId="voice-stt-model-custom-input"
+                      controlProps={settingsControlProps(VOICE_STT_MODEL_ENTRY)}
+                      onCommit={(value) => void persistPrefs({ stt_model: value })}
+                    />
+                  </div>
+                </SettingsItem>
+              </div>
+            )}
 
           {selectedSttDescriptor?.supports_language && (
             <div className="mt-4 border-t border-border pt-4">
@@ -796,65 +884,51 @@ function VoiceSettings({ scope }: { scope: string }) {
             </div>
           </SettingsItem>
 
-          {selectedTtsDescriptor && selectedTtsDescriptor.models.length > 0 && (
-            <div className="mt-4 border-t border-border pt-4">
-              <SettingsItem entry={VOICE_TTS_MODEL_ENTRY}>
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <SettingsEntryLabel entry={VOICE_TTS_MODEL_ENTRY} />
-                  <Select
-                    disabled={!canCustomizeTts}
-                    value={tts.model ?? ""}
-                    onValueChange={(value) => void persistPrefs({ tts_model: value })}
-                  >
-                    <SelectTrigger
-                      {...settingsControlProps(VOICE_TTS_MODEL_ENTRY)}
-                      className="w-60"
-                      data-testid="voice-tts-model-select"
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {selectedTtsDescriptor.models.map((model) => (
-                        <SelectItem key={model} value={model}>
-                          {model}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              </SettingsItem>
-            </div>
-          )}
+          {selectedTtsDescriptor &&
+            (selectedTtsDescriptor.models.length > 0 ||
+              selectedTtsDescriptor.allows_custom_models) && (
+              <div className="mt-4 border-t border-border pt-4">
+                <SettingsItem entry={VOICE_TTS_MODEL_ENTRY}>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <SettingsEntryLabel entry={VOICE_TTS_MODEL_ENTRY} />
+                    <PresetOrCustomSelect
+                      disabled={!canCustomizeTts}
+                      value={tts.model ?? ""}
+                      options={selectedTtsDescriptor.models.map((m) => ({ id: m, label: m }))}
+                      allowsCustom={selectedTtsDescriptor.allows_custom_models === true}
+                      placeholder="Enter provider model ID"
+                      selectTestId="voice-tts-model-select"
+                      customInputTestId="voice-tts-model-custom-input"
+                      controlProps={settingsControlProps(VOICE_TTS_MODEL_ENTRY)}
+                      onCommit={(value) => void persistPrefs({ tts_model: value })}
+                    />
+                  </div>
+                </SettingsItem>
+              </div>
+            )}
 
-          {selectedTtsDescriptor && selectedTtsDescriptor.voices.length > 0 && (
-            <div className="mt-4 border-t border-border pt-4">
-              <SettingsItem entry={VOICE_TTS_VOICE_ENTRY}>
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <SettingsEntryLabel entry={VOICE_TTS_VOICE_ENTRY} />
-                  <Select
-                    disabled={!canCustomizeTts}
-                    value={tts.voice ?? ""}
-                    onValueChange={(value) => void persistPrefs({ tts_voice: value })}
-                  >
-                    <SelectTrigger
-                      {...settingsControlProps(VOICE_TTS_VOICE_ENTRY)}
-                      className="w-60"
-                      data-testid="voice-tts-voice-select"
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {selectedTtsDescriptor.voices.map((voice) => (
-                        <SelectItem key={voice.id} value={voice.id}>
-                          {voice.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              </SettingsItem>
-            </div>
-          )}
+          {selectedTtsDescriptor &&
+            (selectedTtsDescriptor.voices.length > 0 ||
+              selectedTtsDescriptor.allows_custom_voices) && (
+              <div className="mt-4 border-t border-border pt-4">
+                <SettingsItem entry={VOICE_TTS_VOICE_ENTRY}>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <SettingsEntryLabel entry={VOICE_TTS_VOICE_ENTRY} />
+                    <PresetOrCustomSelect
+                      disabled={!canCustomizeTts}
+                      value={tts.voice ?? ""}
+                      options={selectedTtsDescriptor.voices}
+                      allowsCustom={selectedTtsDescriptor.allows_custom_voices === true}
+                      placeholder="Enter provider voice ID"
+                      selectTestId="voice-tts-voice-select"
+                      customInputTestId="voice-tts-voice-custom-input"
+                      controlProps={settingsControlProps(VOICE_TTS_VOICE_ENTRY)}
+                      onCommit={(value) => void persistPrefs({ tts_voice: value })}
+                    />
+                  </div>
+                </SettingsItem>
+              </div>
+            )}
 
           <div className="mt-4 border-t border-border pt-4">
             <SettingsItem entry={VOICE_TTS_SPEED_ENTRY}>
@@ -1026,63 +1100,51 @@ function VoiceSettings({ scope }: { scope: string }) {
               </SettingsItem>
             </div>
           )}
-          {canCustomizeLive && openaiLiveDescriptor && openaiLiveDescriptor.models.length > 0 && (
-            <div className="mt-4 border-t border-border pt-4">
-              <SettingsItem entry={VOICE_CONVERSATION_MODEL_ENTRY}>
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <SettingsEntryLabel entry={VOICE_CONVERSATION_MODEL_ENTRY} />
-                  <Select
-                    value={prefs.conversation_model ?? openaiLiveDescriptor.default_model ?? ""}
-                    onValueChange={(value) => void persistPrefs({ conversation_model: value })}
-                  >
-                    <SelectTrigger
-                      {...settingsControlProps(VOICE_CONVERSATION_MODEL_ENTRY)}
-                      className="w-60"
-                      data-testid="voice-conversation-model-select"
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {openaiLiveDescriptor.models.map((model) => (
-                        <SelectItem key={model} value={model}>
-                          {model}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              </SettingsItem>
-            </div>
-          )}
+          {canCustomizeLive &&
+            openaiLiveDescriptor &&
+            (openaiLiveDescriptor.models.length > 0 ||
+              openaiLiveDescriptor.allows_custom_models) && (
+              <div className="mt-4 border-t border-border pt-4">
+                <SettingsItem entry={VOICE_CONVERSATION_MODEL_ENTRY}>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <SettingsEntryLabel entry={VOICE_CONVERSATION_MODEL_ENTRY} />
+                    <PresetOrCustomSelect
+                      value={prefs.conversation_model ?? openaiLiveDescriptor.default_model ?? ""}
+                      options={openaiLiveDescriptor.models.map((m) => ({ id: m, label: m }))}
+                      allowsCustom={openaiLiveDescriptor.allows_custom_models === true}
+                      placeholder="Enter realtime model ID"
+                      selectTestId="voice-conversation-model-select"
+                      customInputTestId="voice-conversation-model-custom-input"
+                      controlProps={settingsControlProps(VOICE_CONVERSATION_MODEL_ENTRY)}
+                      onCommit={(value) => void persistPrefs({ conversation_model: value })}
+                    />
+                  </div>
+                </SettingsItem>
+              </div>
+            )}
 
-          {canCustomizeLive && openaiLiveDescriptor && openaiLiveDescriptor.voices.length > 0 && (
-            <div className="mt-4 border-t border-border pt-4">
-              <SettingsItem entry={VOICE_CONVERSATION_VOICE_ENTRY}>
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <SettingsEntryLabel entry={VOICE_CONVERSATION_VOICE_ENTRY} />
-                  <Select
-                    value={prefs.conversation_voice ?? openaiLiveDescriptor.default_voice ?? ""}
-                    onValueChange={(value) => void persistPrefs({ conversation_voice: value })}
-                  >
-                    <SelectTrigger
-                      {...settingsControlProps(VOICE_CONVERSATION_VOICE_ENTRY)}
-                      className="w-60"
-                      data-testid="voice-conversation-voice-select"
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {openaiLiveDescriptor.voices.map((voice) => (
-                        <SelectItem key={voice.id} value={voice.id}>
-                          {voice.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              </SettingsItem>
-            </div>
-          )}
+          {canCustomizeLive &&
+            openaiLiveDescriptor &&
+            (openaiLiveDescriptor.voices.length > 0 ||
+              openaiLiveDescriptor.allows_custom_voices) && (
+              <div className="mt-4 border-t border-border pt-4">
+                <SettingsItem entry={VOICE_CONVERSATION_VOICE_ENTRY}>
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <SettingsEntryLabel entry={VOICE_CONVERSATION_VOICE_ENTRY} />
+                    <PresetOrCustomSelect
+                      value={prefs.conversation_voice ?? openaiLiveDescriptor.default_voice ?? ""}
+                      options={openaiLiveDescriptor.voices}
+                      allowsCustom={openaiLiveDescriptor.allows_custom_voices === true}
+                      placeholder="Enter realtime voice ID"
+                      selectTestId="voice-conversation-voice-select"
+                      customInputTestId="voice-conversation-voice-custom-input"
+                      controlProps={settingsControlProps(VOICE_CONVERSATION_VOICE_ENTRY)}
+                      onCommit={(value) => void persistPrefs({ conversation_voice: value })}
+                    />
+                  </div>
+                </SettingsItem>
+              </div>
+            )}
 
           {canCustomizeLive && openaiLiveDescriptor && (
             <div className="mt-4 border-t border-border pt-4">
