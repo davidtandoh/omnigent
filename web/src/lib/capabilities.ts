@@ -108,6 +108,7 @@ export interface VoiceProviderCapability {
   supports_keyterms: boolean;
   supports_speed: boolean;
   credential_source?: "keychain" | "env" | "config" | "none";
+  has_stored_credential?: boolean;
   can_manage_credentials?: boolean;
 }
 
@@ -293,8 +294,6 @@ export interface ServerInfo {
    * backend (Electron, Firefox/Chromium).
    */
   dictation_available: boolean;
-  /** Sanitized provider-neutral voice capabilities (STT/TTS providers and profiles). */
-  voice?: VoiceCapabilities | null;
   /**
    * True when the archive PATCH accepts ``delete_worktree``. Older servers
    * reject the unknown field, so the archive worktree prompt and setting are
@@ -737,6 +736,7 @@ function parseVoiceProvider(raw: unknown): VoiceProviderCapability | null {
       item.credential_source === "none"
         ? item.credential_source
         : undefined,
+    has_stored_credential: item.has_stored_credential === true,
     can_manage_credentials: item.can_manage_credentials === true,
   };
 }
@@ -876,7 +876,6 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
             ? data.installable_harnesses.filter((h): h is string => typeof h === "string")
             : [],
           dictation_available: data.dictation_available === true,
-          voice: parseVoiceCapabilities(data.voice),
           scheduled_task_worktrees: data.scheduled_task_worktrees === true,
           archive_worktree_cleanup: data.archive_worktree_cleanup === true,
           automations_enabled: data.automations_enabled !== false,

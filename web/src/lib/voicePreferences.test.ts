@@ -1,13 +1,17 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { VoiceCapabilities } from "./capabilities";
 import { buildDictationUrl } from "./dictation";
+import * as identity from "./identity";
 import {
   DEFAULT_VOICE_PREFERENCES,
   resetVoicePreferencesCache,
   resolveEffectiveStt,
   resolveEffectiveTts,
   sanitizeTextForSpeech,
-  writeVoicePreferences,
+  fetchVoiceSettings,
+  normalizeVoicePreferences,
+  readVoicePreferences,
+  saveVoiceSettings,
 } from "./voicePreferences";
 
 const SAMPLE_CAPS: VoiceCapabilities = {
@@ -124,6 +128,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   window.localStorage?.clear?.();
   resetVoicePreferencesCache();
 });
@@ -142,7 +148,7 @@ describe("voicePreferences provider resolution", () => {
   });
 
   it("blocks cloud STT and TTS until explicit cloud_opt_in is enabled", () => {
-    const prefs = writeVoicePreferences({
+    const prefs = normalizeVoicePreferences({
       ...DEFAULT_VOICE_PREFERENCES,
       stt_provider: "openai",
       tts_provider: "openai",
@@ -159,7 +165,7 @@ describe("voicePreferences provider resolution", () => {
   });
 
   it("resolves OpenAI STT/TTS cleanly once opted in and fails closed for missing ElevenLabs key", () => {
-    const openaiPrefs = writeVoicePreferences({
+    const openaiPrefs = normalizeVoicePreferences({
       ...DEFAULT_VOICE_PREFERENCES,
       stt_provider: "openai",
       stt_model: "gpt-live-transcribe",
@@ -187,11 +193,78 @@ describe("voicePreferences provider resolution", () => {
   });
 });
 
+describe("authenticated voice settings", () => {
+  it("loads the current account before applying cloud consent", async () => {
+    const previous = { ...DEFAULT_VOICE_PREFERENCES, cloud_opt_in: true, stt_provider: "openai" };
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) =>
+        key === "omnigent.voice.preferences.v1" ? JSON.stringify(previous) : null,
+    });
+    const get = vi.spyOn(identity, "authenticatedFetch").mockResolvedValue(Response.json(previous));
+    expect(readVoicePreferences().cloud_opt_in).toBe(false);
+    await fetchVoiceSettings();
+    expect(readVoicePreferences().cloud_opt_in).toBe(true);
+    resetVoicePreferencesCache();
+    get.mockResolvedValue(Response.json(DEFAULT_VOICE_PREFERENCES));
+    expect(readVoicePreferences().cloud_opt_in).toBe(false);
+    await fetchVoiceSettings();
+    expect(readVoicePreferences().stt_provider).toBe("auto");
+  });
+
+  it("preserves the latest opt-out across an initial read and overlapping writes", async () => {
+    const optedIn = { ...DEFAULT_VOICE_PREFERENCES, cloud_opt_in: true };
+    let finishRead!: (res: Response) => void;
+    let finishFirstWrite!: (res: Response) => void;
+    const request = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishRead = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishFirstWrite = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(Response.json(DEFAULT_VOICE_PREFERENCES));
+    const read = fetchVoiceSettings();
+    const first = saveVoiceSettings(optedIn);
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    const second = saveVoiceSettings(DEFAULT_VOICE_PREFERENCES);
+    finishRead(Response.json(optedIn));
+    await read;
+    expect(readVoicePreferences().cloud_opt_in).toBe(false);
+    expect(request).toHaveBeenCalledTimes(2);
+    finishFirstWrite(Response.json(optedIn));
+    await Promise.all([first, second]);
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(readVoicePreferences().cloud_opt_in).toBe(false);
+  });
+
+  it("keeps cloud actions disabled on a failed save and permits a retry", async () => {
+    const optedIn = { ...DEFAULT_VOICE_PREFERENCES, cloud_opt_in: true };
+    vi.spyOn(identity, "authenticatedFetch")
+      .mockResolvedValueOnce(
+        Response.json({ error: { message: "Store unavailable" } }, { status: 503 }),
+      )
+      .mockResolvedValueOnce(Response.json(optedIn));
+    await expect(saveVoiceSettings(optedIn)).rejects.toThrow("Store unavailable");
+    expect(readVoicePreferences().cloud_opt_in).toBe(false);
+    await saveVoiceSettings(optedIn);
+    expect(readVoicePreferences().cloud_opt_in).toBe(true);
+  });
+});
+
 describe("sanitizeTextForSpeech", () => {
   it("omits code blocks, tables, URLs and redacts secrets", () => {
     const input = [
       "### Build passed",
       "Key sk-proj-secretvalue1234567890",
+      "-----BEGIN PRIVATE KEY-----\nprivate-material\n-----END PRIVATE KEY-----",
+      'password="hidden phrase" and sk_samplecredential123456',
       "```ts\nconsole.log('secret');\n```",
       "| A | B |",
       "| --- | --- |",
@@ -199,7 +272,8 @@ describe("sanitizeTextForSpeech", () => {
       "Read [the guide](https://example.com/guide) and https://example.com/raw",
     ].join("\n");
 
-    const spoken = sanitizeTextForSpeech(input, "speech_safe");
+    const { text: spoken } = sanitizeTextForSpeech(input);
+    expect(spoken).not.toMatch(/private-material|hidden phrase|sk_samplecredential/);
     expect(spoken).not.toContain("sk-proj-secretvalue1234567890");
     expect(spoken).toContain("redacted secret");
     expect(spoken).toContain("Code block omitted.");
@@ -210,18 +284,35 @@ describe("sanitizeTextForSpeech", () => {
   });
 });
 
+describe("speech limits", () => {
+  it("counts Unicode code points and reserves space for a spoken truncation notice", () => {
+    const boundary = "🚀".repeat(4096);
+    expect(sanitizeTextForSpeech(boundary)).toEqual({
+      text: boundary,
+      requestText: boundary,
+      truncated: false,
+    });
+    const { text, requestText, truncated } = sanitizeTextForSpeech(boundary + "more");
+    expect(truncated).toBe(true);
+    expect(Array.from(text)).toHaveLength(4096);
+    expect(text.endsWith("reply truncated for read-aloud")).toBe(true);
+    expect(requestText).toBe(boundary + "m");
+  });
+});
+
 describe("buildDictationUrl", () => {
-  it("appends provider, model, language, and keyterms query params when configured", () => {
+  it("sends the profile and selected provider options without vocabulary", () => {
     const url = buildDictationUrl({
       provider: "openai",
       model: "gpt-live-transcribe",
       language: "en-GB",
-      keyterms: ["Omnigent", "Keel"],
+      profile: "manual",
     });
     expect(url).toContain("/v1/dictation/stream");
     expect(url).toContain("provider=openai");
     expect(url).toContain("model=gpt-live-transcribe");
     expect(url).toContain("language=en-GB");
-    expect(url).toContain("keyterms=Omnigent%2CKeel");
+    expect(url).toContain("profile=manual");
+    expect(new URL(url).searchParams.has("keyterms")).toBe(false);
   });
 });

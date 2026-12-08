@@ -77,15 +77,6 @@ export const VOICE_TTS_SPEED_ENTRY = settingsEntry({
   keywords: ["read aloud", "speed", "rate", "pace", "tts"],
 });
 
-export const VOICE_TTS_SANITIZE_ENTRY = settingsEntry({
-  id: "voice-tts-sanitize",
-  section: "voice",
-  label: "Speech-safe formatting",
-  description:
-    "Omit fenced code blocks, tables, and raw URLs and redact secret-like tokens when reading replies aloud. Stored messages are unchanged.",
-  keywords: ["read aloud", "sanitize", "code blocks", "secrets", "privacy", "tts"],
-});
-
 export const VOICE_SETTINGS = [
   VOICE_CLOUD_OPT_IN_ENTRY,
   VOICE_STT_PROVIDER_ENTRY,
@@ -96,5 +87,4 @@ export const VOICE_SETTINGS = [
   VOICE_TTS_MODEL_ENTRY,
   VOICE_TTS_VOICE_ENTRY,
   VOICE_TTS_SPEED_ENTRY,
-  VOICE_TTS_SANITIZE_ENTRY,
 ] as const;

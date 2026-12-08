@@ -39,7 +39,7 @@ SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY = "session_title_instructions"
 VOICE_SETTINGS_PREFERENCE_KEY = "voice_settings"
 # UTF-8 needs at most four bytes per character.
 _MAX_DECODED_BYTES = SESSION_TITLE_INSTRUCTIONS_MAX_CHARS * 4
-_MAX_VOICE_SETTINGS_BYTES = 16_384
+_MAX_VOICE_SETTINGS_BYTES = 16_000
 
 
 class UserSettingsStore:

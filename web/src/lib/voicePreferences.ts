@@ -8,15 +8,14 @@
  * and never triggers silent fallback from local to cloud or between paid providers.
  */
 
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import {
   parseVoiceCapabilities,
   type VoiceCapabilities,
   type VoiceProviderCapability,
 } from "./capabilities";
-import { hostFetch } from "./host";
-
-export type VoiceSanitizeMode = "speech_safe" | "plain";
+import { authenticatedFetch } from "./identity";
+import { apiErrorFromResponse } from "./sessionsApi";
 
 export interface VoicePreferences {
   profile: string;
@@ -28,11 +27,8 @@ export interface VoicePreferences {
   tts_model: string | null;
   tts_voice: string | null;
   tts_speed: number;
-  tts_sanitize_mode: VoiceSanitizeMode;
   cloud_opt_in: boolean;
 }
-
-export const VOICE_PREFERENCES_STORAGE_KEY = "omnigent.voice.preferences.v1";
 
 export const DEFAULT_VOICE_PREFERENCES: VoicePreferences = {
   profile: "local",
@@ -44,7 +40,6 @@ export const DEFAULT_VOICE_PREFERENCES: VoicePreferences = {
   tts_model: null,
   tts_voice: null,
   tts_speed: 1.0,
-  tts_sanitize_mode: "speech_safe",
   cloud_opt_in: false,
 };
 
@@ -57,7 +52,7 @@ const VALID_STT_PROVIDERS = new Set([
   "elevenlabs",
   "fake",
 ]);
-const VALID_TTS_PROVIDERS = new Set(["browser", "openai", "elevenlabs", "fake"]);
+const VALID_TTS_PROVIDERS = new Set(["browser", "openai", "elevenlabs"]);
 const CLOUD_PROVIDERS = new Set(["openai", "elevenlabs"]);
 
 export function isCloudVoiceProvider(providerId: string): boolean {
@@ -103,8 +98,6 @@ export function normalizeVoicePreferences(raw: unknown): VoicePreferences {
   const tts_speed = Number.isFinite(rawSpeed)
     ? Math.round(Math.max(0.5, Math.min(2.0, rawSpeed)) * 100) / 100
     : 1.0;
-  const tts_sanitize_mode: VoiceSanitizeMode =
-    obj.tts_sanitize_mode === "plain" ? "plain" : "speech_safe";
   const cloud_opt_in = obj.cloud_opt_in === true;
 
   return {
@@ -117,148 +110,118 @@ export function normalizeVoicePreferences(raw: unknown): VoicePreferences {
     tts_model,
     tts_voice,
     tts_speed,
-    tts_sanitize_mode,
     cloud_opt_in,
   };
 }
 
-let cachedPrefs: VoicePreferences | null = null;
+let preferences = DEFAULT_VOICE_PREFERENCES;
+let draft: VoicePreferences | null = null;
 let liveCapabilities: VoiceCapabilities | null = null;
+let revision = 0;
+let capabilityRevision = 0;
+let initialLoad: Promise<unknown> | null = null;
+let saveQueue = Promise.resolve();
 const listeners = new Set<() => void>();
-const capListeners = new Set<() => void>();
 
 function notifyListeners(): void {
   for (const listener of listeners) listener();
 }
 
-export function setLiveVoiceCapabilities(caps: VoiceCapabilities | null): void {
-  liveCapabilities = caps;
-  for (const listener of capListeners) listener();
-}
-
-function subscribeLiveCapabilities(listener: () => void): () => void {
-  capListeners.add(listener);
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
   return () => {
-    capListeners.delete(listener);
+    listeners.delete(listener);
   };
 }
 
-/** Return the latest live voice capabilities, falling back to boot ``/v1/info``. */
-export function useLiveVoiceCapabilities(
-  bootCaps: VoiceCapabilities | null | undefined,
-): VoiceCapabilities | null {
-  const live = useSyncExternalStore(
-    subscribeLiveCapabilities,
+export function setLiveVoiceCapabilities(caps: VoiceCapabilities | null): void {
+  capabilityRevision++;
+  liveCapabilities = caps;
+  notifyListeners();
+}
+
+export function useLiveVoiceCapabilities(): VoiceCapabilities | null {
+  return useSyncExternalStore(
+    subscribe,
     () => liveCapabilities,
     () => null,
   );
-  return live ?? bootCaps ?? null;
 }
 
 export function readVoicePreferences(): VoicePreferences {
-  if (cachedPrefs !== null) return cachedPrefs;
-  if (typeof window === "undefined") return DEFAULT_VOICE_PREFERENCES;
-  try {
-    const raw = window.localStorage.getItem(VOICE_PREFERENCES_STORAGE_KEY);
-    if (!raw) {
-      cachedPrefs = { ...DEFAULT_VOICE_PREFERENCES };
-      return cachedPrefs;
-    }
-    cachedPrefs = normalizeVoicePreferences(JSON.parse(raw));
-    return cachedPrefs;
-  } catch {
-    cachedPrefs = { ...DEFAULT_VOICE_PREFERENCES };
-    return cachedPrefs;
-  }
-}
-
-export function writeVoicePreferences(next: VoicePreferences): VoicePreferences {
-  const normalized = normalizeVoicePreferences(next);
-  cachedPrefs = normalized;
-  if (typeof window !== "undefined") {
-    try {
-      window.localStorage.setItem(VOICE_PREFERENCES_STORAGE_KEY, JSON.stringify(normalized));
-    } catch {
-      // localStorage quota or privacy mode should not break voice settings.
-    }
-  }
-  notifyListeners();
-  return normalized;
+  return preferences;
 }
 
 export function resetVoicePreferencesCache(): void {
-  cachedPrefs = null;
-  liveCapabilities = null;
-  notifyListeners();
-  for (const listener of capListeners) listener();
+  revision++;
+  preferences = DEFAULT_VOICE_PREFERENCES;
+  draft = null;
+  initialLoad = null;
+  setLiveVoiceCapabilities(null);
 }
 
-function subscribeVoicePreferences(listener: () => void): () => void {
-  listeners.add(listener);
-  if (typeof window === "undefined") {
-    return () => {
-      listeners.delete(listener);
-    };
-  }
-  const onStorage = (event: StorageEvent) => {
-    if (event.key === VOICE_PREFERENCES_STORAGE_KEY) {
-      cachedPrefs = null;
-      listener();
-    }
-  };
-  window.addEventListener("storage", onStorage);
-  return () => {
-    listeners.delete(listener);
-    window.removeEventListener("storage", onStorage);
-  };
-}
-
-export function useVoicePreferences(): VoicePreferences {
+export function useVoicePreferences(includeDraft = false): VoicePreferences {
+  useEffect(() => {
+    initialLoad ??= Promise.all([fetchVoiceSettings(), fetchVoiceCapabilities()]);
+  }, []);
   return useSyncExternalStore(
-    subscribeVoicePreferences,
-    readVoicePreferences,
+    subscribe,
+    includeDraft ? () => draft ?? preferences : readVoicePreferences,
     () => DEFAULT_VOICE_PREFERENCES,
   );
 }
 
-/** Load persisted voice preferences from the server and update the local cache. */
 export async function fetchVoiceSettings(): Promise<VoicePreferences | null> {
+  if (draft !== null) return null;
+  const version = revision;
   try {
-    const res = await hostFetch("/v1/settings/voice", undefined, { hostless: true });
+    const res = await authenticatedFetch("/v1/settings/voice");
     if (!res.ok) return null;
-    const data = normalizeVoicePreferences(await res.json());
-    return writeVoicePreferences(data);
+    const saved = normalizeVoicePreferences(await res.json());
+    if (version !== revision || draft !== null) return null;
+    preferences = saved;
+    notifyListeners();
+    return saved;
   } catch {
     return null;
   }
 }
 
-/** Persist non-secret voice preferences to the server (and local cache). */
-export async function saveVoiceSettings(next: VoicePreferences): Promise<VoicePreferences> {
-  const normalized = writeVoicePreferences(next);
-  const res = await hostFetch(
-    "/v1/settings/voice",
-    {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(normalized),
-    },
-    { hostless: true },
-  );
-  if (!res.ok) {
-    throw new Error(`Failed to save voice settings (${res.status})`);
-  }
-  const saved = normalizeVoicePreferences(await res.json());
-  return writeVoicePreferences(saved);
+export function saveVoiceSettings(next: VoicePreferences): Promise<void> {
+  const version = ++revision;
+  const settings = normalizeVoicePreferences(next);
+  draft = settings;
+  preferences = { ...preferences, cloud_opt_in: false };
+  notifyListeners();
+  const result = saveQueue
+    .then(async () => {
+      if (version !== revision) return;
+      const res = await authenticatedFetch("/v1/settings/voice", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(settings),
+      });
+      if (!res.ok) throw await apiErrorFromResponse(res);
+      const saved = normalizeVoicePreferences(await res.json());
+      if (version === revision) preferences = saved;
+    })
+    .finally(() => {
+      if (version === revision) {
+        draft = null;
+        notifyListeners();
+      }
+    });
+  saveQueue = result.catch(() => {});
+  return result;
 }
 
-/** Refresh live sanitized voice capabilities from the server. */
 export async function fetchVoiceCapabilities(): Promise<VoiceCapabilities | null> {
+  const version = ++capabilityRevision;
   try {
-    const res = await hostFetch("/v1/voice/capabilities", undefined, { hostless: true });
+    const res = await authenticatedFetch("/v1/voice/capabilities");
     if (!res.ok) return null;
     const caps = parseVoiceCapabilities(await res.json());
-    if (caps) setLiveVoiceCapabilities(caps);
+    if (version === capabilityRevision) setLiveVoiceCapabilities(caps);
     return caps;
   } catch {
     return null;
@@ -273,25 +236,15 @@ export async function saveVoiceProviderCredential(
   providerId: string,
   apiKey: string,
 ): Promise<VoiceCapabilities> {
-  const res = await hostFetch(
+  const res = await authenticatedFetch(
     `/v1/voice/providers/${encodeURIComponent(providerId)}/credential`,
     {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ api_key: apiKey.trim() }),
     },
-    { hostless: true },
   );
-  if (!res.ok) {
-    let detail = `Failed to save API key (${res.status})`;
-    try {
-      const body = (await res.json()) as { detail?: unknown };
-      if (typeof body.detail === "string" && body.detail.trim()) detail = body.detail;
-    } catch {
-      // Non-JSON error body.
-    }
-    throw new Error(detail);
-  }
+  if (!res.ok) throw await apiErrorFromResponse(res);
   const caps = parseVoiceCapabilities(await res.json());
   if (!caps) throw new Error("Server returned invalid voice capabilities.");
   setLiveVoiceCapabilities(caps);
@@ -302,21 +255,11 @@ export async function saveVoiceProviderCredential(
 export async function removeVoiceProviderCredential(
   providerId: string,
 ): Promise<VoiceCapabilities> {
-  const res = await hostFetch(
+  const res = await authenticatedFetch(
     `/v1/voice/providers/${encodeURIComponent(providerId)}/credential`,
     { method: "DELETE" },
-    { hostless: true },
   );
-  if (!res.ok) {
-    let detail = `Failed to remove API key (${res.status})`;
-    try {
-      const body = (await res.json()) as { detail?: unknown };
-      if (typeof body.detail === "string" && body.detail.trim()) detail = body.detail;
-    } catch {
-      // Non-JSON error body.
-    }
-    throw new Error(detail);
-  }
+  if (!res.ok) throw await apiErrorFromResponse(res);
   const caps = parseVoiceCapabilities(await res.json());
   if (!caps) throw new Error("Server returned invalid voice capabilities.");
   setLiveVoiceCapabilities(caps);
@@ -328,7 +271,6 @@ export interface EffectiveSttSelection {
   provider: string;
   model: string | null;
   language: string | null;
-  keyterms: string[];
   isCloud: boolean;
   /** Non-null when an explicit selection cannot run and must fail closed. */
   blockedReason: string | null;
@@ -386,7 +328,6 @@ export function resolveEffectiveStt(
       provider: "auto",
       model: null,
       language: prefs.stt_language,
-      keyterms: prefs.stt_keyterms,
       isCloud: false,
       blockedReason: null,
       label: "Local / Browser",
@@ -405,7 +346,6 @@ export function resolveEffectiveStt(
       provider: "browser",
       model: null,
       language: prefs.stt_language,
-      keyterms: [],
       isCloud: false,
       blockedReason: null,
       label,
@@ -418,7 +358,6 @@ export function resolveEffectiveStt(
       provider,
       model: prefs.stt_model,
       language: prefs.stt_language,
-      keyterms: prefs.stt_keyterms,
       isCloud,
       blockedReason: unavailableReasonText("voice_disabled", provider),
       label,
@@ -431,7 +370,6 @@ export function resolveEffectiveStt(
       provider,
       model: prefs.stt_model,
       language: prefs.stt_language,
-      keyterms: prefs.stt_keyterms,
       isCloud: true,
       blockedReason:
         "Enable cloud voice opt-in in Settings → Voice before streaming audio to an external provider.",
@@ -445,7 +383,6 @@ export function resolveEffectiveStt(
       provider,
       model: prefs.stt_model,
       language: prefs.stt_language,
-      keyterms: prefs.stt_keyterms,
       isCloud,
       blockedReason: unavailableReasonText(descriptor.unavailable_reason, provider),
       label,
@@ -458,7 +395,6 @@ export function resolveEffectiveStt(
       provider,
       model: prefs.stt_model,
       language: prefs.stt_language,
-      keyterms: prefs.stt_keyterms,
       isCloud: true,
       blockedReason: "Server does not advertise cloud voice capabilities.",
       label,
@@ -476,7 +412,6 @@ export function resolveEffectiveStt(
     provider,
     model: chosenModel,
     language: prefs.stt_language,
-    keyterms: prefs.stt_keyterms,
     isCloud,
     blockedReason: null,
     label,
@@ -489,7 +424,6 @@ export interface EffectiveTtsSelection {
   model: string | null;
   voice: string | null;
   speed: number;
-  sanitizeMode: VoiceSanitizeMode;
   isCloud: boolean;
   blockedReason: string | null;
   label: string;
@@ -510,7 +444,6 @@ export function resolveEffectiveTts(
       model: null,
       voice: prefs.tts_voice,
       speed: prefs.tts_speed,
-      sanitizeMode: prefs.tts_sanitize_mode,
       isCloud: false,
       blockedReason: null,
       label,
@@ -523,7 +456,6 @@ export function resolveEffectiveTts(
       model: prefs.tts_model,
       voice: prefs.tts_voice,
       speed: prefs.tts_speed,
-      sanitizeMode: prefs.tts_sanitize_mode,
       isCloud: true,
       blockedReason:
         "Enable cloud voice opt-in in Settings → Voice before sending text to an external speech provider.",
@@ -537,7 +469,6 @@ export function resolveEffectiveTts(
       model: prefs.tts_model,
       voice: prefs.tts_voice,
       speed: prefs.tts_speed,
-      sanitizeMode: prefs.tts_sanitize_mode,
       isCloud,
       blockedReason: unavailableReasonText(descriptor.unavailable_reason, provider),
       label,
@@ -550,7 +481,6 @@ export function resolveEffectiveTts(
       model: prefs.tts_model,
       voice: prefs.tts_voice,
       speed: prefs.tts_speed,
-      sanitizeMode: prefs.tts_sanitize_mode,
       isCloud: true,
       blockedReason: "Server does not advertise cloud speech synthesis.",
       label,
@@ -574,7 +504,6 @@ export function resolveEffectiveTts(
     model: chosenModel,
     voice: chosenVoice,
     speed: prefs.tts_speed,
-    sanitizeMode: prefs.tts_sanitize_mode,
     isCloud,
     blockedReason: null,
     label,
@@ -584,9 +513,11 @@ export function resolveEffectiveTts(
 const FENCED_CODE_RE =
   /(^|\n)[ \t]*(?:```|~~~)[^\n]*\n[\s\S]*?(?:\n[ \t]*(?:```|~~~)[ \t]*(?=\n|$)|$)/g;
 const PRIVATE_KEY_RE =
-  /-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----/gi;
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi;
 const SECRET_TOKEN_RE =
-  /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bAKIA[0-9A-Z]{16}\b|\bxox[baprs]-[A-Za-z0-9-]{12,}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b|\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/gi;
+  /\bsk_[A-Za-z0-9_-]{8,}\b|\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bAKIA[0-9A-Z]{16}\b|\bxox[baprs]-[A-Za-z0-9-]{12,}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b|\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/gi;
+const NAMED_SECRET_RE =
+  /(?<![\w.-])[\w.-]*(?:authorization|token|api(?:[_-]|[ \t]+)?key|secret|password|credential)\b["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|(?:bearer\s+)?\S+)/gi;
 const MARKDOWN_LINK_RE = /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g;
 const BARE_URL_RE = /https?:\/\/[^\s<>()"']+/g;
 const INLINE_CODE_RE = /`([^`\n]+)`/g;
@@ -615,41 +546,47 @@ function stripMarkdownTables(text: string): string {
   return out.join("\n");
 }
 
-/** Client-side mirror of server speech-safe sanitization (used for Browser TTS). */
-export function sanitizeTextForSpeech(
-  text: string,
-  mode: VoiceSanitizeMode = "speech_safe",
-  maxChars = 4096,
-): string {
-  if (!text) return "";
+const MAX_SPEECH_CHARS = 4096;
+const TRUNCATION_NOTICE = "... reply truncated for read-aloud";
+
+export function sanitizeTextForSpeech(text: string): {
+  text: string;
+  requestText: string;
+  truncated: boolean;
+} {
   let cleaned = text
     .replace(PRIVATE_KEY_RE, "Redacted private key.")
+    .replace(NAMED_SECRET_RE, "redacted secret")
     .replace(SECRET_TOKEN_RE, "redacted secret");
-
-  if (mode !== "plain") {
-    cleaned = cleaned.replace(FENCED_CODE_RE, "$1Code block omitted.\n");
-    cleaned = stripMarkdownTables(cleaned);
-    cleaned = cleaned.replace(MARKDOWN_LINK_RE, "$1");
-    cleaned = cleaned.replace(BARE_URL_RE, "link");
-    cleaned = cleaned.replace(INLINE_CODE_RE, (_m, inner: string) =>
-      inner.length <= 48 && !inner.includes("/") ? inner : "code snippet",
-    );
-    cleaned = cleaned
-      .replace(HEADING_RE, "$1")
-      .replace(BLOCKQUOTE_RE, "$1")
-      .replace(BULLET_RE, "$1")
-      .replace(EMPHASIS_RE, "");
-  }
-
+  cleaned = cleaned.replace(FENCED_CODE_RE, "$1Code block omitted.\n");
+  cleaned = stripMarkdownTables(cleaned);
+  cleaned = cleaned.replace(MARKDOWN_LINK_RE, "$1");
+  cleaned = cleaned.replace(BARE_URL_RE, "link");
+  cleaned = cleaned.replace(INLINE_CODE_RE, (_m, inner: string) =>
+    inner.length <= 48 && !inner.includes("/") ? inner : "code snippet",
+  );
+  cleaned = cleaned
+    .replace(HEADING_RE, "$1")
+    .replace(BLOCKQUOTE_RE, "$1")
+    .replace(BULLET_RE, "$1")
+    .replace(EMPHASIS_RE, "");
   cleaned = cleaned
     .replace(/[ \t]{2,}/g, " ")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 
-  if (cleaned.length > maxChars) {
-    const cut = cleaned.slice(0, maxChars - 1);
-    const lastSpace = cut.lastIndexOf(" ");
-    cleaned = `${(lastSpace > 0 ? cut.slice(0, lastSpace) : cut).replace(/[ ,;:]+$/, "")}.`;
-  }
-  return cleaned;
+  const prefix = Array.from(cleaned.slice(0, (MAX_SPEECH_CHARS + 1) * 2)).slice(
+    0,
+    MAX_SPEECH_CHARS + 1,
+  );
+  const truncated = prefix.length > MAX_SPEECH_CHARS;
+  if (!truncated) return { text: cleaned, requestText: cleaned, truncated };
+  const cut = prefix.slice(0, MAX_SPEECH_CHARS - TRUNCATION_NOTICE.length - 1).join("");
+  const lastSpace = cut.lastIndexOf(" ");
+  const spoken = lastSpace > 0 ? cut.slice(0, lastSpace) : cut;
+  return {
+    text: spoken.trimEnd() + " " + TRUNCATION_NOTICE,
+    requestText: prefix.join(""),
+    truncated,
+  };
 }

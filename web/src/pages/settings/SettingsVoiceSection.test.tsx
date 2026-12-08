@@ -197,7 +197,7 @@ describe("SettingsVoiceSection", () => {
       </MemoryRouter>,
     );
 
-    expect(screen.getByTestId("voice-provider-status-openai")).toHaveTextContent("Ready");
+    expect(await screen.findByTestId("voice-provider-status-openai")).toHaveTextContent("Ready");
     expect(screen.getByTestId("voice-provider-status-elevenlabs")).toHaveTextContent(
       "Set ELEVENLABS_API_KEY on the server",
     );
@@ -216,6 +216,27 @@ describe("SettingsVoiceSection", () => {
     });
   });
 
+  it("lets the operator delete a stored key while a configured key takes precedence", async () => {
+    const caps = {
+      ...mocks.serverInfo.voice,
+      transcription_providers: mocks.serverInfo.voice.transcription_providers.map((provider) =>
+        provider.id === "openai"
+          ? { ...provider, credential_source: "config", has_stored_credential: true }
+          : provider,
+      ),
+    };
+    mocks.hostFetch.mockImplementation(async (path: string) =>
+      Response.json(path === "/v1/voice/capabilities" ? caps : DEFAULT_VOICE_PREFERENCES),
+    );
+    render(
+      <MemoryRouter>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId("voice-api-key-configure-openai")).toBeDisabled();
+    expect(screen.getByTestId("voice-api-key-remove-openai")).toBeEnabled();
+  });
+
   it("saves and removes a write-only provider API key in Settings without reload", async () => {
     const withElevenLabsReady = {
       ...mocks.serverInfo.voice,
@@ -226,6 +247,7 @@ describe("SettingsVoiceSection", () => {
               available: true,
               unavailable_reason: null,
               credential_source: "keychain" as const,
+              has_stored_credential: true,
             }
           : p,
       ),
@@ -236,6 +258,7 @@ describe("SettingsVoiceSection", () => {
               available: true,
               unavailable_reason: null,
               credential_source: "keychain" as const,
+              has_stored_credential: true,
             }
           : p,
       ),
@@ -263,7 +286,7 @@ describe("SettingsVoiceSection", () => {
       </MemoryRouter>,
     );
 
-    fireEvent.click(screen.getByTestId("voice-api-key-configure-elevenlabs"));
+    fireEvent.click(await screen.findByTestId("voice-api-key-configure-elevenlabs"));
     fireEvent.change(screen.getByTestId("voice-api-key-input-elevenlabs"), {
       target: { value: "sk_elevenlabs_secret_123456" },
     });

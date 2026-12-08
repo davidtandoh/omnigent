@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import keyring.errors
@@ -44,6 +45,13 @@ def test_secrets_file_created_0600_even_under_permissive_umask() -> None:
     path = secrets._secrets_path()
     mode = stat.S_IMODE(os.stat(path).st_mode)
     assert mode == 0o600, f"expected 0600, got {oct(mode)}"
+
+
+def test_concurrent_saves_preserve_every_credential() -> None:
+    names = [f"provider-{index}" for index in range(8)]
+    with ThreadPoolExecutor(max_workers=len(names)) as pool:
+        list(pool.map(secrets.store_secret, names, names))
+    assert [secrets.load_secret(name) for name in names] == names
 
 
 def test_delete_secret_removes_it() -> None:

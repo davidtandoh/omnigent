@@ -177,9 +177,7 @@ function ComposerMicButtonImpl(
   const [systemDictationBridge] = useState(supportsSystemDictation);
   const serverInfo = useServerInfo();
   const voicePrefs = useVoicePreferences();
-  const voiceCaps = useLiveVoiceCapabilities(
-    serverInfo !== "loading" ? (serverInfo.voice ?? null) : null,
-  );
+  const voiceCaps = useLiveVoiceCapabilities();
   const effectiveStt = resolveEffectiveStt(voicePrefs, voiceCaps);
   const explicitServerProvider =
     effectiveStt.provider !== "auto" && effectiveStt.provider !== "browser";
@@ -192,12 +190,15 @@ function ComposerMicButtonImpl(
     inputRef !== undefined &&
     serverInfo !== "loading" &&
     !serverAvailable &&
-    !explicitServerProvider;
+    effectiveStt.provider === "auto";
+  const browserUnavailable = effectiveStt.provider === "browser" && (!Ctor || electron);
   const canDictate =
-    serverAvailable || explicitServerProvider || (Ctor !== null && !electron) || systemDictation;
+    !browserUnavailable &&
+    (serverAvailable || explicitServerProvider || (Ctor !== null && !electron) || systemDictation);
   const effectiveLang = effectiveStt.language ?? lang;
-  const effectiveSttRef = useRef(effectiveStt);
-  effectiveSttRef.current = effectiveStt;
+  const selectedProfile = voicePrefs.profile !== "custom" ? voicePrefs.profile : undefined;
+  const effectiveSttRef = useRef({ ...effectiveStt, profile: selectedProfile });
+  effectiveSttRef.current = { ...effectiveStt, profile: selectedProfile };
   // Mirrored into a ref so the mount-time recognition handlers (closed
   // over [Ctor, lang]) see the current probe result.
   const serverAvailableRef = useRef(serverAvailable);
@@ -558,7 +559,18 @@ function ComposerMicButtonImpl(
     if (session) {
       sessionRef.current = null;
       stoppingRef.current = true;
-      const tail = (await session.stop()).trim() || interimRef.current.trim();
+      let tail: string;
+      try {
+        tail = (await session.stop()).trim();
+        if (!tail && !effectiveSttRef.current.isCloud) tail = interimRef.current.trim();
+      } catch (err) {
+        stoppingRef.current = false;
+        sendOnStopRef.current = false;
+        serverBusyRef.current = false;
+        setIsListening(false);
+        reportError(err instanceof Error ? err.message : "Dictation finalization failed.");
+        return;
+      }
       interimRef.current = "";
       stoppingRef.current = false;
       const send = sendOnStopRef.current;
@@ -593,9 +605,11 @@ function ComposerMicButtonImpl(
               provider: sttSelection.provider,
               model: sttSelection.model,
               language: sttSelection.language,
-              keyterms: sttSelection.keyterms,
+              profile: sttSelection.profile,
             }
-          : undefined;
+          : sttSelection.profile && sttSelection.profile !== "local"
+            ? { profile: sttSelection.profile, provider: sttSelection.provider }
+            : undefined;
       // Snapshot point: let the parent record the text so Esc can revert to it.
       discardingRef.current = false;
       endPendingRef.current = false;
@@ -639,7 +653,9 @@ function ComposerMicButtonImpl(
               effectiveSttRef.current.isCloud &&
               message &&
               message !== "Dictation connection closed";
-            reportError(useDetailedMessage ? message : "Voice input failed. Please try again.");
+            if (!stoppingRef.current) {
+              reportError(useDetailedMessage ? message : "Voice input failed. Please try again.");
+            }
             setIsListening(false);
           },
         },
@@ -872,7 +888,7 @@ function ComposerMicButtonImpl(
     return () => window.removeEventListener("keydown", handler, true);
   }, [isListening, toggle]);
 
-  if (!canDictate) return null;
+  if (!canDictate && !browserUnavailable) return null;
 
   // Stable accessible name with aria-pressed signals toggle state to
   // screen readers. Error text takes over the tooltip when set.
@@ -882,8 +898,10 @@ function ComposerMicButtonImpl(
       ? `${a11yLabel} (${effectiveStt.label} — sends audio to ${effectiveStt.dataDestination})`
       : `${a11yLabel} (${effectiveStt.label})`
     : a11yLabel;
-  const tooltip =
-    error ?? (connecting ? "Starting voice input…" : isListening ? "Send dictation" : idleTooltip);
+  const tooltip = browserUnavailable
+    ? "Browser dictation is unavailable on this device."
+    : (error ??
+      (connecting ? "Starting voice input…" : isListening ? "Send dictation" : idleTooltip));
 
   return (
     <KeyboardShortcutTooltip
@@ -894,7 +912,8 @@ function ComposerMicButtonImpl(
         type="button"
         size="icon"
         variant="ghost"
-        disabled={disabled}
+        disabled={disabled || browserUnavailable}
+        title={browserUnavailable ? tooltip : undefined}
         onClick={() => toggle(isListening || sessionRef.current !== null)}
         aria-pressed={isListening}
         // While listening, Escape cancels dictation before page-wide shortcuts see it.

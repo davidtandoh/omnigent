@@ -1,10 +1,9 @@
 "use client";
 
-import { useCallback } from "react";
+import { useCallback, useEffect } from "react";
 import { Loader2Icon, SquareIcon, Volume2Icon } from "lucide-react";
 import { MessageAction } from "@/components/ai-elements/message";
 import { showToast } from "@/components/ui/toast";
-import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
   startReadAloud,
   stopReadAloud,
@@ -25,19 +24,17 @@ export interface ReadAloudButtonProps {
 }
 
 /**
- * Play/stop read-aloud control on completed assistant replies (Slice 2).
+ * Play/stop read-aloud control on completed assistant replies.
  *
  * Uses the user's configured TTS provider (Browser Speech Synthesis by default,
  * or opt-in OpenAI / ElevenLabs streaming TTS). Stopping immediately silences
  * playback and never affects or interrupts any running agent turn.
  */
 export function ReadAloudButton({ messageId, text }: ReadAloudButtonProps) {
-  const serverInfo = useServerInfo();
   const voicePrefs = useVoicePreferences();
   const readAloud = useReadAloudState();
-  const voiceCaps = useLiveVoiceCapabilities(
-    serverInfo !== "loading" ? (serverInfo.voice ?? null) : null,
-  );
+  const voiceCaps = useLiveVoiceCapabilities();
+  useEffect(() => () => stopReadAloud(messageId), [messageId]);
   const selection = resolveEffectiveTts(voicePrefs, voiceCaps);
 
   const isActive = readAloud.activeId === messageId;

@@ -11,7 +11,6 @@ and are never serialized into capability responses, client settings, or logs.
 
 from __future__ import annotations
 
-import logging
 import os
 import re
 import ssl
@@ -22,6 +21,8 @@ from urllib.parse import urlparse
 
 import certifi
 
+from omnigent.models.model_fallbacks import OPENAI_VOICE_SYNTHESIS, OPENAI_VOICE_TRANSCRIPTION
+from omnigent.process_logging import redact_log_text
 from omnigent.server.dictation import (
     ENGINE_FAKE,
     ENGINE_REMOTE,
@@ -30,8 +31,7 @@ from omnigent.server.dictation import (
     engine_availability,
     get_engine_availability_by_name,
 )
-
-_logger = logging.getLogger(__name__)
+from omnigent.server.ws_origin import origin_hostname_is_loopback
 
 # Built-in provider IDs.
 PROVIDER_AUTO = "auto"
@@ -53,14 +53,12 @@ REASON_UNSUPPORTED_PROVIDER = "unsupported_provider"
 ALLOW_CLOUD_ENV = "OMNIGENT_VOICE_ALLOW_CLOUD"
 OPENAI_API_KEY_ENV = "OPENAI_API_KEY"
 OPENAI_VOICE_API_KEY_ENV = "OMNIGENT_VOICE_OPENAI_API_KEY"
-OPENAI_BASE_URL_ENV = "OMNIGENT_VOICE_OPENAI_BASE_URL"
 OPENAI_STT_MODEL_ENV = "OMNIGENT_VOICE_OPENAI_STT_MODEL"
 OPENAI_TTS_MODEL_ENV = "OMNIGENT_VOICE_OPENAI_TTS_MODEL"
 OPENAI_TTS_VOICE_ENV = "OMNIGENT_VOICE_OPENAI_TTS_VOICE"
 
 ELEVENLABS_API_KEY_ENV = "ELEVENLABS_API_KEY"
 ELEVENLABS_VOICE_API_KEY_ENV = "OMNIGENT_VOICE_ELEVENLABS_API_KEY"
-ELEVENLABS_BASE_URL_ENV = "OMNIGENT_VOICE_ELEVENLABS_BASE_URL"
 ELEVENLABS_STT_MODEL_ENV = "OMNIGENT_VOICE_ELEVENLABS_STT_MODEL"
 ELEVENLABS_TTS_MODEL_ENV = "OMNIGENT_VOICE_ELEVENLABS_TTS_MODEL"
 ELEVENLABS_TTS_VOICE_ENV = "OMNIGENT_VOICE_ELEVENLABS_TTS_VOICE"
@@ -75,16 +73,8 @@ VOICE_SECRET_NAMES: dict[str, str] = {
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com"
 DEFAULT_ELEVENLABS_BASE_URL = "https://api.elevenlabs.io"
 
-DEFAULT_OPENAI_STT_MODELS: tuple[str, ...] = (
-    "gpt-live-transcribe",
-    "gpt-4o-transcribe",
-    "gpt-4o-mini-transcribe",
-)
-DEFAULT_OPENAI_TTS_MODELS: tuple[str, ...] = (
-    "gpt-4o-mini-tts",
-    "tts-1",
-    "tts-1-hd",
-)
+DEFAULT_OPENAI_STT_MODELS = OPENAI_VOICE_TRANSCRIPTION.model_ids
+DEFAULT_OPENAI_TTS_MODELS = OPENAI_VOICE_SYNTHESIS.model_ids
 DEFAULT_OPENAI_VOICES: tuple[tuple[str, str], ...] = (
     ("coral", "Coral"),
     ("alloy", "Alloy"),
@@ -129,27 +119,25 @@ MAX_TTS_SPEECH_CHARS = 4_096
 MIN_TTS_SPEED = 0.5
 MAX_TTS_SPEED = 2.0
 DEFAULT_TTS_SPEED = 1.0
-DEFAULT_SANITIZE_MODE = "speech_safe"
-VALID_SANITIZE_MODES = frozenset({"speech_safe", "plain"})
 VALID_TURN_DETECTION_MODES = frozenset({"server_vad", "manual"})
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 _SAFE_VOICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
 
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 # Speech-safe text sanitization patterns.
 _FENCED_CODE_RE = re.compile(
     r"(^|\n)[ \t]*(?:```|~~~)[^\n]*\n[\s\S]*?(?:\n[ \t]*(?:```|~~~)[ \t]*(?=\n|$)|$)"
 )
 _PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----",
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
     re.IGNORECASE,
 )
 _SECRET_TOKEN_RE = re.compile(
     r"(?:"
     r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}\b"
+    r"|\bsk_[A-Za-z0-9_-]{8,}\b"
     r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"
     r"|\bgithub_pat_[A-Za-z0-9_]{20,}\b"
     r"|\bAKIA[0-9A-Z]{16}\b"
@@ -182,15 +170,8 @@ def _env_bool(name: str, default: bool) -> bool:
     return default
 
 
-def is_loopback_url(url: str) -> bool:
-    """Return True when *url* targets a loopback host (127.0.0.1, localhost, ::1)."""
-    parsed = urlparse(url)
-    host = (parsed.hostname or "").lower()
-    return host in _LOOPBACK_HOSTS
-
-
 def validate_provider_url(url: str, *, allow_ws: bool = False) -> str:
-    """Validate an operator-configured provider base URL.
+    """Validate a voice transport URL.
 
     Non-loopback endpoints must use TLS (``https://`` or ``wss://``) so
     credentials and audio never traverse the network in plaintext.
@@ -202,7 +183,7 @@ def validate_provider_url(url: str, *, allow_ws: bool = False) -> str:
         allowed_schemes.update({"wss", "ws"})
     if parsed.scheme not in allowed_schemes or not parsed.netloc:
         raise ValueError(f"invalid provider base URL: {url!r}")
-    if parsed.scheme in {"http", "ws"} and not is_loopback_url(cleaned):
+    if parsed.scheme in {"http", "ws"} and not origin_hostname_is_loopback(cleaned):
         raise ValueError("non-loopback voice provider URLs must use TLS (https:// or wss://)")
     return cleaned
 
@@ -222,7 +203,7 @@ def build_tls_ssl_context(url: str) -> ssl.SSLContext | None:
     parsed = urlparse(url)
     if parsed.scheme in {"https", "wss"}:
         return ssl.create_default_context(cafile=certifi.where())
-    if not is_loopback_url(url):
+    if not origin_hostname_is_loopback(url):
         raise ValueError("refusing unencrypted non-loopback voice connection")
     return None
 
@@ -278,7 +259,8 @@ def _resolve_secret_with_source(
             if value:
                 return value, "config"
         except Exception:  # noqa: BLE001 - missing secret reports unavailable, not crash
-            pass
+            return None, "config"
+        return None, "config"
     stored = _load_stored_voice_secret(secret_name)
     if stored:
         return stored, "keychain"
@@ -321,32 +303,22 @@ class CloudProviderConfig:
     def secret_name(self) -> str | None:
         return VOICE_SECRET_NAMES.get(self.provider_id)
 
+    def credential(self) -> tuple[str | None, str]:
+        return _resolve_secret_with_source(
+            api_key_ref=self.api_key_ref, secret_name=self.secret_name, env_vars=self.env_vars
+        )
+
     def resolve_api_key(self) -> str | None:
-        value, _ = _resolve_secret_with_source(
-            api_key_ref=self.api_key_ref,
-            secret_name=self.secret_name,
-            env_vars=self.env_vars,
-        )
-        return value
+        return self.credential()[0]
 
-    def credential_source(self) -> str:
-        _, source = _resolve_secret_with_source(
-            api_key_ref=self.api_key_ref,
-            secret_name=self.secret_name,
-            env_vars=self.env_vars,
-        )
-        return source
-
-    def availability(self, *, voice_enabled: bool, allow_cloud: bool) -> tuple[bool, str | None]:
+    def disabled_reason(self, *, voice_enabled: bool, allow_cloud: bool) -> str | None:
         if not voice_enabled:
-            return False, REASON_VOICE_DISABLED
+            return REASON_VOICE_DISABLED
         if not allow_cloud:
-            return False, REASON_CLOUD_DISABLED
+            return REASON_CLOUD_DISABLED
         if not self.enabled:
-            return False, REASON_PROVIDER_DISABLED
-        if not self.resolve_api_key():
-            return False, REASON_API_KEY_MISSING
-        return True, None
+            return REASON_PROVIDER_DISABLED
+        return None
 
 
 @dataclass(frozen=True)
@@ -406,6 +378,9 @@ class VoiceServerConfig:
     profiles: dict[str, VoiceProfileSpec] = field(default_factory=dict)
     openai: CloudProviderConfig | None = None
     elevenlabs: CloudProviderConfig | None = None
+
+    def cloud_provider(self, name: str) -> CloudProviderConfig | None:
+        return {PROVIDER_OPENAI: self.openai, PROVIDER_ELEVENLABS: self.elevenlabs}.get(name)
 
 
 def _coerce_str_tuple(raw: Any, fallback: tuple[str, ...]) -> tuple[str, ...]:
@@ -486,7 +461,6 @@ def _parse_cloud_provider(
     raw: Mapping[str, Any] | None,
     *,
     env_vars: tuple[str, ...],
-    base_url_env: str,
     default_base_url: str,
     stt_model_env: str,
     default_stt_models: tuple[str, ...],
@@ -503,16 +477,6 @@ def _parse_cloud_provider(
         if isinstance(api_key_ref_raw, str) and api_key_ref_raw.strip()
         else None
     )
-    base_url_raw = os.environ.get(base_url_env, "").strip() or (
-        str(cfg.get("base_url", "")).strip() if isinstance(cfg.get("base_url"), str) else ""
-    )
-    base_url = default_base_url
-    if base_url_raw:
-        try:
-            base_url = validate_provider_url(base_url_raw, allow_ws=True)
-        except ValueError as exc:
-            _logger.warning("ignoring invalid %s base_url: %s", provider_id, exc)
-
     stt_models = _coerce_str_tuple(cfg.get("stt_models"), default_stt_models)
     default_stt_model = (
         os.environ.get(stt_model_env, "").strip()
@@ -566,7 +530,7 @@ def _parse_cloud_provider(
         enabled=enabled,
         api_key_ref=api_key_ref,
         env_vars=env_vars,
-        base_url=base_url,
+        base_url=default_base_url,
         stt_models=stt_models,
         default_stt_model=default_stt_model,
         tts_models=tts_models,
@@ -593,7 +557,6 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
         PROVIDER_OPENAI,
         providers_cfg.get(PROVIDER_OPENAI),
         env_vars=(OPENAI_VOICE_API_KEY_ENV, OPENAI_API_KEY_ENV),
-        base_url_env=OPENAI_BASE_URL_ENV,
         default_base_url=DEFAULT_OPENAI_BASE_URL,
         stt_model_env=OPENAI_STT_MODEL_ENV,
         default_stt_models=DEFAULT_OPENAI_STT_MODELS,
@@ -606,7 +569,6 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
         PROVIDER_ELEVENLABS,
         providers_cfg.get(PROVIDER_ELEVENLABS),
         env_vars=(ELEVENLABS_VOICE_API_KEY_ENV, ELEVENLABS_API_KEY_ENV),
-        base_url_env=ELEVENLABS_BASE_URL_ENV,
         default_base_url=DEFAULT_ELEVENLABS_BASE_URL,
         stt_model_env=ELEVENLABS_STT_MODEL_ENV,
         default_stt_models=DEFAULT_ELEVENLABS_STT_MODELS,
@@ -673,19 +635,28 @@ def voice_capabilities(
     selected_engine = _selected_engine_name()
     sherpa_ok, sherpa_reason = get_engine_availability_by_name(ENGINE_SHERPA)
     remote_ok, remote_reason = get_engine_availability_by_name(ENGINE_REMOTE)
-    openai_ok, openai_reason = (
-        cfg.openai.availability(voice_enabled=cfg.enabled, allow_cloud=cfg.allow_cloud)
-        if cfg.openai
-        else (False, REASON_PROVIDER_DISABLED)
+
+    def credential_status(
+        provider: CloudProviderConfig | None,
+    ) -> tuple[bool, str | None, str, bool]:
+        if provider is None:
+            return False, REASON_PROVIDER_DISABLED, "none", False
+        key, source = provider.credential()
+        reason = provider.disabled_reason(voice_enabled=cfg.enabled, allow_cloud=cfg.allow_cloud)
+        if not reason and not key:
+            reason = REASON_API_KEY_MISSING
+        stored = source == "keychain"
+        if source == "config":
+            if provider.api_key_ref == f"keychain:{provider.secret_name}":
+                stored = bool(key)
+            else:
+                stored = bool(_load_stored_voice_secret(provider.secret_name))
+        return reason is None, reason, source, stored
+
+    openai_ok, openai_reason, openai_cred_source, openai_stored = credential_status(cfg.openai)
+    elevenlabs_ok, elevenlabs_reason, elevenlabs_cred_source, elevenlabs_stored = (
+        credential_status(cfg.elevenlabs)
     )
-    elevenlabs_ok, elevenlabs_reason = (
-        cfg.elevenlabs.availability(voice_enabled=cfg.enabled, allow_cloud=cfg.allow_cloud)
-        if cfg.elevenlabs
-        else (False, REASON_PROVIDER_DISABLED)
-    )
-    openai_cred_source = cfg.openai.credential_source() if cfg.openai else "none"
-    elevenlabs_cred_source = cfg.elevenlabs.credential_source() if cfg.elevenlabs else "none"
-    manage_allowed = can_manage_credentials and cfg.enabled and cfg.allow_cloud
 
     transcription_providers: list[dict[str, Any]] = [
         {
@@ -739,7 +710,8 @@ def voice_capabilities(
             "supports_keyterms": True,
             "supports_speed": False,
             "credential_source": openai_cred_source,
-            "can_manage_credentials": manage_allowed,
+            "has_stored_credential": openai_stored,
+            "can_manage_credentials": can_manage_credentials,
         },
         {
             "id": PROVIDER_ELEVENLABS,
@@ -758,7 +730,8 @@ def voice_capabilities(
             "supports_keyterms": True,
             "supports_speed": False,
             "credential_source": elevenlabs_cred_source,
-            "can_manage_credentials": manage_allowed,
+            "has_stored_credential": elevenlabs_stored,
+            "can_manage_credentials": can_manage_credentials,
         },
     ]
 
@@ -841,7 +814,8 @@ def voice_capabilities(
             "supports_keyterms": False,
             "supports_speed": True,
             "credential_source": openai_cred_source,
-            "can_manage_credentials": manage_allowed,
+            "has_stored_credential": openai_stored,
+            "can_manage_credentials": can_manage_credentials,
         },
         {
             "id": PROVIDER_ELEVENLABS,
@@ -860,7 +834,8 @@ def voice_capabilities(
             "supports_keyterms": False,
             "supports_speed": True,
             "credential_source": elevenlabs_cred_source,
-            "can_manage_credentials": manage_allowed,
+            "has_stored_credential": elevenlabs_stored,
+            "can_manage_credentials": can_manage_credentials,
         },
     ]
 
@@ -927,7 +902,6 @@ def default_voice_settings() -> dict[str, Any]:
         "tts_model": None,
         "tts_voice": None,
         "tts_speed": DEFAULT_TTS_SPEED,
-        "tts_sanitize_mode": DEFAULT_SANITIZE_MODE,
         "cloud_opt_in": False,
     }
 
@@ -979,7 +953,6 @@ def normalize_voice_settings(raw: Any) -> dict[str, Any]:
         PROVIDER_BROWSER,
         PROVIDER_OPENAI,
         PROVIDER_ELEVENLABS,
-        PROVIDER_FAKE,
     }
     tts_provider_raw = raw.get("tts_provider")
     tts_provider = (
@@ -1012,13 +985,6 @@ def normalize_voice_settings(raw: Any) -> dict[str, Any]:
     else:
         tts_speed = DEFAULT_TTS_SPEED
 
-    sanitize_raw = raw.get("tts_sanitize_mode", DEFAULT_SANITIZE_MODE)
-    tts_sanitize_mode = (
-        sanitize_raw.strip().lower()
-        if isinstance(sanitize_raw, str) and sanitize_raw.strip().lower() in VALID_SANITIZE_MODES
-        else DEFAULT_SANITIZE_MODE
-    )
-
     cloud_opt_in = raw.get("cloud_opt_in") is True
 
     return {
@@ -1031,7 +997,6 @@ def normalize_voice_settings(raw: Any) -> dict[str, Any]:
         "tts_model": tts_model,
         "tts_voice": tts_voice,
         "tts_speed": tts_speed,
-        "tts_sanitize_mode": tts_sanitize_mode,
         "cloud_opt_in": cloud_opt_in,
     }
 
@@ -1053,45 +1018,29 @@ def _strip_markdown_tables(text: str) -> str:
     return "\n".join(out)
 
 
-def sanitize_text_for_speech(
-    text: str,
-    *,
-    mode: str = DEFAULT_SANITIZE_MODE,
-    max_chars: int = MAX_TTS_SPEECH_CHARS,
-) -> str:
-    """Transform assistant markdown into concise, secret-safe spoken prose.
+TRUNCATION_NOTICE = "... reply truncated for read-aloud"
 
-    Leaves the stored message untouched. In ``speech_safe`` mode (default),
-    fenced code blocks, markdown tables, raw URLs, and secret-like tokens are
-    omitted or redacted so read-aloud is pleasant for the ear and never speaks
-    credentials. Even in ``plain`` mode, secret-like tokens are still redacted.
-    """
-    if not text:
-        return ""
+
+def sanitize_text_for_speech(text: str) -> str:
+    """Return speech-safe prose before applying the provider length limit."""
     cleaned = _PRIVATE_KEY_RE.sub("Redacted private key.", text)
     cleaned = _SECRET_TOKEN_RE.sub("redacted secret", cleaned)
-
-    if mode != "plain":
-        cleaned = _FENCED_CODE_RE.sub(lambda m: f"{m.group(1)}Code block omitted.\n", cleaned)
-        cleaned = _strip_markdown_tables(cleaned)
-        cleaned = _MARKDOWN_LINK_RE.sub(r"\1", cleaned)
-        cleaned = _BARE_URL_RE.sub("link", cleaned)
-        cleaned = _INLINE_CODE_RE.sub(
-            lambda m: (
-                m.group(1) if len(m.group(1)) <= 48 and "/" not in m.group(1) else "code snippet"
-            ),
-            cleaned,
-        )
-        cleaned = _HEADING_PREFIX_RE.sub(r"\1", cleaned)
-        cleaned = _BLOCKQUOTE_PREFIX_RE.sub(r"\1", cleaned)
-        cleaned = _LIST_BULLET_RE.sub(r"\1", cleaned)
-        cleaned = _EMPHASIS_RE.sub("", cleaned)
+    cleaned = redact_log_text(cleaned).replace("[REDACTED]", "redacted secret")
+    cleaned = _FENCED_CODE_RE.sub(lambda m: f"{m.group(1)}Code block omitted.\n", cleaned)
+    cleaned = _strip_markdown_tables(cleaned)
+    cleaned = _MARKDOWN_LINK_RE.sub(r"\1", cleaned)
+    cleaned = _BARE_URL_RE.sub("link", cleaned)
+    cleaned = _INLINE_CODE_RE.sub(
+        lambda m: (
+            m.group(1) if len(m.group(1)) <= 48 and "/" not in m.group(1) else "code snippet"
+        ),
+        cleaned,
+    )
+    cleaned = _HEADING_PREFIX_RE.sub(r"\1", cleaned)
+    cleaned = _BLOCKQUOTE_PREFIX_RE.sub(r"\1", cleaned)
+    cleaned = _LIST_BULLET_RE.sub(r"\1", cleaned)
+    cleaned = _EMPHASIS_RE.sub("", cleaned)
 
     cleaned = _MULTI_SPACE_RE.sub(" ", cleaned)
     cleaned = _MULTI_NEWLINE_RE.sub("\n\n", cleaned)
-    cleaned = cleaned.strip()
-
-    if len(cleaned) > max_chars:
-        truncated = cleaned[: max_chars - 1].rsplit(" ", 1)[0].rstrip(" ,;:")
-        cleaned = f"{truncated}." if truncated else cleaned[:max_chars]
-    return cleaned
+    return cleaned.strip()

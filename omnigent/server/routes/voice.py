@@ -7,7 +7,7 @@ Routes mounted under ``/v1``:
   text; never dispatches a model turn or mutates session state.
 - ``GET /v1/settings/voice`` / ``PUT /v1/settings/voice`` — per-user non-secret
   voice preferences (profile, STT/TTS provider, model, voice, language, keyterms,
-  speed, sanitization mode, and explicit cloud opt-in).
+  speed, and explicit cloud opt-in).
 """
 
 from __future__ import annotations
@@ -17,18 +17,21 @@ import logging
 import os
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Request
+import anyio
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from starlette.types import Receive, Scope, Send
 
+from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id
 from omnigent.debug_logging import debug_event
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.auth import AuthProvider, effective_admin, local_single_user_enabled
+from omnigent.server.auth import AuthProvider, local_single_user_enabled
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.voice import (
-    DEFAULT_SANITIZE_MODE,
     DEFAULT_TTS_SPEED,
     MAX_KEYTERMS,
     MAX_TTS_INPUT_CHARS,
@@ -36,10 +39,8 @@ from omnigent.server.voice import (
     MIN_TTS_SPEED,
     PROVIDER_BROWSER,
     VOICE_SECRET_NAMES,
-    default_voice_settings,
     delete_voice_credential,
     load_voice_config,
-    normalize_voice_settings,
     store_voice_credential,
     voice_capabilities,
 )
@@ -47,6 +48,7 @@ from omnigent.server.voice_stt import VoiceProviderError
 from omnigent.server.voice_tts import (
     SynthesisProvider,
     SynthesisRequest,
+    SynthesisStream,
     resolve_tts_provider,
 )
 from omnigent.stores.permission_store import PermissionStore
@@ -75,8 +77,7 @@ class VoiceTTSRequestBody(BaseModel):
     provider: str | None = Field(default=None, max_length=64)
     model: str | None = Field(default=None, max_length=128)
     voice: str | None = Field(default=None, max_length=64)
-    speed: float = Field(default=DEFAULT_TTS_SPEED, ge=MIN_TTS_SPEED, le=MAX_TTS_SPEED)
-    sanitize_mode: str = Field(default=DEFAULT_SANITIZE_MODE, max_length=32)
+    speed: float | None = Field(default=None, ge=MIN_TTS_SPEED, le=MAX_TTS_SPEED)
 
 
 class VoiceSettingsPayload(BaseModel):
@@ -87,11 +88,10 @@ class VoiceSettingsPayload(BaseModel):
     stt_model: str | None = Field(default=None, max_length=128)
     stt_language: str | None = Field(default=None, max_length=24)
     stt_keyterms: list[str] = Field(default_factory=list, max_length=MAX_KEYTERMS)
-    tts_provider: str = Field(default="browser", max_length=64)
+    tts_provider: Literal["browser", "openai", "elevenlabs"] = "browser"
     tts_model: str | None = Field(default=None, max_length=128)
     tts_voice: str | None = Field(default=None, max_length=64)
     tts_speed: float = Field(default=DEFAULT_TTS_SPEED, ge=MIN_TTS_SPEED, le=MAX_TTS_SPEED)
-    tts_sanitize_mode: str = Field(default=DEFAULT_SANITIZE_MODE, max_length=32)
     cloud_opt_in: bool = False
 
 
@@ -116,21 +116,32 @@ class VoiceCredentialPayload(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    api_key: str = Field(min_length=8, max_length=512)
+    api_key: str = Field(min_length=8, max_length=512, json_schema_extra={"writeOnly": True})
 
 
-async def _can_manage_voice_credentials(
-    user_id: str | None,
-    auth_provider: AuthProvider | None,
-    permission_store: PermissionStore | None,
-) -> bool:
-    """Return True when the caller may manage server-wide voice provider credentials."""
-    if auth_provider is None or permission_store is None or local_single_user_enabled():
-        return True
-    if user_id is None:
-        return False
-    is_admin = await asyncio.to_thread(permission_store.is_admin, user_id)
-    return effective_admin(is_admin)
+class _VoiceStreamResponse(StreamingResponse):
+    def __init__(
+        self,
+        stream: SynthesisStream,
+        chunks: AsyncIterator[bytes],
+        slots: asyncio.Semaphore,
+    ) -> None:
+        headers = {"Cache-Control": "no-store", "X-Voice-Provider": stream.provider_id}
+        if stream.truncated:
+            headers["X-Omnigent-TTS-Truncated"] = "true"
+        super().__init__(chunks, media_type=stream.content_type, headers=headers)
+        self.stream = stream
+        self.slots = slots
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                with anyio.CancelScope(shield=True):
+                    await self.stream.aclose()
+            finally:
+                self.slots.release()
 
 
 def create_voice_router(
@@ -145,27 +156,43 @@ def create_voice_router(
     router = APIRouter()
     tts_slots = asyncio.Semaphore(_max_tts_streams())
 
+    def can_manage_credentials(request: Request) -> bool:
+        require_user(request, auth_provider)
+        return (
+            local_single_user_enabled()
+            and current_workspace_id() == DEFAULT_WORKSPACE_ID
+            and (auth_provider is None or permission_store is not None)
+        )
+
     @router.get("/voice/capabilities")
     async def get_voice_capabilities(request: Request) -> dict[str, Any]:
         """Return sanitized voice capabilities and server-authorized profiles."""
-        user_id = require_user(request, auth_provider)
-        can_manage = await _can_manage_voice_credentials(user_id, auth_provider, permission_store)
+        can_manage = can_manage_credentials(request)
         return await asyncio.to_thread(
             voice_capabilities, server_config, can_manage_credentials=can_manage
         )
 
-    @router.put("/voice/providers/{provider}/credential")
+    @router.put(
+        "/voice/providers/{provider}/credential",
+        dependencies=[Depends(require_json_content_type)],
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "application/json": {"schema": VoiceCredentialPayload.model_json_schema()}
+                },
+            }
+        },
+    )
     async def save_provider_credential(
         request: Request,
         provider: str,
-        body: VoiceCredentialPayload,
     ) -> dict[str, Any]:
         """Store a cloud voice provider API key write-only on the server."""
-        user_id = require_user(request, auth_provider)
-        can_manage = await _can_manage_voice_credentials(user_id, auth_provider, permission_store)
+        can_manage = can_manage_credentials(request)
         if not can_manage:
             raise OmnigentError(
-                "Only workspace administrators can configure server voice credentials",
+                "Server voice credentials can only be configured in single-user mode.",
                 code=ErrorCode.FORBIDDEN,
             )
         normalized_provider = provider.strip().lower()
@@ -182,6 +209,13 @@ def create_voice_router(
                     "Cloud voice credentials cannot be configured while cloud voice is disabled."
                 ),
             )
+        provider_cfg = cfg.cloud_provider(normalized_provider)
+        if provider_cfg and provider_cfg.api_key_ref:
+            raise HTTPException(409, "The server configuration owns this credential.")
+        try:
+            body = VoiceCredentialPayload.model_validate_json(await request.body())
+        except ValidationError:
+            raise HTTPException(422, "Invalid voice credential payload.") from None
         try:
             await asyncio.to_thread(store_voice_credential, normalized_provider, body.api_key)
         except ValueError as exc:
@@ -201,11 +235,10 @@ def create_voice_router(
         provider: str,
     ) -> dict[str, Any]:
         """Delete a stored cloud voice provider API key from the server secret store."""
-        user_id = require_user(request, auth_provider)
-        can_manage = await _can_manage_voice_credentials(user_id, auth_provider, permission_store)
+        can_manage = can_manage_credentials(request)
         if not can_manage:
             raise OmnigentError(
-                "Only workspace administrators can remove server voice credentials",
+                "Server voice credentials can only be removed in single-user mode.",
                 code=ErrorCode.FORBIDDEN,
             )
         normalized_provider = provider.strip().lower()
@@ -229,7 +262,7 @@ def create_voice_router(
         """Read the caller's saved non-secret voice preferences."""
         user_id = require_user(request, auth_provider)
         if user_settings_store is None:
-            return default_voice_settings()
+            raise HTTPException(503, "Voice settings storage is unavailable.")
         return await asyncio.to_thread(user_settings_store.get_voice_settings, user_id=user_id)
 
     @router.put("/settings/voice")
@@ -238,7 +271,7 @@ def create_voice_router(
         user_id = require_user(request, auth_provider)
         payload = body.model_dump()
         if user_settings_store is None:
-            return normalize_voice_settings(payload)
+            raise HTTPException(503, "Voice settings storage is unavailable.")
         try:
             return await asyncio.to_thread(
                 user_settings_store.save_voice_settings, payload, user_id=user_id
@@ -246,7 +279,7 @@ def create_voice_router(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @router.post("/voice/tts")
+    @router.post("/voice/tts", dependencies=[Depends(require_json_content_type)])
     async def synthesize_speech(request: Request, body: VoiceTTSRequestBody) -> StreamingResponse:
         """Stream synthesized audio for read-aloud without creating an agent turn."""
         require_user(request, auth_provider)
@@ -264,6 +297,10 @@ def create_voice_router(
                     status_code=400, detail=f"Unknown voice profile: {body.profile!r}"
                 )
             role_spec = profile.synthesis
+            if role_spec is None or (
+                body.provider and body.provider.strip().lower() != role_spec.provider
+            ):
+                raise HTTPException(400, "The profile does not authorize this synthesis provider.")
 
         provider_id = (body.provider or "").strip().lower() or (
             role_spec.provider if role_spec else ""
@@ -303,9 +340,11 @@ def create_voice_router(
                     model=model,
                     voice=voice,
                     speed=speed,
-                    sanitize_mode=body.sanitize_mode,
                 )
             )
+        except asyncio.CancelledError:
+            tts_slots.release()
+            raise
         except VoiceProviderError as exc:
             tts_slots.release()
             _logger.warning(
@@ -339,8 +378,6 @@ def create_voice_router(
                     total_bytes += len(chunk)
                     yield chunk
             finally:
-                await stream.aclose()
-                tts_slots.release()
                 _logger.info(
                     "voice tts complete: provider=%s first_byte_s=%s bytes=%d total_s=%.3f",
                     stream.provider_id,
@@ -356,13 +393,6 @@ def create_voice_router(
                     ),
                 )
 
-        return StreamingResponse(
-            _guarded_chunks(),
-            media_type=stream.content_type,
-            headers={
-                "Cache-Control": "no-store",
-                "X-Voice-Provider": stream.provider_id,
-            },
-        )
+        return _VoiceStreamResponse(stream, _guarded_chunks(), tts_slots)
 
     return router

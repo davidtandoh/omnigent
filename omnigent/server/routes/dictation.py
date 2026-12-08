@@ -87,7 +87,7 @@ from omnigent.server.dictation import (
     DictationStreamHandle,
     _RemoteStream,
     _selected_engine_name,
-    build_engine_by_name,
+    get_cloud_engine,
     get_engine,
     max_streams,
     preload_engine_in_background,
@@ -105,8 +105,8 @@ from omnigent.server.voice_stt import (
     AsyncDictationStreamHandle,
     STTStreamOptions,
     VoiceProviderError,
-    resolve_cloud_stt_engine,
 )
+from omnigent.stores.user_settings_store import UserSettingsStore
 
 _logger = logging.getLogger(__name__)
 
@@ -116,6 +116,7 @@ _WS_CLOSE_INTERNAL_ERROR: Final[int] = 1011
 #: Minimum interval between partial-transcript pushes. Keeps the socket
 #: chatty enough for live text without a frame per audio chunk.
 _PARTIAL_INTERVAL_S: Final[float] = 0.15
+_CLOUD_IDLE_TIMEOUT_S: Final[float] = 30.0
 _PCM_BYTES_PER_SECOND: Final[int] = SAMPLE_RATE * 2
 
 
@@ -183,102 +184,79 @@ def _resolve_stream_request(
     websocket: WebSocket,
     *,
     default_resolver: Callable[[], DictationEngine],
+    user_settings_store: UserSettingsStore | None,
+    user_id: str | None,
+    worker: bool,
     server_config: Mapping[str, Any] | None,
     cloud_engine_resolver: Callable[[str], AsyncDictationEngine] | None,
 ) -> tuple[DictationEngine | AsyncDictationEngine, STTStreamOptions | None, str]:
-    """Resolve the requested STT engine and validated options for a WebSocket take.
-
-    Preserves default ``engine_provider`` / ``get_engine`` behavior when the
-    client supplies no explicit ``profile`` or ``provider`` query parameter.
-    Explicit cloud requests fail closed if disabled or unconfigured; there is
-    never silent fallback between local and cloud providers.
-    """
+    """Resolve explicit cloud selections and preserve the configured legacy engine."""
     qp = websocket.query_params
     profile_id = (qp.get("profile") or "").strip()
     provider = (qp.get("provider") or "").strip().lower()
-    model = (qp.get("model") or "").strip() or None
-    language = normalize_language(qp.get("language"))
-    keyterms = normalize_keyterms(qp.get("keyterms"))
-    turn_detection = (qp.get("turn_detection") or "").strip().lower() or "server_vad"
-
-    if not profile_id and not provider:
-        engine = default_resolver()
-        provider_name = getattr(engine, "provider_id", None) or _selected_engine_name()
-        options = (
-            STTStreamOptions(
-                model=model,
-                language=language,
-                keyterms=keyterms,
-                turn_detection=turn_detection,
-            )
-            if isinstance(engine, AsyncDictationEngine)
-            else None
+    if worker and (profile_id or provider):
+        raise VoiceProviderError(
+            "unsupported_provider", "The worker serves its configured engine."
         )
-        return engine, options, provider_name
 
-    voice_cfg = load_voice_config(server_config)
-    if not voice_cfg.enabled:
+    cfg = load_voice_config(server_config)
+    if not cfg.enabled and not worker:
         raise VoiceProviderError("voice_disabled", "Voice dictation is disabled on this server.")
-
-    role_spec = None
+    role = None
     if profile_id:
-        profile = voice_cfg.profiles.get(profile_id)
+        profile = cfg.profiles.get(profile_id)
         if profile is None:
-            raise VoiceProviderError("unknown_profile", f"Unknown voice profile: {profile_id!r}")
-        role_spec = profile.transcription
-
-    effective_provider = provider or (role_spec.provider if role_spec else PROVIDER_AUTO)
-    effective_model = model or (role_spec.model if role_spec else None)
-    effective_language = language or (role_spec.language if role_spec else None)
-    effective_keyterms = keyterms or (role_spec.keyterms if role_spec else ())
-    effective_turn = (
-        turn_detection
-        if qp.get("turn_detection")
-        else (role_spec.turn_detection if role_spec and role_spec.turn_detection else "server_vad")
-    )
-
-    if effective_provider in {"", PROVIDER_AUTO}:
-        engine = default_resolver()
-        provider_name = getattr(engine, "provider_id", None) or _selected_engine_name()
-        options = (
-            STTStreamOptions(
-                model=effective_model,
-                language=effective_language,
-                keyterms=effective_keyterms,
-                turn_detection=effective_turn,
+            raise VoiceProviderError("unknown_profile", "Unknown voice profile.")
+        role = profile.transcription
+        if role is None or (provider and provider != role.provider):
+            raise VoiceProviderError(
+                "unsupported_provider", "The profile does not authorize this provider."
             )
-            if isinstance(engine, AsyncDictationEngine)
-            else None
+        provider = role.provider
+
+    if not provider or provider == PROVIDER_AUTO:
+        name = _selected_engine_name()
+        if name in {PROVIDER_OPENAI, PROVIDER_ELEVENLABS}:
+            raise VoiceProviderError(
+                "cloud_selection_required", "Select a cloud dictation provider explicitly."
+            )
+        return default_resolver(), None, name
+
+    if provider in {PROVIDER_OPENAI, PROVIDER_ELEVENLABS}:
+        if not cfg.allow_cloud:
+            raise VoiceProviderError(
+                "cloud_disabled", "Cloud dictation is unavailable on this server."
+            )
+        engine = (
+            cloud_engine_resolver(provider)
+            if cloud_engine_resolver
+            else get_cloud_engine(provider, cfg)
         )
-        return engine, options, provider_name
-
-    if effective_provider in {PROVIDER_OPENAI, PROVIDER_ELEVENLABS}:
-        if cloud_engine_resolver is not None:
-            cloud_engine = cloud_engine_resolver(effective_provider)
-        else:
-            cloud_engine = resolve_cloud_stt_engine(
-                effective_provider, server_config=server_config
-            )
+        keyterms = role.keyterms if role else ()
+        if not role and user_settings_store is not None:
+            settings = user_settings_store.get_voice_settings(user_id=user_id)
+            keyterms = normalize_keyterms(settings.get("stt_keyterms"))
         return (
-            cloud_engine,
+            engine,
             STTStreamOptions(
-                model=effective_model,
-                language=effective_language,
-                keyterms=effective_keyterms,
-                turn_detection=effective_turn,
+                model=role.model if role else qp.get("model"),
+                language=role.language if role else normalize_language(qp.get("language")),
+                keyterms=keyterms,
+                turn_detection=(role.turn_detection if role else qp.get("turn_detection"))
+                or "server_vad",
             ),
-            effective_provider,
+            provider,
         )
 
-    if effective_provider in {ENGINE_SHERPA, ENGINE_REMOTE, ENGINE_FAKE}:
-        if effective_provider == _selected_engine_name():
-            engine = default_resolver()
-        else:
-            engine = build_engine_by_name(effective_provider)
-        return engine, None, effective_provider
+    if provider in {ENGINE_SHERPA, ENGINE_REMOTE, ENGINE_FAKE}:
+        return (
+            (default_resolver() if provider == _selected_engine_name() else get_engine(provider)),
+            None,
+            provider,
+        )
 
     raise VoiceProviderError(
-        "unsupported_provider", f"Unsupported dictation provider: {effective_provider!r}"
+        "unsupported_provider", f"Unsupported dictation provider: {provider!r}"
     )
 
 
@@ -286,6 +264,8 @@ def create_dictation_router(
     *,
     auth_provider: AuthProvider | None = None,
     engine_provider: Callable[[], DictationEngine] | None = None,
+    user_settings_store: UserSettingsStore | None = None,
+    worker: bool = False,
     server_config: Mapping[str, Any] | None = None,
     cloud_engine_resolver: Callable[[str], AsyncDictationEngine] | None = None,
 ) -> APIRouter:
@@ -315,7 +295,8 @@ def create_dictation_router(
     @router.websocket("/dictation/stream")
     async def dictation_stream(websocket: WebSocket) -> None:
         """Transcribe one dictation take (see module docstring)."""
-        if auth_provider is not None and auth_provider.get_user_id(websocket) is None:
+        user_id = auth_provider.get_user_id(websocket) if auth_provider else None
+        if auth_provider is not None and user_id is None:
             raise WebSocketException(
                 code=status.WS_1008_POLICY_VIOLATION,
                 reason="authentication required",
@@ -344,13 +325,23 @@ def create_dictation_router(
                     _resolve_stream_request,
                     websocket,
                     default_resolver=resolve_engine,
+                    worker=worker,
+                    user_id=user_id,
+                    user_settings_store=user_settings_store,
                     server_config=server_config,
                     cloud_engine_resolver=cloud_engine_resolver,
                 )
                 timing.provider = provider_name
                 if isinstance(engine, AsyncDictationEngine):
-                    async_handle = engine.create_async_stream(stream_options)
-                    await async_handle.start()
+                    async_handle = await asyncio.to_thread(
+                        engine.create_async_stream, stream_options
+                    )
+                    try:
+                        await async_handle.start()
+                    except BaseException:
+                        with anyio.CancelScope(shield=True):
+                            await async_handle.close()
+                        raise
                 else:
                     sync_handle = await asyncio.to_thread(engine.create_stream)
                     timing.relay = isinstance(sync_handle, _RemoteStream)
@@ -462,16 +453,24 @@ async def _pump_async_dictation(
 
     emitter = asyncio.create_task(_emit_loop(), name="omnigent-dictation-emit")
     try:
+        deadline = time.monotonic() + _CLOUD_IDLE_TIMEOUT_S
         while not done_event.is_set():
             receive_task = asyncio.create_task(websocket.receive())
             done_waiter = asyncio.create_task(done_event.wait())
-            finished, pending = await asyncio.wait(
-                {receive_task, done_waiter}, return_when=asyncio.FIRST_COMPLETED
-            )
-            for task in pending:
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
+            tasks = (receive_task, done_waiter)
+            try:
+                finished, _ = await asyncio.wait(
+                    tasks,
+                    timeout=max(0.0, deadline - time.monotonic()),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            if not finished or deadline <= time.monotonic():
+                raise VoiceProviderError("timeout", "Dictation timed out waiting for audio.")
             if done_waiter in finished and receive_task not in finished:
                 return
             message = receive_task.result()
@@ -483,6 +482,8 @@ async def _pump_async_dictation(
                 started = time.monotonic()
                 if timing.first_audio_at is None:
                     timing.first_audio_at = started - len(data) / _PCM_BYTES_PER_SECOND
+                if data:
+                    deadline = time.monotonic() + _CLOUD_IDLE_TIMEOUT_S
                 await handle.feed_pcm16(data)
                 timing.decode_s += time.monotonic() - started
                 timing.audio_bytes += len(data)
@@ -500,8 +501,8 @@ async def _pump_async_dictation(
                 timing.note_stop(started)
                 tail = await handle.finish()
                 timing.finish_s = time.monotonic() - started
-                done_event.set()
-                if not fatal_error:
+                await emitter
+                if not fatal_error and not done_event.is_set():
                     await _send_json({"type": "stopped", "text": tail})
                     await websocket.close()
                 return

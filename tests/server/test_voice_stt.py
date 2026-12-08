@@ -1,4 +1,4 @@
-"""Contract and failure tests for Slice 1 streaming STT adapters and PCM resampling.
+"""Contract and failure tests for streaming STT adapters and PCM resampling.
 
 Covers both OpenAI Realtime Transcription and ElevenLabs Scribe Realtime
 against hermetic in-memory WebSocket fakes (no network calls, no vendor keys):
@@ -19,10 +19,12 @@ import base64
 import json
 from array import array
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from omnigent.server import voice
+from omnigent.server.dictation import get_cloud_engine
 from omnigent.server.voice import (
     ALLOW_CLOUD_ENV,
     ELEVENLABS_API_KEY_ENV,
@@ -40,7 +42,6 @@ from omnigent.server.voice_stt import (
     Pcm16Resampler,
     STTStreamOptions,
     VoiceProviderError,
-    resolve_cloud_stt_engine,
 )
 
 
@@ -132,7 +133,7 @@ def test_sanitize_text_for_speech_omits_code_tables_urls_and_secrets() -> None:
         "| api | ok |\n\n"
         "See [docs](https://example.com/docs) or https://example.com/raw."
     )
-    spoken = sanitize_text_for_speech(raw, mode="speech_safe")
+    spoken = sanitize_text_for_speech(raw)
     assert "sk-proj-supersecretkey1234567890" not in spoken
     assert "tok_abcdefghijklmnop" not in spoken
     assert "redacted secret" in spoken
@@ -142,10 +143,12 @@ def test_sanitize_text_for_speech_omits_code_tables_urls_and_secrets() -> None:
     assert "https://example.com" not in spoken
     assert "docs" in spoken
 
-    # Even plain mode redacts secrets.
-    plain = sanitize_text_for_speech("Token: ghp_1234567890abcdefghijklmnop", mode="plain")
-    assert "ghp_1234567890" not in plain
-    assert "redacted secret" in plain
+    sensitive = "password='two words' sk_abcdefghijklmnop ----"
+    assert "two words" not in sanitize_text_for_speech(sensitive)
+    assert "abcdefghijklmnop" not in sanitize_text_for_speech(sensitive)
+    assert "private material" not in sanitize_text_for_speech(
+        "-----BEGIN PRIVATE KEY-----\nprivate material\n-----END PRIVATE KEY-----"
+    )
 
 
 def test_local_only_mode_disables_cloud_providers(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -162,7 +165,7 @@ def test_local_only_mode_disables_cloud_providers(monkeypatch: pytest.MonkeyPatc
             assert provider["unavailable_reason"] == voice.REASON_CLOUD_DISABLED
 
     with pytest.raises(VoiceProviderError) as exc:
-        resolve_cloud_stt_engine(PROVIDER_OPENAI)
+        get_cloud_engine(PROVIDER_OPENAI, load_voice_config())
     assert exc.value.code == voice.REASON_CLOUD_DISABLED
 
 
@@ -179,8 +182,15 @@ async def test_openai_stt_contract_flow_revisions_dedup_and_commit(
 
     def on_send(ws: _ScriptedFakeWs, msg: dict[str, Any]) -> None:
         if msg.get("type") == "session.update":
-            ws.push({"type": "session.created"})
+            ws.push({"type": "session.updated"})
         elif msg.get("type") == "input_audio_buffer.commit":
+            ws.push(
+                {
+                    "type": "input_audio_buffer.committed",
+                    "item_id": "item_tail",
+                    "previous_item_id": "item_2",
+                }
+            )
             ws.push(
                 {
                     "type": "conversation.item.input_audio_transcription.completed",
@@ -200,7 +210,7 @@ async def test_openai_stt_contract_flow_revisions_dedup_and_commit(
     assert cfg.openai is not None
     engine = OpenAIRealtimeSTTEngine(cfg.openai, ws_connector=fake_connect)
     stream = engine.create_async_stream(
-        STTStreamOptions(model="gpt-live-transcribe", language="en", keyterms=("Omnigent", "Keel"))
+        STTStreamOptions(model="gpt-4o-transcribe", language="en", keyterms=("Omnigent", "Keel"))
     )
     await stream.start()
     ws = ws_holder[0]
@@ -215,7 +225,7 @@ async def test_openai_stt_contract_flow_revisions_dedup_and_commit(
         "rate": 24_000,
     }
     assert session_update["session"]["audio"]["input"]["transcription"] == {
-        "model": "gpt-live-transcribe",
+        "model": "gpt-4o-transcribe",
         "language": "en",
         "prompt": "Omnigent, Keel",
     }
@@ -245,6 +255,22 @@ async def test_openai_stt_contract_flow_revisions_dedup_and_commit(
             "delta": "Keel",
         }
     )
+    ws.push({"type": "input_audio_buffer.speech_stopped", "item_id": "item_1", "audio_end_ms": 5})
+    ws.push({"type": "input_audio_buffer.speech_stopped", "item_id": "item_2", "audio_end_ms": 10})
+    ws.push(
+        {"type": "input_audio_buffer.committed", "item_id": "item_2", "previous_item_id": "item_1"}
+    )
+    ws.push(
+        {"type": "input_audio_buffer.committed", "item_id": "item_1", "previous_item_id": None}
+    )
+    ws.push(
+        {
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "item_2",
+            "transcript": "Check status.",
+        }
+    )
+
     ws.push(
         {
             "type": "conversation.item.input_audio_transcription.completed",
@@ -260,14 +286,6 @@ async def test_openai_stt_contract_flow_revisions_dedup_and_commit(
             "transcript": "Deploy Keel.",
         }
     )
-    ws.push(
-        {
-            "type": "conversation.item.input_audio_transcription.completed",
-            "item_id": "item_2",
-            "transcript": "Check status.",
-        }
-    )
-
     events_iter = stream.events()
     received: list[DictationStreamEvent] = []
     for _ in range(4):
@@ -297,7 +315,7 @@ async def test_openai_stt_contract_flow_revisions_dedup_and_commit(
     assert await stream.finish() == ""
 
 
-async def test_elevenlabs_stt_contract_flow_revisions_dedup_and_commit(
+async def test_elevenlabs_stt_contract_flow_revisions_and_delayed_commit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """ElevenLabs Scribe adapter sends xi-api-key, 16k PCM, replacement partials, commit."""
@@ -307,16 +325,20 @@ async def test_elevenlabs_stt_contract_flow_revisions_dedup_and_commit(
 
     captured_connect: dict[str, Any] = {}
     ws_holder: list[_ScriptedFakeWs] = []
+    pending: list[dict[str, Any]] = []
 
     def on_send(ws: _ScriptedFakeWs, msg: dict[str, Any]) -> None:
-        if msg.get("commit") is True:
-            ws.push(
-                {
+        if msg.get("commit"):
+            pending.append(msg)
+            if len(pending) == 2:
+                final = {
                     "message_type": "committed_transcript",
-                    "segment_id": "seg_tail",
-                    "text": "committed tail",
+                    "segment_id": "first",
+                    "text": "Earlier segment.",
                 }
-            )
+                ws.push(final)
+                ws.push(final)
+                ws.push({"message_type": "committed_transcript", "text": "committed tail"})
 
     async def fake_connect(url: str, headers: dict[str, str], timeout: float) -> _ScriptedFakeWs:
         captured_connect["url"] = url
@@ -340,53 +362,23 @@ async def test_elevenlabs_stt_contract_flow_revisions_dedup_and_commit(
     assert "language_code=en" in captured_connect["url"]
     assert captured_connect["headers"] == {"xi-api-key": secret}
 
-    # First chunk carries previous_text context hint; second does not repeat it.
-    await stream.feed_pcm16(_pcm_chunk([250] * 160))
+    assert parse_qs(urlsplit(captured_connect["url"]).query)["keyterms"] == ["Omnigent"]
+    await stream.feed_pcm16(bytes(20 * 16_000 * 2))
     await stream.feed_pcm16(_pcm_chunk([250] * 160))
     assert ws.sent[0]["message_type"] == "input_audio_chunk"
-    assert ws.sent[0]["previous_text"] == "Omnigent"
-    assert "previous_text" not in ws.sent[1]
+    assert ws.sent[0]["commit"] is True
+    assert "previous_text" not in ws.sent[0]
+    assert ws.sent[1]["commit"] is False
 
-    # Replacement partials + duplicate committed segment ID.
     ws.push({"message_type": "partial_transcript", "text": "check the"})
     ws.push({"message_type": "partial_transcript", "text": "check the logs"})
-    ws.push(
-        {
-            "message_type": "committed_transcript",
-            "segment_id": "seg_1",
-            "text": "Check the logs.",
-        }
-    )
-    ws.push(
-        {
-            "message_type": "committed_transcript",
-            "segment_id": "seg_1",
-            "text": "Check the logs.",
-        }
-    )
-    ws.push(
-        {
-            "message_type": "committed_transcript_with_timestamps",
-            "segment_id": "seg_2",
-            "text": "Then run pytest.",
-        }
-    )
 
     events_iter = stream.events()
-    received: list[DictationStreamEvent] = []
-    for _ in range(4):
-        received.append(await asyncio.wait_for(events_iter.__anext__(), timeout=2.0))
+    for expected in ("check the", "check the logs"):
+        event = await asyncio.wait_for(anext(events_iter), timeout=2.0)
+        assert (event.kind, event.text) == ("partial", expected)
 
-    assert [(e.kind, e.text) for e in received] == [
-        ("partial", "check the"),
-        ("partial", "check the logs"),
-        ("final", "Check the logs."),
-        ("final", "Then run pytest."),
-    ]
-
-    await stream.feed_pcm16(_pcm_chunk([100] * 80))
-    tail = await stream.finish()
-    assert tail == "committed tail"
+    assert await stream.finish() == "Earlier segment. committed tail"
     assert ws.closed is True
 
 
@@ -428,10 +420,18 @@ async def test_cloud_stt_handshake_error_classification_and_sanitization(
 
     async def fake_connect(url: str, headers: dict[str, str], timeout: float) -> _ScriptedFakeWs:
         ws = _ScriptedFakeWs()
+        if provider == PROVIDER_OPENAI:
+            ws.push({"type": "session.created"})
         ws.push(vendor_error)
         return ws
 
-    engine = resolve_cloud_stt_engine(provider, ws_connector=fake_connect)
+    cfg = load_voice_config()
+    assert cfg.openai is not None and cfg.elevenlabs is not None
+    engine = (
+        OpenAIRealtimeSTTEngine(cfg.openai, ws_connector=fake_connect)
+        if provider == PROVIDER_OPENAI
+        else ElevenLabsScribeSTTEngine(cfg.elevenlabs, ws_connector=fake_connect)
+    )
     stream = engine.create_async_stream()
     with pytest.raises(VoiceProviderError) as exc:
         await stream.start()
@@ -439,3 +439,67 @@ async def test_cloud_stt_handshake_error_classification_and_sanitization(
     assert "sk-never-leak-this" not in exc.value.safe_message
     assert "el-never-leak-this" not in exc.value.safe_message
     assert "sk-secret" not in exc.value.safe_message
+
+
+async def test_openai_default_session_and_failed_finalization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(OPENAI_API_KEY_ENV, "test-credential")
+    monkeypatch.delenv(ALLOW_CLOUD_ENV, raising=False)
+
+    def on_send(ws: _ScriptedFakeWs, msg: dict[str, Any]) -> None:
+        if msg["type"] == "session.update":
+            audio = msg["session"]["audio"]["input"]
+            assert audio["turn_detection"] is None
+            assert audio["transcription"] == {
+                "model": "gpt-live-transcribe",
+                "languages": ["en"],
+                "keywords": ["Example"],
+            }
+            ws.push({"type": "session.updated"})
+        if msg["type"] == "input_audio_buffer.commit":
+            ws.push({"type": "error", "error": {"code": "invalid_request_error"}})
+
+    ws = _ScriptedFakeWs(on_send=on_send)
+
+    async def connect(url: str, headers: dict[str, str], timeout: float) -> _ScriptedFakeWs:
+        return ws
+
+    cfg = load_voice_config()
+    assert cfg.openai is not None
+    engine = OpenAIRealtimeSTTEngine(cfg.openai, ws_connector=connect)
+    stream = engine.create_async_stream(STTStreamOptions(language="en-GB", keyterms=("Example",)))
+    await stream.start()
+    await stream.feed_pcm16(bytes(3200))
+    ws.push(
+        {
+            "type": "conversation.item.input_audio_transcription.delta",
+            "item_id": "first",
+            "delta": "unfinished",
+        }
+    )
+    event = await asyncio.wait_for(anext(stream.events()), timeout=2.0)
+    assert event.text == "unfinished"
+    with pytest.raises(VoiceProviderError) as error:
+        await stream.finish()
+    assert error.value.code == "provider_error"
+    assert ws.closed
+
+
+async def test_elevenlabs_keyterms_limit_precedes_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(ELEVENLABS_API_KEY_ENV, "test-credential")
+    cfg = load_voice_config()
+    assert cfg.elevenlabs is not None
+
+    async def connect(url: str, headers: dict[str, str], timeout: float) -> _ScriptedFakeWs:
+        raise AssertionError("Rejected vocabulary must stay on the server")
+
+    engine = ElevenLabsScribeSTTEngine(cfg.elevenlabs, ws_connector=connect)
+    stream = engine.create_async_stream(
+        STTStreamOptions(keyterms=tuple("a" * 62 + str(index) for index in range(20)))
+    )
+    with pytest.raises(VoiceProviderError) as error:
+        await stream.start()
+    assert error.value.code == "invalid_keyterms"

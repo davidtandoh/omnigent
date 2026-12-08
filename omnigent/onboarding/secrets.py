@@ -35,11 +35,14 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
 import keyring
 import keyring.errors
+from filelock import FileLock
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.util.private_file import write_private_file
 
 # The subset of keyring exceptions that mean "this backend can't serve the
 # request" (locked / headless / no backend) — we fall back to the file
@@ -144,26 +147,18 @@ def _read_secrets_file() -> dict[str, str]:
     return data
 
 
-def _write_secrets_file(secrets: dict[str, str]) -> None:
-    """Write the file-backend secrets mapping with ``0600`` permissions.
-
-    Creates the config home directory if absent, writes the JSON mapping,
-    and (re-)applies mode ``0600`` to the file so that on a shared host no
-    other user can read stored API keys.
-
-    :param secrets: The full ``{name: secret}`` mapping to persist, e.g.
-        ``{"anthropic": "sk-ant-...", "openrouter": "sk-or-..."}``.
-    """
-    path = _secrets_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    # Create the file 0600 from the start via os.open(O_CREAT, 0o600) rather than
-    # a plain open()+chmod-after: the latter briefly leaves a freshly-created
-    # secrets file group/world-readable until the chmod lands. The trailing chmod
-    # still tightens an already-existing file a prior run may have created wider.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(secrets, f, indent=2)
-    os.chmod(path, 0o600)
+def _update_file_secret(name: str, value: str | None) -> None:
+    path = Path(_secrets_path())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(path) + ".lock", mode=0o600):
+        secrets = _read_secrets_file()
+        if value is None:
+            if name not in secrets:
+                return
+            del secrets[name]
+        else:
+            secrets[name] = value
+        write_private_file(path, json.dumps(secrets, indent=2).encode("utf-8"))
 
 
 def store_secret(name: str, value: str) -> None:
@@ -185,9 +180,7 @@ def store_secret(name: str, value: str) -> None:
             # Keyring is importable but the backend can't store right now
             # (locked, headless, no backend) — fall through to the file.
             pass
-    secrets = _read_secrets_file()
-    secrets[name] = value
-    _write_secrets_file(secrets)
+    _update_file_secret(name, value)
 
 
 def load_secret(name: str) -> str | None:
@@ -238,7 +231,4 @@ def delete_secret(name: str) -> None:
             return
         except _KEYRING_ERRORS:
             pass
-    secrets = _read_secrets_file()
-    if name in secrets:
-        del secrets[name]
-        _write_secrets_file(secrets)
+    _update_file_secret(name, None)

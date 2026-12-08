@@ -1,6 +1,6 @@
 """Provider-neutral Read-Aloud / Text-to-Speech (TTS) adapters.
 
-Implements Slice 2 from ``designs/provider-neutral-voice.md``:
+Provider interfaces from ``designs/provider-neutral-voice.md``:
 
 - Independent synthesis seam (never dispatches a model turn or mutates agent
   session state).
@@ -13,17 +13,19 @@ Implements Slice 2 from ``designs/provider-neutral-voice.md``:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import json
 import re
 import struct
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
+import anyio
 import httpx
 
 from omnigent.server.voice import (
-    DEFAULT_SANITIZE_MODE,
     DEFAULT_TTS_SPEED,
     MAX_TTS_INPUT_CHARS,
     MAX_TTS_SPEECH_CHARS,
@@ -32,6 +34,7 @@ from omnigent.server.voice import (
     PROVIDER_ELEVENLABS,
     PROVIDER_FAKE,
     PROVIDER_OPENAI,
+    TRUNCATION_NOTICE,
     CloudProviderConfig,
     build_tls_ssl_context,
     load_voice_config,
@@ -58,7 +61,6 @@ class SynthesisRequest:
     model: str | None = None
     voice: str | None = None
     speed: float = DEFAULT_TTS_SPEED
-    sanitize_mode: str = DEFAULT_SANITIZE_MODE
 
 
 @dataclass
@@ -69,6 +71,7 @@ class SynthesisStream:
     content_type: str
     sanitized_text: str
     chunks: AsyncIterator[bytes]
+    truncated: bool = False
     close_fn: Callable[[], Any] | None = None
 
     async def aclose(self) -> None:
@@ -89,16 +92,20 @@ class SynthesisProvider(Protocol):
         ...
 
 
-def prepare_speech_text(text: str, *, sanitize_mode: str = DEFAULT_SANITIZE_MODE) -> str:
+def prepare_speech_text(text: str) -> tuple[str, bool]:
     """Validate bounds and transform *text* into speech-safe prose."""
     if not isinstance(text, str) or not text.strip():
         raise VoiceProviderError("empty_text", "Nothing to read aloud.")
     if len(text) > MAX_TTS_INPUT_CHARS:
-        text = text[:MAX_TTS_INPUT_CHARS]
-    sanitized = sanitize_text_for_speech(text, mode=sanitize_mode, max_chars=MAX_TTS_SPEECH_CHARS)
+        raise VoiceProviderError("invalid_text", "Read-aloud input exceeds the length limit.")
+    sanitized = sanitize_text_for_speech(text)
     if not sanitized:
         raise VoiceProviderError("empty_text", "Nothing speakable after sanitizing text.")
-    return sanitized
+    if len(sanitized) > MAX_TTS_SPEECH_CHARS:
+        return sanitized[
+            : MAX_TTS_SPEECH_CHARS - len(TRUNCATION_NOTICE)
+        ].rstrip() + TRUNCATION_NOTICE, True
+    return sanitized, False
 
 
 def _validate_speed(speed: float) -> float:
@@ -120,13 +127,13 @@ class OpenAITTSEngine:
         self._http_client_factory = http_client_factory or _default_http_client
 
     async def synthesize(self, request: SynthesisRequest) -> SynthesisStream:
-        api_key = self._config.resolve_api_key()
+        api_key = await asyncio.to_thread(self._config.resolve_api_key)
         if not api_key:
             raise VoiceProviderError(
                 "auth_failed", "OpenAI API key is not configured on the server."
             )
 
-        sanitized = prepare_speech_text(request.text, sanitize_mode=request.sanitize_mode)
+        sanitized, truncated = prepare_speech_text(request.text)
         model = (request.model or "").strip() or self._config.default_tts_model
         if model not in self._config.tts_models:
             raise VoiceProviderError(
@@ -156,6 +163,7 @@ class OpenAITTSEngine:
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
             "Accept": "audio/mpeg",
+            "Accept-Encoding": "identity",
         }
         return await _open_streaming_http_tts(
             client=client,
@@ -164,6 +172,7 @@ class OpenAITTSEngine:
             headers=headers,
             payload=payload,
             sanitized_text=sanitized,
+            truncated=truncated,
             default_content_type="audio/mpeg",
         )
 
@@ -183,13 +192,13 @@ class ElevenLabsTTSEngine:
         self._http_client_factory = http_client_factory or _default_http_client
 
     async def synthesize(self, request: SynthesisRequest) -> SynthesisStream:
-        api_key = self._config.resolve_api_key()
+        api_key = await asyncio.to_thread(self._config.resolve_api_key)
         if not api_key:
             raise VoiceProviderError(
                 "auth_failed", "ElevenLabs API key is not configured on the server."
             )
 
-        sanitized = prepare_speech_text(request.text, sanitize_mode=request.sanitize_mode)
+        sanitized, truncated = prepare_speech_text(request.text)
         model = (request.model or "").strip() or self._config.default_tts_model
         if model not in self._config.tts_models:
             raise VoiceProviderError(
@@ -223,6 +232,7 @@ class ElevenLabsTTSEngine:
             "xi-api-key": api_key,
             "Content-Type": "application/json",
             "Accept": "audio/mpeg",
+            "Accept-Encoding": "identity",
         }
         return await _open_streaming_http_tts(
             client=client,
@@ -231,6 +241,7 @@ class ElevenLabsTTSEngine:
             headers=headers,
             payload=payload,
             sanitized_text=sanitized,
+            truncated=truncated,
             default_content_type="audio/mpeg",
         )
 
@@ -243,12 +254,17 @@ async def _open_streaming_http_tts(
     headers: dict[str, str],
     payload: dict[str, Any],
     sanitized_text: str,
+    truncated: bool,
     default_content_type: str,
 ) -> SynthesisStream:
     """Open a streaming HTTP POST request and wrap it in a bounded :class:`SynthesisStream`."""
     req = client.build_request("POST", url, headers=headers, json=payload)
     try:
         response = await client.send(req, stream=True)
+    except asyncio.CancelledError:
+        with anyio.CancelScope(shield=True):
+            await client.aclose()
+        raise
     except httpx.TimeoutException as exc:
         await client.aclose()
         raise VoiceProviderError(
@@ -264,19 +280,29 @@ async def _open_streaming_http_tts(
         status_code = response.status_code
         vendor_code: str | None = None
         vendor_type: str | None = None
-        with contextlib.suppress(Exception):
-            raw_body = await response.aread()
-            if len(raw_body) <= 8192:
-                import json
-
-                parsed = json.loads(raw_body.decode("utf-8", errors="ignore"))
+        try:
+            error_limit = 8192
+            if response.is_stream_consumed:
+                prefix = response.content[:error_limit]
+            else:
+                prefix = bytearray()
+                async for chunk in response.aiter_raw():
+                    prefix.extend(chunk[: error_limit - len(prefix)])
+                    if len(prefix) == error_limit:
+                        break
+            with contextlib.suppress(ValueError):
+                parsed = json.loads(prefix)
                 if isinstance(parsed, dict):
                     err = parsed.get("error") or parsed.get("detail")
                     if isinstance(err, dict):
                         vendor_code = str(err.get("code") or err.get("status") or "")
                         vendor_type = str(err.get("type") or "")
-        await response.aclose()
-        await client.aclose()
+        finally:
+            with anyio.CancelScope(shield=True):
+                try:
+                    await response.aclose()
+                finally:
+                    await client.aclose()
         code, message = classify_provider_error(
             provider=provider_id,
             status_code=status_code,
@@ -314,12 +340,14 @@ async def _open_streaming_http_tts(
                     break
                 yield chunk
         finally:
-            await _close()
+            with anyio.CancelScope(shield=True):
+                await _close()
 
     return SynthesisStream(
         provider_id=provider_id,
         content_type=content_type,
         sanitized_text=sanitized_text,
+        truncated=truncated,
         chunks=_iter_chunks(),
         close_fn=_close,
     )
@@ -358,7 +386,7 @@ class FakeTTSEngine:
         self.last_request: SynthesisRequest | None = None
 
     async def synthesize(self, request: SynthesisRequest) -> SynthesisStream:
-        sanitized = prepare_speech_text(request.text, sanitize_mode=request.sanitize_mode)
+        sanitized, truncated = prepare_speech_text(request.text)
         self.last_sanitized_text = sanitized
         self.last_request = request
         wav = _minimal_silent_wav()
@@ -372,6 +400,7 @@ class FakeTTSEngine:
             provider_id=PROVIDER_FAKE,
             content_type="audio/wav",
             sanitized_text=sanitized,
+            truncated=truncated,
             chunks=_chunks(),
         )
 
@@ -389,20 +418,18 @@ def resolve_tts_provider(
     normalized = provider.strip().lower()
     if normalized == PROVIDER_OPENAI:
         assert cfg.openai is not None
-        ok, reason = cfg.openai.availability(
-            voice_enabled=cfg.enabled, allow_cloud=cfg.allow_cloud
-        )
-        if not ok:
+        reason = cfg.openai.disabled_reason(voice_enabled=cfg.enabled, allow_cloud=cfg.allow_cloud)
+        if reason:
             raise VoiceProviderError(
                 reason or "unavailable", f"OpenAI speech unavailable: {reason}"
             )
         return OpenAITTSEngine(cfg.openai, http_client_factory=http_client_factory)
     if normalized == PROVIDER_ELEVENLABS:
         assert cfg.elevenlabs is not None
-        ok, reason = cfg.elevenlabs.availability(
+        reason = cfg.elevenlabs.disabled_reason(
             voice_enabled=cfg.enabled, allow_cloud=cfg.allow_cloud
         )
-        if not ok:
+        if reason:
             raise VoiceProviderError(
                 reason or "unavailable", f"ElevenLabs speech unavailable: {reason}"
             )

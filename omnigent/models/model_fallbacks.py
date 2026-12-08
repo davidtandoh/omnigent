@@ -22,6 +22,21 @@ class StaticModelFallback:
     discovery_gap: str
 
 
+OPENAI_VOICE_TRANSCRIPTION = StaticModelFallback(
+    model_ids=("gpt-live-transcribe", "gpt-4o-transcribe", "gpt-4o-mini-transcribe"),
+    owner="Omnigent voice transcription",
+    provenance="OpenAI Realtime transcription models",
+    discovery_gap="the model listing does not identify supported transcription sessions",
+)
+
+OPENAI_VOICE_SYNTHESIS = StaticModelFallback(
+    model_ids=("gpt-4o-mini-tts", "tts-1", "tts-1-hd"),
+    owner="Omnigent voice synthesis",
+    provenance="OpenAI audio speech models",
+    discovery_gap="the model listing does not identify supported synthesis endpoints",
+)
+
+
 # The gateway catalog does not yet describe whether thinking can be disabled.
 PI_ANTHROPIC_THINKING_REQUIRED = StaticModelFallback(
     model_ids=("claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"),
