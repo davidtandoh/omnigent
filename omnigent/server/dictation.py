@@ -317,6 +317,14 @@ def _selected_engine_name() -> str:
     return os.environ.get(ENGINE_ENV, "").strip() or _DEFAULT_ENGINE
 
 
+def get_engine_availability_by_name(name: str) -> tuple[bool, str | None]:
+    """Report availability for a specific registered engine *name* without loading models."""
+    entry = _ENGINE_REGISTRY.get(name)
+    if entry is None:
+        return False, REASON_UNKNOWN_ENGINE
+    return entry.available()
+
+
 def engine_availability() -> tuple[bool, str | None]:
     """Report whether dictation can serve, without loading any model.
 
@@ -326,10 +334,18 @@ def engine_availability() -> tuple[bool, str | None]:
     :returns: ``(available, reason)`` where *reason* is ``None`` when
         available, else a machine-readable ``REASON_*`` string.
     """
-    entry = _ENGINE_REGISTRY.get(_selected_engine_name())
+    return get_engine_availability_by_name(_selected_engine_name())
+
+
+def build_engine_by_name(name: str) -> DictationEngine:
+    """Build a fresh engine instance for registered *name* after checking availability."""
+    entry = _ENGINE_REGISTRY.get(name)
     if entry is None:
-        return False, REASON_UNKNOWN_ENGINE
-    return entry.available()
+        raise RuntimeError(f"unknown dictation engine: {name!r}")
+    available, reason = entry.available()
+    if not available:
+        raise RuntimeError(f"dictation unavailable: {reason}")
+    return entry.factory()
 
 
 _engine_lock = threading.Lock()
@@ -794,6 +810,30 @@ class _FakeStream:
         self.closed = True
 
 
+def _openai_available() -> tuple[bool, str | None]:
+    from omnigent.server.voice_stt import _openai_stt_available
+
+    return _openai_stt_available()
+
+
+def _build_openai_engine() -> DictationEngine:
+    from omnigent.server.voice_stt import resolve_cloud_stt_engine
+
+    return resolve_cloud_stt_engine("openai")  # type: ignore[return-value]
+
+
+def _elevenlabs_available() -> tuple[bool, str | None]:
+    from omnigent.server.voice_stt import _elevenlabs_stt_available
+
+    return _elevenlabs_stt_available()
+
+
+def _build_elevenlabs_engine() -> DictationEngine:
+    from omnigent.server.voice_stt import resolve_cloud_stt_engine
+
+    return resolve_cloud_stt_engine("elevenlabs")  # type: ignore[return-value]
+
+
 # Built-in engines register themselves at import. The sherpa factory is
 # lazy (weights load on first use or preload), so importing this module
 # costs no model RAM.
@@ -804,3 +844,5 @@ register_engine(
 )
 register_engine(ENGINE_REMOTE, _build_remote_engine, available=_remote_available)
 register_engine(ENGINE_FAKE, FakeDictationEngine)
+register_engine("openai", _build_openai_engine, available=_openai_available)
+register_engine("elevenlabs", _build_elevenlabs_engine, available=_elevenlabs_available)
