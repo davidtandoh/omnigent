@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AudioLinesIcon,
   CheckIcon,
@@ -13,33 +13,34 @@ import {
   ShieldCheckIcon,
   Trash2Icon,
   VolumeXIcon,
+  PlayIcon,
   XIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { showToast } from "@/components/ui/toast";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { DictationSession, type DictationStartOptions } from "@/lib/dictation";
-import { startReadAloud, stopReadAloud, useReadAloudState } from "@/lib/readAloud";
+import { collectBubbleMarkdown } from "@/components/chat/chatBubbleParts";
+import { buildBubbles } from "@/lib/renderItems";
+import { randomUUID } from "@/lib/randomUUID";
+import { resumeReadAloud, startReadAloud, stopReadAloud, useReadAloudState } from "@/lib/readAloud";
 import {
   VoiceLiveClient,
   type VoiceDelegationReceipt,
   type VoiceLiveTranscriptEntry,
+  type StartVoiceLiveOptions,
 } from "@/lib/voiceLive";
 import {
   resolveEffectiveConversation,
   resolveEffectiveStt,
   useLiveVoiceCapabilities,
   useVoicePreferences,
+  useVoiceInputReady,
   useVoiceScope,
   type VoiceConversationMode,
 } from "@/lib/voicePreferences";
 import { useChatStore } from "@/store/chatStore";
 import { cn } from "@/lib/utils";
-
-export interface LatestAssistantReply {
-  id: string;
-  text: string;
-}
 
 export interface VoiceConversationPanelProps {
   /** Authoritative Omnigent session this conversation is attached to. */
@@ -48,14 +49,18 @@ export interface VoiceConversationPanelProps {
   sessionLabel: string;
   /** Whether the attached coding agent is currently executing a turn. */
   isAgentRunning: boolean;
-  /** Most recent completed assistant reply (optional; derived from chatStore when omitted). */
-  latestAssistantReply?: LatestAssistantReply | null;
-  /** Submits one normal user turn through Omnigent's existing session send path. */
-  onSendTurn: (text: string) => void;
+  sendDisabled?: boolean;
+  onSendTurn: (text: string, sessionId: string, stableId: string) => string | void;
   /** Explicitly interrupts the running coding agent (never triggered implicitly). */
   onInterruptAgent?: () => void;
   /** Closes the voice panel without killing any running coding work. */
   onClose: () => void;
+}
+
+interface DictationTake {
+  stop: () => Promise<void>;
+  cancel: () => void;
+  stopping?: Promise<void>;
 }
 
 interface SpeechRecognitionLike {
@@ -65,6 +70,7 @@ interface SpeechRecognitionLike {
   onresult: ((event: SpeechRecognitionEventLike) => void) | null;
   onerror: ((event: { error?: string }) => void) | null;
   onend: (() => void) | null;
+  onspeechstart: (() => void) | null;
   start: () => void;
   stop: () => void;
   abort: () => void;
@@ -102,7 +108,7 @@ const LONG_TURN_NOTICE_S = 15;
  * - **Turn-based (Cascaded):** STT → existing coding agent → TTS with
  *   editable draft, explicit turn confirmation (or optional pause commit),
  *   long-turn progress, and independent playback stop.
- * - **Live (GPT-Live WebRTC + Sideband):** Full-duplex speech-to-speech
+ * - **Live (OpenAI Realtime WebRTC + Sideband):** Full-duplex speech-to-speech
  *   with server-side delegation receipts, explicit dispatch confirmation, and
  *   barge-in/playback stop that never interrupts the coding agent.
  */
@@ -110,7 +116,7 @@ export function VoiceConversationPanel({
   sessionId,
   sessionLabel,
   isAgentRunning,
-  latestAssistantReply,
+  sendDisabled = false,
   onSendTurn,
   onInterruptAgent,
   onClose,
@@ -120,49 +126,64 @@ export function VoiceConversationPanel({
   const voiceScope = useVoiceScope();
   const readAloud = useReadAloudState();
   const voiceCaps = useLiveVoiceCapabilities();
-  const storeBlocks = useChatStore((s) =>
-    latestAssistantReply === undefined && s.status !== "streaming" ? s.blocks : null,
-  );
-  const resolvedLatestReply = useMemo<LatestAssistantReply | null>(() => {
-    if (latestAssistantReply !== undefined) return latestAssistantReply;
-    if (!storeBlocks) return null;
-    for (let i = storeBlocks.length - 1; i >= 0; i -= 1) {
-      const block = storeBlocks[i];
-      if (block.type === "text_done" && block.fullText.trim()) {
-        return {
-          id: block.ctx.itemId ?? block.ctx.responseId ?? `block-${i}`,
-          text: block.fullText,
-        };
-      }
-    }
-    return null;
-  }, [latestAssistantReply, storeBlocks]);
-
-  const [mode, setMode] = useState<VoiceConversationMode>(voicePrefs.conversation_mode);
-  const effectiveConv = resolveEffectiveConversation(voicePrefs, voiceCaps, mode);
+  const inputReady = useVoiceInputReady() && serverInfo !== "loading";
+  const [modeOverride, setMode] = useState<VoiceConversationMode | undefined>();
+  const mode = modeOverride ?? voicePrefs.conversation_mode;
   const effectiveStt = resolveEffectiveStt(voicePrefs, voiceCaps);
   const serverDictationAvailable =
     serverInfo !== "loading" && serverInfo.dictation_available === true;
+  const effectiveConv = resolveEffectiveConversation(
+    voicePrefs,
+    voiceCaps,
+    mode,
+    serverDictationAvailable,
+  );
 
   // Turn-based (cascaded) state
   const [cascadedListening, setCascadedListening] = useState(false);
   const [cascadedConnecting, setCascadedConnecting] = useState(false);
-  const [draftFinals, setDraftFinals] = useState("");
-  const [draftInterim, setDraftInterim] = useState("");
+  const [draftFinals, renderFinals] = useState("");
+  const [draftInterim, renderInterim] = useState("");
   const [agentElapsedS, setAgentElapsedS] = useState(0);
-  const [waitingForReply, setWaitingForReply] = useState(false);
-  const dictationRef = useRef<DictationSession | null>(null);
-  const browserRecRef = useRef<SpeechRecognitionLike | null>(null);
+  const [submittedId, setSubmittedId] = useState<string | null>(null);
+  const queued = useChatStore(
+    (s) =>
+      submittedId !== null &&
+      s.queuedMessages.some((m) => m.conversationId === sessionId && m.stableId === submittedId),
+  );
+  const voiceResponse = useChatStore((s) =>
+    submittedId && s.conversationId === sessionId && s.activeResponse?.inputStableId === submittedId
+      ? s.activeResponse
+      : null,
+  );
+  const running = voiceResponse?.state === "streaming" && isAgentRunning;
+  const takeRef = useRef<DictationTake | null>(null);
+  const generation = useRef(0);
   const connectAbortRef = useRef<AbortController | null>(null);
   const sendingRef = useRef(false);
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastSpokenReplyIdRef = useRef<string | null>(resolvedLatestReply?.id ?? null);
   const draftFinalsRef = useRef("");
   const draftInterimRef = useRef("");
-  draftFinalsRef.current = draftFinals;
-  draftInterimRef.current = draftInterim;
+  const sendRef = useRef({ onSendTurn, sessionId, sendDisabled });
+  sendRef.current = { onSendTurn, sessionId, sendDisabled };
+  const setDraftFinals = useCallback((text: string) => {
+    draftFinalsRef.current = text;
+    renderFinals(text);
+  }, []);
+  const setDraftInterim = useCallback((text: string) => {
+    draftInterimRef.current = text;
+    renderInterim(text);
+  }, []);
+  const appendFinal = useCallback(
+    (text: string) => {
+      if (text.trim())
+        setDraftFinals([draftFinalsRef.current, text.trim()].filter(Boolean).join(" "));
+      setDraftInterim("");
+    },
+    [setDraftFinals, setDraftInterim],
+  );
 
-  // Live (GPT-Live WebRTC + sideband) state
+  // Live (OpenAI Realtime WebRTC + sideband) state
   const [liveState, setLiveState] = useState<"idle" | "connecting" | "active" | "error">("idle");
   const [liveMuted, setLiveMuted] = useState(false);
   const [sidebandConnected, setSidebandConnected] = useState(false);
@@ -184,166 +205,178 @@ export function VoiceConversationPanel({
     connectAbortRef.current = null;
   }, []);
 
-  const stopCascadedMic = useCallback(
-    async (appendToDraft = true) => {
-      clearSilenceTimer();
-      abortPendingConnect();
-      if (browserRecRef.current) {
-        const rec = browserRecRef.current;
-        browserRecRef.current = null;
-        try {
-          rec.stop();
-        } catch {
-          // Ignore stop errors.
-        }
+  const cancelTake = useCallback(() => {
+    generation.current += 1;
+    clearSilenceTimer();
+    const take = takeRef.current;
+    takeRef.current = null;
+    take?.cancel();
+    setCascadedConnecting(false);
+    setCascadedListening(false);
+  }, [clearSilenceTimer]);
+
+  const stopCascadedMic = useCallback(async () => {
+    clearSilenceTimer();
+    const take = takeRef.current;
+    if (!take) return true;
+    try {
+      take.stopping ??= Promise.resolve().then(take.stop);
+      await take.stopping;
+      return true;
+    } catch (error) {
+      if (takeRef.current === take)
+        setErrorMessage(error instanceof Error ? error.message : "Dictation failed.");
+      return false;
+    } finally {
+      if (takeRef.current === take) {
+        takeRef.current = null;
         setCascadedListening(false);
-        const interim = draftInterimRef.current.trim();
-        if (appendToDraft && interim) {
-          setDraftFinals((prev) => (prev ? `${prev} ${interim}` : interim));
-          setDraftInterim("");
-        }
-        return interim;
       }
-      const active = dictationRef.current;
-      dictationRef.current = null;
-      if (!active) {
-        setCascadedListening(false);
-        return "";
-      }
-      const tail = (await active.stop()).trim();
-      setCascadedListening(false);
-      if (appendToDraft && tail) {
-        setDraftFinals((prev) => (prev ? `${prev} ${tail}` : tail));
-        setDraftInterim("");
-      }
-      return tail;
-    },
-    [abortPendingConnect, clearSilenceTimer],
-  );
+    }
+  }, [clearSilenceTimer]);
 
   const sendCascadedTurn = useCallback(async () => {
-    if (sendingRef.current) return;
+    if (sendingRef.current || sendRef.current.sendDisabled) return;
     sendingRef.current = true;
+    const version = generation.current;
+    const target = sendRef.current.sessionId;
     try {
-      clearSilenceTimer();
-      const baseFinals = draftFinalsRef.current.trim();
-      const baseInterim = draftInterimRef.current.trim();
-      let tail = "";
-      if (dictationRef.current || browserRecRef.current) {
-        tail = await stopCascadedMic(false);
-      }
-      const combined = [baseFinals, tail || baseInterim]
-        .map((s) => s.trim())
+      if (!(await stopCascadedMic())) return;
+      const current = sendRef.current;
+      if (generation.current !== version || target !== current.sessionId || current.sendDisabled)
+        return;
+      const text = [draftFinalsRef.current, draftInterimRef.current]
         .filter(Boolean)
         .join(" ")
         .trim();
-      if (!combined) return;
+      if (!text) return;
+      const id = current.onSendTurn(text, target, randomUUID().replace(/-/g, ""));
+      if (!id) return;
       setDraftFinals("");
       setDraftInterim("");
-      setWaitingForReply(true);
+      setSubmittedId(id);
       setAgentElapsedS(0);
       stopReadAloud();
-      onSendTurn(combined);
     } finally {
       sendingRef.current = false;
     }
-  }, [clearSilenceTimer, onSendTurn, stopCascadedMic]);
+  }, [setDraftFinals, setDraftInterim, stopCascadedMic]);
 
   const scheduleSilenceCommit = useCallback(() => {
     clearSilenceTimer();
-    if (voicePrefs.conversation_turn_mode !== "silence") return;
-    silenceTimerRef.current = setTimeout(() => {
-      void sendCascadedTurn();
-    }, SILENCE_COMMIT_MS);
+    if (voicePrefs.conversation_turn_mode !== "silence" || takeRef.current?.stopping) return;
+    silenceTimerRef.current = setTimeout(() => void sendCascadedTurn(), SILENCE_COMMIT_MS);
   }, [clearSilenceTimer, sendCascadedTurn, voicePrefs.conversation_turn_mode]);
 
   const startCascadedMic = useCallback(async () => {
-    if (dictationRef.current || browserRecRef.current || cascadedConnecting) return;
+    if (!inputReady || takeRef.current || sendingRef.current) return;
     setErrorMessage(null);
     if (effectiveStt.blockedReason) {
       setErrorMessage(effectiveStt.blockedReason);
-      showToast(effectiveStt.blockedReason);
       return;
     }
     stopReadAloud();
-
-    const useBrowserSpeech =
+    clearSilenceTimer();
+    const version = ++generation.current;
+    const controller = new AbortController();
+    let session: DictationSession | undefined;
+    const take: DictationTake = {
+      stop: async () => {
+        if (!session) throw new Error("Microphone is still connecting.");
+        const tail = await session.stop();
+        if (takeRef.current === take) appendFinal(tail || draftInterimRef.current);
+      },
+      cancel: () => {
+        controller.abort();
+        session?.cancel();
+      },
+    };
+    takeRef.current = take;
+    const finish = () => {
+      if (takeRef.current !== take) return;
+      takeRef.current = null;
+      setCascadedListening(false);
+      setCascadedConnecting(false);
+    };
+    const failed = (message: string) => {
+      if (takeRef.current !== take) return;
+      generation.current += 1;
+      clearSilenceTimer();
+      finish();
+      setErrorMessage(message);
+    };
+    const onFinal = (text: string) => {
+      if (takeRef.current !== take) return;
+      appendFinal(text);
+      if (text.trim() && !take.stopping) scheduleSilenceCommit();
+    };
+    const onPartial = (text: string) => {
+      if (takeRef.current !== take) return;
+      clearSilenceTimer();
+      setDraftInterim(text);
+    };
+    const useBrowser =
       effectiveStt.provider === "browser" ||
       (effectiveStt.provider === "auto" && !serverDictationAvailable);
-
-    if (useBrowserSpeech) {
+    if (useBrowser) {
       const rec = createBrowserSpeechRecognition();
       if (!rec) {
-        const msg =
-          "Browser speech recognition is unavailable here. Choose a server or cloud STT provider in Settings → Voice.";
-        setErrorMessage(msg);
-        showToast(msg);
+        failed(
+          "Browser speech recognition is unavailable. Choose a dictation provider in Settings → Voice.",
+        );
         return;
       }
       rec.continuous = true;
       rec.interimResults = true;
       if (effectiveStt.language) rec.lang = effectiveStt.language;
+      let stopped: (() => void) | undefined;
+      take.stop = () =>
+        new Promise<void>((resolve) => {
+          stopped = resolve;
+          rec.stop();
+        });
+      take.cancel = () => {
+        rec.abort();
+        stopped?.();
+      };
+      rec.onspeechstart = () => {
+        if (takeRef.current === take) clearSilenceTimer();
+      };
       rec.onresult = (event) => {
+        if (takeRef.current !== take) return;
         let interim = "";
-        const finals: string[] = [];
-        for (let i = event.resultIndex; i < event.results.length; i += 1) {
-          const item = event.results[i];
-          const text = item[0]?.transcript ?? "";
-          if (item.isFinal) {
-            if (text.trim()) finals.push(text.trim());
-          } else {
-            interim += text;
-          }
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const result = event.results[i];
+          if (result.isFinal) onFinal(result[0].transcript);
+          else interim += result[0].transcript;
         }
-        if (finals.length > 0) {
-          const joined = finals.join(" ");
-          setDraftFinals((prev) => (prev ? `${prev} ${joined}` : joined));
-          setDraftInterim("");
-          scheduleSilenceCommit();
-        } else {
-          setDraftInterim(interim);
-          if (interim.trim()) scheduleSilenceCommit();
-        }
+        if (interim) onPartial(interim);
       };
       rec.onerror = (event) => {
-        browserRecRef.current = null;
-        setCascadedListening(false);
-        const msg = `Browser speech recognition failed (${event.error ?? "unknown"}).`;
-        setErrorMessage(msg);
-        showToast(msg);
+        failed(`Browser speech recognition failed (${event.error ?? "unknown"}).`);
+        stopped?.();
       };
       rec.onend = () => {
-        if (browserRecRef.current === rec) {
-          browserRecRef.current = null;
-          setCascadedListening(false);
+        if (takeRef.current === take) {
+          appendFinal(draftInterimRef.current);
+          finish();
         }
+        stopped?.();
       };
-      browserRecRef.current = rec;
       try {
         rec.start();
         setCascadedListening(true);
-      } catch (err) {
-        browserRecRef.current = null;
-        const msg = err instanceof Error ? err.message : "Could not start browser microphone.";
-        setErrorMessage(msg);
-        showToast(msg);
+      } catch (error) {
+        failed(error instanceof Error ? error.message : "Could not start browser microphone.");
       }
       return;
     }
 
     setCascadedConnecting(true);
-    const controller = new AbortController();
-    connectAbortRef.current = controller;
-    try {
-      const namedSttProfile =
-        voicePrefs.stt_profile && voicePrefs.stt_profile !== "custom"
-          ? voicePrefs.stt_profile
-          : undefined;
-      const startOptions: DictationStartOptions | undefined = namedSttProfile
-        ? {
-            profile: namedSttProfile,
-            language: effectiveStt.language,
-          }
+    const profile = voicePrefs.stt_profile;
+    const options: DictationStartOptions | undefined =
+      profile !== "custom" && profile
+        ? { profile, language: effectiveStt.language }
         : effectiveStt.provider !== "auto"
           ? {
               provider: effectiveStt.provider,
@@ -351,80 +384,74 @@ export function VoiceConversationPanel({
               language: effectiveStt.language,
             }
           : undefined;
-      const session = await DictationSession.start(
-        {
-          onPartial: (text) => {
-            setDraftInterim(text);
-            if (text.trim()) scheduleSilenceCommit();
-          },
-          onFinal: (text) => {
-            const trimmed = text.trim();
-            setDraftInterim("");
-            if (trimmed) {
-              setDraftFinals((prev) => (prev ? `${prev} ${trimmed}` : trimmed));
-              scheduleSilenceCommit();
-            }
-          },
-          onError: (msg) => {
-            dictationRef.current = null;
-            setCascadedListening(false);
-            setErrorMessage(msg);
-            showToast(msg);
-          },
-        },
+    try {
+      session = await DictationSession.start(
+        { onPartial, onFinal, onError: failed },
         controller.signal,
-        startOptions,
+        options,
       );
-      if (controller.signal.aborted) {
+      if (generation.current !== version || takeRef.current !== take) {
         session.cancel();
         return;
       }
-      dictationRef.current = session;
       setCascadedListening(true);
-    } catch (err) {
-      if (controller.signal.aborted) return;
-      const msg = err instanceof Error ? err.message : "Could not start microphone.";
-      setErrorMessage(msg);
-      showToast(msg);
+    } catch (error) {
+      failed(error instanceof Error ? error.message : "Could not start microphone.");
     } finally {
-      if (connectAbortRef.current === controller) {
-        connectAbortRef.current = null;
-      }
-      setCascadedConnecting(false);
+      if (generation.current === version) setCascadedConnecting(false);
     }
   }, [
-    cascadedConnecting,
+    appendFinal,
+    clearSilenceTimer,
     effectiveStt,
+    inputReady,
     scheduleSilenceCommit,
     serverDictationAvailable,
+    setDraftInterim,
     voicePrefs.stt_profile,
   ]);
 
-  // Track elapsed agent work time while waiting on a cascaded turn.
   useEffect(() => {
-    if (!isAgentRunning && !waitingForReply) {
-      setAgentElapsedS(0);
-      return;
-    }
-    const timer = setInterval(() => {
-      setAgentElapsedS((s) => s + 1);
-    }, 1000);
+    if (!running) return;
+    const began = Date.now();
+    const timer = setInterval(
+      () => setAgentElapsedS(Math.floor((Date.now() - began) / 1000)),
+      1000,
+    );
     return () => clearInterval(timer);
-  }, [isAgentRunning, waitingForReply]);
+  }, [running, submittedId]);
 
-  // Automatically read aloud newly completed assistant replies when waiting in cascaded mode.
   useEffect(() => {
-    if (mode !== "cascaded" || !waitingForReply) return;
-    if (!resolvedLatestReply || !resolvedLatestReply.text.trim()) return;
-    if (resolvedLatestReply.id === lastSpokenReplyIdRef.current) return;
-    if (isAgentRunning) return;
+    if (mode !== "cascaded" || !voiceResponse || voiceResponse.state === "streaming") return;
+    setSubmittedId(null);
+    const state = useChatStore.getState();
+    const id = voiceResponse.responseId;
+    if (
+      state.conversationId !== sessionId ||
+      !id ||
+      voiceResponse.state !== "completed" ||
+      state.interruptedResponseIds.includes(id)
+    )
+      return;
+    const bubbles = buildBubbles(
+      state.blocks,
+      state.activeResponse,
+      undefined,
+      state.interruptedResponseIds,
+    );
+    for (let i = bubbles.length - 1; i >= 0; i--) {
+      const bubble = bubbles[i];
+      if (bubble.kind !== "assistant" || bubble.responseId !== id) continue;
+      const text = collectBubbleMarkdown(bubble.items);
+      if (!text) continue;
+      void startReadAloud(`${sessionId}:${bubble.stableId}`, text, voiceScope).then((result) => {
+        if (result.error) setErrorMessage(result.error);
+      });
+      break;
+    }
+  }, [voiceResponse, mode, sessionId, voiceScope]);
 
-    lastSpokenReplyIdRef.current = resolvedLatestReply.id;
-    setWaitingForReply(false);
-    void startReadAloud(`conv-${resolvedLatestReply.id}`, resolvedLatestReply.text, voiceScope);
-  }, [isAgentRunning, resolvedLatestReply, mode, voiceScope, waitingForReply]);
-
-  // Start / stop GPT-Live WebRTC + sideband connection.
+  // Start / stop OpenAI Realtime WebRTC + sideband connection.
   const stopLiveConnection = useCallback(async () => {
     abortPendingConnect();
     const client = liveClientRef.current;
@@ -438,7 +465,7 @@ export function VoiceConversationPanel({
   }, [abortPendingConnect]);
 
   const startLiveConnection = useCallback(async () => {
-    if (liveClientRef.current || liveState === "connecting") return;
+    if (!inputReady || liveState === "active" || connectAbortRef.current) return;
     setErrorMessage(null);
     const liveSelection = resolveEffectiveConversation(voicePrefs, voiceCaps, "live");
     if (liveSelection.blockedReason) {
@@ -451,11 +478,14 @@ export function VoiceConversationPanel({
     const controller = new AbortController();
     connectAbortRef.current = controller;
     try {
-      const client = await VoiceLiveClient.start({
+      const options: StartVoiceLiveOptions = {
         targetSessionId: sessionId,
         model: liveSelection.model,
         voice: liveSelection.voice,
-        confirmDispatch: liveSelection.confirmDispatch,
+        profile: liveSelection.profile,
+        onSession: (client) => {
+          liveClientRef.current = client;
+        },
         signal: controller.signal,
         callbacks: {
           onSnapshot: (snap) => {
@@ -482,15 +512,15 @@ export function VoiceConversationPanel({
                 updated[idx] = receipt;
                 return updated;
               }
-              return [receipt, ...prev].slice(0, 12);
+              return [receipt, ...prev];
             });
           },
           onConnectionState: (st) => {
             if (typeof st.sideband_connected === "boolean") {
               setSidebandConnected(st.sideband_connected);
             }
-            if (st.state === "closed") {
-              liveClientRef.current = null;
+            if (st.state === "unavailable") liveClientRef.current = null;
+            if (st.state === "disconnected" || st.state === "unavailable") {
               setLiveState("idle");
               setLiveMuted(false);
             }
@@ -500,7 +530,10 @@ export function VoiceConversationPanel({
             showToast(msg);
           },
         },
-      });
+      };
+      let client = liveClientRef.current;
+      if (client) await client.connect(options);
+      else client = await VoiceLiveClient.start(options);
       if (controller.signal.aborted) {
         await client.close();
         return;
@@ -512,7 +545,7 @@ export function VoiceConversationPanel({
         setLiveState("idle");
         return;
       }
-      const msg = err instanceof Error ? err.message : "Could not connect GPT-Live session.";
+      const msg = err instanceof Error ? err.message : "Could not connect OpenAI Realtime session.";
       setLiveState("error");
       setErrorMessage(msg);
       showToast(msg);
@@ -521,7 +554,7 @@ export function VoiceConversationPanel({
         connectAbortRef.current = null;
       }
     }
-  }, [liveState, sessionId, voiceCaps, voicePrefs]);
+  }, [inputReady, liveState, sessionId, voiceCaps, voicePrefs]);
 
   const handleConfirmReceipt = useCallback(async (receiptId: string) => {
     const client = liveClientRef.current;
@@ -558,22 +591,11 @@ export function VoiceConversationPanel({
   const handleEndConversation = useCallback(() => {
     clearSilenceTimer();
     abortPendingConnect();
-    if (browserRecRef.current) {
-      try {
-        browserRecRef.current.abort();
-      } catch {
-        // Ignore abort errors.
-      }
-      browserRecRef.current = null;
-    }
-    if (dictationRef.current) {
-      dictationRef.current.cancel();
-      dictationRef.current = null;
-    }
+    cancelTake();
     stopReadAloud();
     void stopLiveConnection();
     onClose();
-  }, [abortPendingConnect, clearSilenceTimer, onClose, stopLiveConnection]);
+  }, [abortPendingConnect, cancelTake, clearSilenceTimer, onClose, stopLiveConnection]);
 
   // Teardown local audio & sideband on unmount or session switch without touching the agent.
   useEffect(() => {
@@ -581,22 +603,13 @@ export function VoiceConversationPanel({
       clearSilenceTimer();
       connectAbortRef.current?.abort();
       connectAbortRef.current = null;
-      if (browserRecRef.current) {
-        try {
-          browserRecRef.current.abort();
-        } catch {
-          // Ignore abort errors.
-        }
-        browserRecRef.current = null;
-      }
-      dictationRef.current?.cancel();
-      dictationRef.current = null;
+      cancelTake();
       stopReadAloud();
       const client = liveClientRef.current;
       liveClientRef.current = null;
       if (client) void client.close();
     };
-  }, [clearSilenceTimer, sessionId]);
+  }, [cancelTake, clearSilenceTimer, sessionId]);
 
   const switchMode = useCallback(
     (nextMode: VoiceConversationMode) => {
@@ -604,27 +617,15 @@ export function VoiceConversationPanel({
       setErrorMessage(null);
       clearSilenceTimer();
       abortPendingConnect();
-      if (browserRecRef.current) {
-        try {
-          browserRecRef.current.abort();
-        } catch {
-          // Ignore abort errors.
-        }
-        browserRecRef.current = null;
-        setCascadedListening(false);
-      }
-      if (dictationRef.current) {
-        dictationRef.current.cancel();
-        dictationRef.current = null;
-        setCascadedListening(false);
-      }
+      cancelTake();
+      setSubmittedId(null);
       stopReadAloud();
       if (liveClientRef.current) {
         void stopLiveConnection();
       }
       setMode(nextMode);
     },
-    [abortPendingConnect, clearSilenceTimer, mode, stopLiveConnection],
+    [abortPendingConnect, cancelTake, clearSilenceTimer, mode, stopLiveConnection],
   );
 
   const combinedDraft = [draftFinals, draftInterim].filter(Boolean).join(" ").trim();
@@ -676,7 +677,7 @@ export function VoiceConversationPanel({
                   : "text-muted-foreground hover:text-foreground",
               )}
             >
-              Live (GPT-Live)
+              Live (OpenAI Realtime)
             </button>
           </div>
           <span className="text-xs text-muted-foreground">
@@ -732,7 +733,9 @@ export function VoiceConversationPanel({
                   </p>
                 )}
               </div>
-            ) : isAgentRunning || waitingForReply ? (
+            ) : queued ? (
+              <p className="text-muted-foreground">Voice turn queued</p>
+            ) : running ? (
               <p className="flex items-center gap-1.5 text-muted-foreground">
                 <Loader2Icon className="size-3.5 animate-spin" />
                 Agent is working ({agentElapsedS}s)
@@ -754,7 +757,7 @@ export function VoiceConversationPanel({
               type="button"
               size="sm"
               variant={cascadedListening ? "secondary" : "default"}
-              disabled={cascadedConnecting}
+              disabled={cascadedConnecting || !inputReady}
               onClick={() => (cascadedListening ? void stopCascadedMic() : void startCascadedMic())}
               data-testid="voice-cascaded-mic-toggle"
             >
@@ -772,7 +775,7 @@ export function VoiceConversationPanel({
               type="button"
               size="sm"
               variant="outline"
-              disabled={!combinedDraft}
+              disabled={!combinedDraft || sendDisabled || cascadedConnecting}
               onClick={() => void sendCascadedTurn()}
               data-testid="voice-cascaded-send"
             >
@@ -797,6 +800,22 @@ export function VoiceConversationPanel({
               </Button>
             )}
 
+            {readAloud.phase === "ready" && readAloud.activeId && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  if (readAloud.activeId)
+                    void resumeReadAloud(readAloud.activeId).then((result) => {
+                      if (result.error) setErrorMessage(result.error);
+                    });
+                }}
+              >
+                <PlayIcon className="mr-1.5 size-3.5" />
+                Play reply
+              </Button>
+            )}
             {isPlayingTts && (
               <Button
                 type="button"
@@ -826,7 +845,7 @@ export function VoiceConversationPanel({
         </div>
       )}
 
-      {/* Live (GPT-Live WebRTC + Sideband) Body */}
+      {/* Live (OpenAI Realtime WebRTC + Sideband) Body */}
       {mode === "live" && (
         <div className="mt-2.5 space-y-2.5" data-testid="voice-live-body">
           {/* Live captions */}
@@ -840,7 +859,7 @@ export function VoiceConversationPanel({
                   ? `Connected${sidebandConnected ? " · sideband delegation ready" : ""}. Speak naturally to discuss status or delegate work.`
                   : liveState === "connecting"
                     ? "Negotiating WebRTC media and server sideband…"
-                    : "Click Connect live voice to start a full-duplex GPT-Live session attached to this agent."}
+                    : "Click Connect live voice to start a full-duplex OpenAI Realtime session attached to this agent."}
               </p>
             ) : (
               liveCaptions.map((entry) => (
@@ -870,14 +889,14 @@ export function VoiceConversationPanel({
                   data-testid={`voice-receipt-instruction-${receipt.receipt_id}`}
                   className="mt-1 max-h-32 overflow-y-auto whitespace-pre-wrap break-words rounded bg-background/60 p-1.5 font-sans text-xs text-foreground"
                 >
-                  {receipt.instruction ?? receipt.message_preview}
+                  {receipt.instruction}
                 </pre>
               </div>
               <div className="flex items-center gap-1.5">
                 <Button
                   type="button"
                   size="sm"
-                  disabled={receiptBusyId === receipt.receipt_id}
+                  disabled={!receipt.instruction?.trim() || receiptBusyId === receipt.receipt_id}
                   onClick={() => void handleConfirmReceipt(receipt.receipt_id)}
                   data-testid={`voice-receipt-approve-${receipt.receipt_id}`}
                 >
@@ -922,7 +941,7 @@ export function VoiceConversationPanel({
               <Button
                 type="button"
                 size="sm"
-                disabled={liveState === "connecting"}
+                disabled={liveState === "connecting" || !inputReady}
                 onClick={() => void startLiveConnection()}
                 data-testid="voice-live-connect"
               >

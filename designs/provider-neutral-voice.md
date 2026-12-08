@@ -105,7 +105,7 @@ semantics. Do not route private agent credentials through a voice vendor.
 
 Prefer existing authenticated same-origin routes and existing host URL
 resolution. For a cascaded conversation, use the existing STT connection
-and session events plus a speech output stream. For GPT-Live use
+and session events plus a speech output stream. For OpenAI Realtime use
 browser WebRTC with server-created session configuration and server-side
 sideband for private delegation. Provider-specific handshakes and event
 parsers stay in their adapter, not in the UI or agent runtime.
@@ -140,7 +140,7 @@ loading arbitrary code or accepting arbitrary provider URLs from clients.
 | Provider | Dictation | Read aloud | Conversation |
 | --- | --- | --- | --- |
 | Browser / existing local sherpa / remote | Existing paths | Browser synthesis where available | Cascaded, optional |
-| OpenAI | Realtime transcription, configurable model (initial candidate `gpt-live-transcribe`) | Dedicated TTS API | GPT-Live client delegation (full duplex); Realtime turn-based later if useful |
+| OpenAI | Realtime transcription, configurable model (initial candidate `gpt-live-transcribe`) | Dedicated TTS API | OpenAI Realtime WebRTC with server-side function calls (full duplex) |
 | ElevenLabs | Scribe realtime, configurable model (initial candidate `scribe_v3_live`; v2 available) | Streaming TTS | Cascaded first; native ElevenAgents only after private delegation and lifecycle spike |
 | Deepgram / other STT | Future adapter | Not implied | Via cascade if supported |
 | Cartesia / Kokoro / other TTS | Not implied | Future adapter | Via cascade if supported |
@@ -150,7 +150,7 @@ Model names are initial candidates from current docs, not permanent defaults
 or promises of account access. OpenAI and ElevenLabs are first-class targets
 for the initial two-provider STT conformance test; local stays the default.
 A provider must pass acceptance tests before being advertised as supported.
-Native ElevenAgents is not assumed to have GPT-Live-style client delegation;
+Native ElevenAgents is not assumed to have Realtime-style server-side function calls;
 if it requires publicly accessible privileged callbacks, do not enable that
 path by default. Its STT/TTS cascade can work without exposing any inbound
 private service. No automatic substitution of paid or external providers.
@@ -217,7 +217,7 @@ source, timestamp, partial/final transcript, speech start/end, connection
 state, delegation request/status/result, playback start/end/interruption,
 usage and errors. Preserve vendor correlation IDs internally, never expose
 raw vendor payloads in generic UI or logs. Provider-specific optional events
-stay in adapter metadata. GPT-Live transcript fragments and delegation events
+stay in adapter metadata. Realtime transcript fragments and function-call events
 are distinct: assemble bounded context by timestamps and IDs, rather than
 treating each delta as a command. ElevenLabs partial transcripts are
 replacement previews; committed segments are appended once.
@@ -300,7 +300,7 @@ and a rollback or disable path.
 | 1 | Register OpenAI and ElevenLabs STT adapters, common config and opt-in provider selection. Preserve existing local/browser defaults and edit-before-send. Shared contract tests pass both adapters and fake engine. |
 | 2 | Add independent read-aloud/TTS seam; browser and ElevenLabs/OpenAI candidate adapters, play/stop, safe text, no duplicated dispatch. |
 | 3 | Add cascaded conversation against existing selected session. Turn lifecycle, long pauses, progress, cancel playback independently of worker. |
-| 4 | Add GPT-Live WebRTC + sideband client delegation. Begin with read-only status, then confirmed submit/steer; verify server-owned authorization, transcript alignment, reconnect and durable receipts. |
+| 4 | Add OpenAI Realtime WebRTC and sideband delegation. Begin with read-only status, then confirmed submit/steer; verify server-owned authorization, transcript alignment, reconnect and durable receipts. |
 | 5 | Spike native ElevenAgents and another realtime provider; prove capability extension without generic UI or agent-policy changes. Ship only supported profiles. Global supervisor/fleet entry follows, not required for generic release. |
 
 Proposed measurable acceptance thresholds are starting targets, not current
@@ -350,10 +350,8 @@ primitives over parallel frameworks.
 
 Provider protocol references:
 [OpenAI streaming transcription](https://developers.openai.com/api/docs/guides/realtime-transcription),
-[GPT-Live](https://developers.openai.com/api/docs/guides/live),
-[WebRTC](https://developers.openai.com/api/docs/guides/voice-webrtc),
-[client delegation](https://developers.openai.com/api/docs/guides/live-delegation),
-[server-side controls](https://developers.openai.com/api/docs/guides/voice-server-controls),
+[WebRTC](https://developers.openai.com/api/docs/guides/voice-webrtc?voice-api=realtime),
+[server-side controls](https://developers.openai.com/api/docs/guides/voice-server-controls?voice-api=realtime),
 [ElevenLabs server STT](https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/realtime/server-side-streaming),
 [ElevenLabs commit strategies](https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/realtime/transcripts-and-commit-strategies),
 [ElevenAgents WebSocket](https://elevenlabs.io/docs/eleven-agents/libraries/web-sockets),

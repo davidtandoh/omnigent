@@ -82,24 +82,23 @@ export const VOICE_CONVERSATION_MODE_ENTRY = settingsEntry({
   section: "voice",
   label: "Default conversation mode",
   description:
-    "Choose whether the composer Voice Conversation panel opens in Turn-based (Cascaded STT → Agent → TTS) or Live (OpenAI GPT-Live WebRTC + Sideband).",
-  keywords: ["conversation", "live", "cascaded", "gpt-live", "webrtc", "voice"],
+    "Choose whether the composer Voice Conversation panel opens in Turn-based (Cascaded STT → Agent → TTS) or Live (OpenAI Realtime WebRTC + Sideband).",
+  keywords: ["conversation", "live", "cascaded", "realtime", "webrtc", "voice"],
 });
 
 export const VOICE_CONVERSATION_MODEL_ENTRY = settingsEntry({
   id: "voice-conversation-model",
   section: "voice",
   label: "Live conversation model",
-  description:
-    "Select the OpenAI full-duplex realtime model used for Live WebRTC conversations (for example gpt-live-1.1).",
-  keywords: ["conversation", "live", "model", "gpt-live-1.1", "realtime", "openai"],
+  description: "Select the OpenAI full-duplex realtime model used for Live WebRTC conversations.",
+  keywords: ["conversation", "live", "model", "realtime", "openai"],
 });
 
 export const VOICE_CONVERSATION_VOICE_ENTRY = settingsEntry({
   id: "voice-conversation-voice",
   section: "voice",
   label: "Live conversation voice",
-  description: "Select the voice spoken by the GPT-Live conversation frontend.",
+  description: "Select the voice spoken by the OpenAI Realtime conversation.",
   keywords: ["conversation", "live", "voice", "coral", "realtime"],
 });
 
@@ -112,13 +111,12 @@ export const VOICE_CONVERSATION_TURN_MODE_ENTRY = settingsEntry({
   keywords: ["conversation", "turn", "push to talk", "manual", "silence", "pause"],
 });
 
-export const VOICE_CONVERSATION_CONFIRM_ENTRY = settingsEntry({
-  id: "voice-conversation-confirm-dispatch",
+export const VOICE_CONVERSATION_PROFILE_ENTRY = settingsEntry({
+  id: "voice-conversation-profile",
   section: "voice",
-  label: "Confirm live voice dispatches",
-  description:
-    "Require clicking Confirm & Dispatch in the UI before GPT-Live submits a new turn or steering instruction to your coding agent.",
-  keywords: ["conversation", "live", "confirm", "dispatch", "delegation", "safety"],
+  label: "Live conversation profile",
+  description: "Choose a server-authorized OpenAI Realtime model and voice.",
+  keywords: ["live", "conversation", "profile", "realtime"],
 });
 
 export const VOICE_SETTINGS = [
@@ -135,5 +133,5 @@ export const VOICE_SETTINGS = [
   VOICE_CONVERSATION_MODEL_ENTRY,
   VOICE_CONVERSATION_VOICE_ENTRY,
   VOICE_CONVERSATION_TURN_MODE_ENTRY,
-  VOICE_CONVERSATION_CONFIRM_ENTRY,
+  VOICE_CONVERSATION_PROFILE_ENTRY,
 ] as const;

@@ -40,6 +40,7 @@ from omnigent.server.voice import (
     MAX_TTS_SPEED,
     MIN_TTS_SPEED,
     PROVIDER_BROWSER,
+    PROVIDER_OPENAI_LIVE,
     VOICE_SECRET_NAMES,
     delete_voice_credential,
     load_voice_config,
@@ -100,11 +101,10 @@ class VoiceSettingsPayload(BaseModel):
     tts_voice: str | None = Field(default=None, max_length=64)
     tts_speed: float = Field(default=DEFAULT_TTS_SPEED, ge=MIN_TTS_SPEED, le=MAX_TTS_SPEED)
     conversation_mode: str = Field(default="cascaded", max_length=32)
-    conversation_provider: str = Field(default="cascaded", max_length=64)
+    conversation_profile: str = Field(default="custom", max_length=128)
     conversation_model: str | None = Field(default=None, max_length=128)
     conversation_voice: str | None = Field(default=None, max_length=64)
     conversation_turn_mode: str = Field(default="manual", max_length=32)
-    conversation_confirm_dispatch: bool = True
     cloud_opt_in: bool = False
 
 
@@ -116,7 +116,7 @@ class CreateVoiceSessionPayload(BaseModel):
     target_session_id: str = Field(min_length=1, max_length=128)
     model: str | None = Field(default=None, max_length=128)
     voice: str | None = Field(default=None, max_length=64)
-    confirm_dispatch: bool = True
+    profile: str | None = Field(default=None, max_length=128)
 
 
 class NegotiateVoiceSessionPayload(BaseModel):
@@ -542,6 +542,34 @@ def create_voice_router(
 
         return _VoiceStreamResponse(stream, _guarded_chunks(), tts_slots)
 
+    async def live_selection(
+        user_id: str | None,
+        profile: str | None,
+        model: str | None,
+        voice: str | None,
+    ) -> tuple[str | None, str | None]:
+        cfg = load_voice_config(server_config)
+        named = cfg.profiles.get(profile) if profile else None
+        role = named.conversation if named else None
+        if profile is not None and (not role or role.provider != PROVIDER_OPENAI_LIVE):
+            raise HTTPException(403, "Select an authorized live conversation profile.")
+        await asyncio.to_thread(
+            authorized_cloud_settings,
+            cfg,
+            "openai",
+            named_profile=role is not None,
+            single_user=is_single_voice_user(auth_provider, user_id),
+            user_id=user_id,
+            store=user_settings_store,
+        )
+        if role and cfg.openai:
+            allowed_model = role.model or cfg.openai.default_live_model
+            allowed_voice = role.voice or cfg.openai.default_voice
+            if model not in (None, allowed_model) or voice not in (None, allowed_voice):
+                raise HTTPException(403, "The selection does not match the conversation profile.")
+            return allowed_model, allowed_voice
+        return model, voice
+
     @router.post(
         "/voice/sessions",
         status_code=201,
@@ -550,27 +578,16 @@ def create_voice_router(
     async def create_voice_session(
         request: Request, body: CreateVoiceSessionPayload
     ) -> dict[str, Any]:
-        """Create an authorized, session-bound GPT-Live conversation session."""
+        """Create an authorized, session-bound OpenAI Realtime conversation session."""
         user_id = require_user(request, auth_provider)
-        single_user = is_single_voice_user(auth_provider, user_id)
         try:
-            cfg = load_voice_config(server_config)
-            await asyncio.to_thread(
-                authorized_cloud_settings,
-                cfg,
-                "openai",
-                named_profile=False,
-                single_user=single_user,
-                user_id=user_id,
-                store=user_settings_store,
-            )
+            model, voice = await live_selection(user_id, body.profile, body.model, body.voice)
             session = await manager.create_session(
                 actor_user_id=user_id,
                 target_session_id=body.target_session_id.strip(),
-                model=body.model,
-                voice=body.voice,
-                confirm_dispatch=body.confirm_dispatch,
-                auth_headers=extract_auth_headers(request.headers),
+                model=model,
+                voice=voice,
+                profile=body.profile,
             )
             return session.snapshot()
         except VoiceProviderError as exc:
@@ -602,6 +619,8 @@ def create_voice_router(
         """Relay WebRTC SDP offer to OpenAI and attach server-side sideband control."""
         user_id = require_user(request, auth_provider)
         try:
+            session = await manager.get_session(voice_session_id, actor_user_id=user_id)
+            await live_selection(user_id, session.profile, session.model, session.voice)
             return await manager.negotiate_webrtc(
                 voice_session_id, actor_user_id=user_id, sdp_offer=body.sdp
             )
@@ -687,8 +706,12 @@ def create_voice_router(
         await websocket.accept()
 
         async def _send_events() -> None:
-            async for event in manager.subscribe_events(voice_session_id, actor_user_id=user_id):
-                await websocket.send_text(json.dumps(event))
+            async with contextlib.aclosing(
+                manager.subscribe_events(voice_session_id, actor_user_id=user_id)
+            ) as events:
+                async for event in events:
+                    await websocket.send_text(json.dumps(event))
+            await websocket.close()
 
         async def _watch_disconnect() -> None:
             while True:

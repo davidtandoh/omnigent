@@ -1,5 +1,5 @@
 /**
- * GPT-Live WebRTC + Server-Side Sideband browser client.
+ * OpenAI Realtime WebRTC + Server-Side Sideband browser client.
  *
  * Exchanges media directly with OpenAI over WebRTC via server-relayed SDP
  * negotiation (``POST /v1/voice/sessions/{id}/negotiate``), while subscribing
@@ -10,9 +10,10 @@
  * never cancels any running coding agent turn on the target Omnigent session.
  */
 
-import { getBasePath } from "./basePath";
-import { resolveWebSocketUrl } from "./host";
-import { authenticatedFetch } from "./identity";
+import { isDatabricksWorkspace, isHostRoutingEnabled, resolveWebSocketUrl } from "./host";
+import { authenticatedFetch, resolveSessionHost } from "./identity";
+import { clientRoutingKey, SLICE_KEY_PARAM } from "./routingKey";
+import { getSessionHost, isHostKeyless } from "./sessionHost";
 import { apiErrorFromResponse } from "./sessionsApi";
 
 export interface VoiceDelegationReceipt {
@@ -29,7 +30,7 @@ export interface VoiceDelegationReceipt {
     | "completed"
     | "uncertain"
     | "cancelled";
-  instruction?: string;
+  instruction: string;
   message_preview: string;
   session_item_id: string | null;
   summary: string | null;
@@ -52,7 +53,6 @@ export interface VoiceLiveSessionSnapshot {
   model: string;
   voice: string;
   state: string;
-  confirm_dispatch: boolean;
   sideband_connected: boolean;
   expires_in_s: number;
   transcript: VoiceLiveTranscriptEntry[];
@@ -71,17 +71,13 @@ export interface StartVoiceLiveOptions {
   targetSessionId: string;
   model?: string | null;
   voice?: string | null;
-  confirmDispatch?: boolean;
+  profile?: string | null;
+  onSession?: (client: VoiceLiveClient) => void;
   signal?: AbortSignal;
   callbacks?: VoiceLiveCallbacks;
 }
 
 const ICE_GATHER_TIMEOUT_MS = 1_500;
-
-function voiceApiUrl(path: string): string {
-  const base = getBasePath();
-  return `${base}${path}`;
-}
 
 async function parseErrorDetail(res: Response, fallback: string): Promise<string> {
   try {
@@ -127,109 +123,169 @@ export function supportsWebRtcLive(): boolean {
 
 export class VoiceLiveClient {
   readonly voiceSessionId: string;
-  private readonly pc: RTCPeerConnection;
-  private readonly mediaStream: MediaStream;
-  private readonly audioEl: HTMLAudioElement;
-  private readonly dataChannel: RTCDataChannel;
-  private readonly eventWs: WebSocket;
-  private closed = false;
+  private readonly path: string;
+  private readonly routingKey: string | null | undefined;
+  private transport: AbortController | null = null;
+  private mediaStream: MediaStream | null = null;
+  private dataChannel: RTCDataChannel | null = null;
+  private ended = false;
+  private connectedBefore = false;
 
-  private constructor(
-    voiceSessionId: string,
-    pc: RTCPeerConnection,
-    mediaStream: MediaStream,
-    audioEl: HTMLAudioElement,
-    dataChannel: RTCDataChannel,
-    eventWs: WebSocket,
-  ) {
-    this.voiceSessionId = voiceSessionId;
-    this.pc = pc;
-    this.mediaStream = mediaStream;
-    this.audioEl = audioEl;
-    this.dataChannel = dataChannel;
-    this.eventWs = eventWs;
+  private constructor(id: string, routingKey: string | null | undefined) {
+    this.voiceSessionId = id;
+    this.path = `/v1/voice/sessions/${encodeURIComponent(id)}`;
+    this.routingKey = routingKey;
   }
 
   static async start(options: StartVoiceLiveOptions): Promise<VoiceLiveClient> {
-    if (!supportsWebRtcLive()) {
-      throw new Error("Live WebRTC voice is not supported in this browser.");
+    if (!supportsWebRtcLive()) throw new Error("Live WebRTC voice is unavailable in this browser.");
+    let routingKey: string | null | undefined;
+    if (isHostRoutingEnabled()) {
+      await resolveSessionHost(options.targetSessionId);
+      const host = getSessionHost(options.targetSessionId);
+      routingKey =
+        host && isDatabricksWorkspace() && isHostKeyless(host)
+          ? null
+          : (host ?? clientRoutingKey());
     }
-    const { signal } = options;
-    if (signal?.aborted) {
-      throw new DOMException("Live voice connection cancelled", "AbortError");
+    options.signal?.throwIfAborted();
+    const created = await authenticatedFetch(
+      "/v1/voice/sessions",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_session_id: options.targetSessionId,
+          profile: options.profile,
+          model: options.model,
+          voice: options.voice,
+        }),
+      },
+      routingKey,
+    );
+    if (!created.ok)
+      throw new Error(await parseErrorDetail(created, "Could not create live voice session."));
+    const snapshot = (await created.json()) as VoiceLiveSessionSnapshot;
+    const client = new VoiceLiveClient(snapshot.voice_session_id, routingKey);
+    if (options.signal?.aborted) {
+      await client.close();
+      options.signal.throwIfAborted();
     }
+    options.onSession?.(client);
+    options.callbacks?.onSnapshot?.(snapshot);
+    await client.connect(options);
+    return client;
+  }
 
-    // 1. Create server-owned, session-bound voice session.
-    const createRes = await authenticatedFetch(voiceApiUrl("/v1/voice/sessions"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal,
-      body: JSON.stringify({
-        target_session_id: options.targetSessionId,
-        model: options.model ?? null,
-        voice: options.voice ?? null,
-        confirm_dispatch: options.confirmDispatch !== false,
-      }),
-    });
-    if (!createRes.ok) {
-      throw new Error(
-        await parseErrorDetail(createRes, `Could not start live voice (${createRes.status})`),
-      );
-    }
-    const created = (await createRes.json()) as VoiceLiveSessionSnapshot;
-    const voiceSessionId = created.voice_session_id;
-
-    let mediaStream: MediaStream | null = null;
-    let pc: RTCPeerConnection | null = null;
-    let audioEl: HTMLAudioElement | null = null;
-    let eventWs: WebSocket | null = null;
-    let cleanedUp = false;
-
-    const cleanupOnError = () => {
-      if (cleanedUp) return;
-      cleanedUp = true;
-      try {
-        eventWs?.close();
-      } catch {
-        // Ignore close error.
-      }
-      try {
+  async connect({ signal, callbacks }: StartVoiceLiveOptions): Promise<void> {
+    signal?.throwIfAborted();
+    if (this.ended || this.transport) throw new Error("Voice session is unavailable.");
+    const transport = new AbortController();
+    this.transport = transport;
+    let ws: WebSocket | undefined;
+    let pc: RTCPeerConnection | undefined;
+    let audio: HTMLAudioElement | undefined;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    const abort = () => transport.abort(signal?.reason);
+    const drop = () => {
+      if (transport.signal.aborted) return;
+      transport.abort(new Error("Live voice disconnected. Microphone released."));
+      callbacks?.onConnectionState?.({ state: "disconnected", sideband_connected: false });
+    };
+    transport.signal.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(deadline);
+        signal?.removeEventListener("abort", abort);
+        this.transport = null;
+        this.mediaStream?.getTracks().forEach((track) => track.stop());
+        this.mediaStream = null;
+        this.dataChannel = null;
+        ws?.close();
         pc?.close();
-      } catch {
-        // Ignore close error.
-      }
-      if (mediaStream) {
-        for (const track of mediaStream.getTracks()) track.stop();
-      }
-      if (audioEl) {
-        try {
-          audioEl.pause();
-          audioEl.srcObject = null;
-        } catch {
-          // Ignore teardown error.
+        if (audio) {
+          audio.pause();
+          audio.srcObject = null;
         }
-      }
-      void authenticatedFetch(
-        voiceApiUrl(`/v1/voice/sessions/${encodeURIComponent(voiceSessionId)}`),
-        { method: "DELETE" },
-      ).catch(() => {});
-    };
-
-    const throwIfAborted = () => {
-      if (signal?.aborted) {
-        throw new DOMException("Live voice connection cancelled", "AbortError");
-      }
-    };
-
-    const onAbort = () => cleanupOnError();
-    signal?.addEventListener("abort", onAbort, { once: true });
+      },
+      { once: true },
+    );
+    signal?.addEventListener("abort", abort, { once: true });
 
     try {
-      throwIfAborted();
-      options.callbacks?.onSnapshot?.(created);
-
-      // 2. Acquire microphone with echo cancellation so remote audio never re-triggers input.
-      mediaStream = await navigator.mediaDevices.getUserMedia({
+      if (this.connectedBefore) {
+        const snapshot = await authenticatedFetch(
+          this.path,
+          { signal: transport.signal },
+          this.routingKey,
+        );
+        if (!snapshot.ok) {
+          if (snapshot.status === 403 || snapshot.status === 404)
+            callbacks?.onConnectionState?.({ state: "unavailable" });
+          throw new Error(await parseErrorDetail(snapshot, "Voice session unavailable."));
+        }
+      }
+      this.connectedBefore = true;
+      transport.signal.throwIfAborted();
+      const eventsPath = `${this.path}/events`;
+      const url = this.routingKey
+        ? `${eventsPath}?${SLICE_KEY_PARAM}=${encodeURIComponent(this.routingKey)}`
+        : eventsPath;
+      const socket = new WebSocket(resolveWebSocketUrl(url, { unkeyed: this.routingKey === null }));
+      ws = socket;
+      const snapshotReady = new Promise<void>((resolve, reject) => {
+        const rejectOnAbort = () => reject(transport.signal.reason);
+        transport.signal.addEventListener("abort", rejectOnAbort, { once: true });
+        socket.onclose = (event) => {
+          if (transport.signal.aborted) return;
+          drop();
+          if (event.code === 1008) callbacks?.onConnectionState?.({ state: "unavailable" });
+        };
+        socket.onerror = drop;
+        socket.onmessage = (msg) => {
+          if (transport.signal.aborted || typeof msg.data !== "string") return;
+          let frame: Record<string, unknown>;
+          try {
+            frame = JSON.parse(msg.data);
+          } catch {
+            drop();
+            return;
+          }
+          if (frame.type === "snapshot") {
+            const snapshot = frame.session as VoiceLiveSessionSnapshot;
+            clearTimeout(deadline);
+            deadline = setTimeout(drop, Math.max(0, snapshot.expires_in_s * 1000));
+            callbacks?.onSnapshot?.(snapshot);
+            transport.signal.removeEventListener("abort", rejectOnAbort);
+            resolve();
+          } else if (frame.type === "transcript") {
+            callbacks?.onTranscript?.({
+              entry_id: String(frame.entry_id),
+              role: frame.role as VoiceLiveTranscriptEntry["role"],
+              text: String(frame.text),
+              final: frame.final === true,
+              timestamp: Number(frame.timestamp),
+            });
+          } else if (
+            frame.type === "delegation_confirmation_required" ||
+            frame.type === "delegation_receipt_updated"
+          ) {
+            callbacks?.onReceipt?.(frame.receipt as VoiceDelegationReceipt);
+          } else if (frame.type === "connection_state") {
+            if (frame.sideband_connected === false) drop();
+            else
+              callbacks?.onConnectionState?.({
+                state: String(frame.state),
+                sideband_connected: frame.sideband_connected === true,
+              });
+          } else if (frame.type === "error" || frame.type === "delegation_denied") {
+            callbacks?.onError?.(String(frame.message ?? frame.reason));
+          }
+        };
+      });
+      await snapshotReady;
+      transport.signal.throwIfAborted();
+      const microphone = navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
           echoCancellation: true,
@@ -237,175 +293,84 @@ export class VoiceLiveClient {
           autoGainControl: true,
         },
       });
-      throwIfAborted();
-
-      // 3. Configure WebRTC peer connection + remote playback element + oai-events DataChannel.
+      const stream = await new Promise<MediaStream>((resolve, reject) => {
+        const cancelled = () => reject(transport.signal.reason);
+        transport.signal.addEventListener("abort", cancelled, { once: true });
+        microphone.then((acquired) => {
+          transport.signal.removeEventListener("abort", cancelled);
+          if (transport.signal.aborted) acquired.getTracks().forEach((track) => track.stop());
+          else {
+            this.mediaStream = acquired;
+            resolve(acquired);
+          }
+        }, reject);
+      });
+      transport.signal.throwIfAborted();
       pc = new RTCPeerConnection();
-      audioEl = document.createElement("audio");
-      audioEl.autoplay = true;
+      pc.onconnectionstatechange = () => {
+        if (["failed", "closed", "disconnected"].includes(pc!.connectionState)) drop();
+      };
+      pc.oniceconnectionstatechange = () => {
+        if (["failed", "closed", "disconnected"].includes(pc!.iceConnectionState)) drop();
+      };
+      audio = document.createElement("audio");
+      audio.autoplay = true;
       pc.ontrack = (event) => {
-        if (audioEl && event.streams[0]) {
-          audioEl.srcObject = event.streams[0];
-          void audioEl.play().catch(() => {});
+        if (!transport.signal.aborted && audio && event.streams[0]) {
+          audio.srcObject = event.streams[0];
+          void audio.play().catch(() => {});
         }
       };
-      for (const track of mediaStream.getTracks()) {
-        pc.addTrack(track, mediaStream);
-      }
-      const dataChannel = pc.createDataChannel("oai-events");
-
-      // 4. Open authenticated server-side event WebSocket for captions & delegation receipts.
-      eventWs = new WebSocket(
-        resolveWebSocketUrl(`/v1/voice/sessions/${encodeURIComponent(voiceSessionId)}/events`),
-      );
-      eventWs.onmessage = (msg) => {
-        if (typeof msg.data !== "string") return;
-        let frame: Record<string, unknown>;
-        try {
-          frame = JSON.parse(msg.data) as Record<string, unknown>;
-        } catch {
-          return;
-        }
-        const kind = frame.type;
-        if (kind === "snapshot" && frame.session && typeof frame.session === "object") {
-          options.callbacks?.onSnapshot?.(frame.session as VoiceLiveSessionSnapshot);
-        } else if (kind === "transcript") {
-          options.callbacks?.onTranscript?.({
-            entry_id: String(frame.entry_id ?? ""),
-            role: (frame.role as VoiceLiveTranscriptEntry["role"]) ?? "assistant",
-            text: String(frame.text ?? ""),
-            final: frame.final === true,
-            timestamp: typeof frame.timestamp === "number" ? frame.timestamp : Date.now() / 1000,
-          });
-        } else if (
-          (kind === "delegation_confirmation_required" || kind === "delegation_receipt_updated") &&
-          frame.receipt &&
-          typeof frame.receipt === "object"
-        ) {
-          options.callbacks?.onReceipt?.(frame.receipt as VoiceDelegationReceipt);
-        } else if (kind === "connection_state") {
-          options.callbacks?.onConnectionState?.({
-            state: String(frame.state ?? "active"),
-            sideband_connected:
-              typeof frame.sideband_connected === "boolean" ? frame.sideband_connected : undefined,
-          });
-        } else if (kind === "error" || kind === "delegation_denied") {
-          const message = String(frame.message ?? frame.reason ?? "Live voice notice");
-          options.callbacks?.onError?.(message);
-        }
-      };
-
-      // 5. Generate SDP offer, wait briefly for ICE candidates, and negotiate via server.
+      for (const track of stream.getTracks()) pc.addTrack(track, stream);
+      this.dataChannel = pc.createDataChannel("oai-events");
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      await waitForIceGathering(pc, signal);
-      throwIfAborted();
-      const sdpOffer = pc.localDescription?.sdp ?? offer.sdp ?? "";
-
-      const negotiateRes = await authenticatedFetch(
-        voiceApiUrl(`/v1/voice/sessions/${encodeURIComponent(voiceSessionId)}/negotiate`),
+      await waitForIceGathering(pc, transport.signal);
+      transport.signal.throwIfAborted();
+      const response = await authenticatedFetch(
+        `${this.path}/negotiate`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          signal,
-          body: JSON.stringify({ sdp: sdpOffer }),
+          signal: transport.signal,
+          body: JSON.stringify({ sdp: pc.localDescription?.sdp ?? offer.sdp }),
         },
+        this.routingKey,
       );
-      if (!negotiateRes.ok) {
-        throw new Error(
-          await parseErrorDetail(
-            negotiateRes,
-            `Live WebRTC negotiation failed (${negotiateRes.status})`,
-          ),
-        );
+      if (!response.ok) {
+        if (response.status === 404) callbacks?.onConnectionState?.({ state: "unavailable" });
+        throw new Error(await parseErrorDetail(response, "Live voice negotiation failed."));
       }
-      const negotiated = (await negotiateRes.json()) as {
-        sdp_answer: string;
-        sideband_connected?: boolean;
-      };
-      throwIfAborted();
-      await pc.setRemoteDescription({ type: "answer", sdp: negotiated.sdp_answer });
-      throwIfAborted();
-
-      const client = new VoiceLiveClient(
-        voiceSessionId,
-        pc,
-        mediaStream,
-        audioEl,
-        dataChannel,
-        eventWs,
-      );
-      client.attachTransportWatchers(options.callbacks);
-      signal?.removeEventListener("abort", onAbort);
-
-      options.callbacks?.onConnectionState?.({
-        state: "active",
-        sideband_connected: negotiated.sideband_connected,
-      });
-
-      return client;
+      const answer = await response.json();
+      transport.signal.throwIfAborted();
+      if (answer.sideband_connected !== true) throw new Error("Realtime sideband unavailable.");
+      await pc.setRemoteDescription({ type: "answer", sdp: answer.sdp_answer });
+      transport.signal.throwIfAborted();
+      if (socket.readyState !== WebSocket.OPEN) throw new Error("Live event connection closed.");
+      callbacks?.onConnectionState?.({ state: "active", sideband_connected: true });
     } catch (err) {
-      signal?.removeEventListener("abort", onAbort);
-      cleanupOnError();
+      transport.abort();
       throw err;
     }
   }
 
-  private attachTransportWatchers(callbacks?: VoiceLiveCallbacks): void {
-    const handleTransportDrop = (reason: string) => {
-      if (this.closed) return;
-      void this.close();
-      callbacks?.onConnectionState?.({ state: "closed", sideband_connected: false });
-      callbacks?.onError?.(reason);
-    };
-
-    this.pc.onconnectionstatechange = () => {
-      const state = this.pc.connectionState;
-      if (state === "failed" || state === "closed") {
-        handleTransportDrop("Live WebRTC connection dropped; microphone released.");
-      }
-    };
-
-    this.pc.oniceconnectionstatechange = () => {
-      const state = this.pc.iceConnectionState;
-      if (state === "failed" || state === "closed") {
-        handleTransportDrop("Live voice network connection failed; microphone released.");
-      }
-    };
-
-    this.eventWs.onclose = () => {
-      if (this.closed) return;
-      handleTransportDrop("Live voice session closed by server; microphone released.");
-    };
-  }
-
-  /** Mute or unmute local microphone transmission without dropping the live session. */
   setMuted(muted: boolean): void {
-    for (const track of this.mediaStream.getAudioTracks()) {
-      track.enabled = !muted;
-    }
+    for (const track of this.mediaStream?.getAudioTracks() ?? []) track.enabled = !muted;
   }
 
-  /** Interrupt live model speech playback immediately without touching any coding agent turn. */
   interruptPlayback(): void {
-    if (this.closed) return;
-    if (this.dataChannel.readyState === "open") {
-      try {
-        this.dataChannel.send(JSON.stringify({ type: "response.cancel" }));
-        this.dataChannel.send(JSON.stringify({ type: "output_audio_buffer.clear" }));
-      } catch {
-        // Ignore transient data-channel send failures.
-      }
+    if (this.dataChannel?.readyState === "open") {
+      this.dataChannel.send(JSON.stringify({ type: "response.cancel" }));
+      this.dataChannel.send(JSON.stringify({ type: "output_audio_buffer.clear" }));
     }
   }
 
   /** Explicitly confirm a pending delegation receipt so the server dispatches the turn. */
   async confirmReceipt(receiptId: string): Promise<VoiceDelegationReceipt | null> {
     const res = await authenticatedFetch(
-      voiceApiUrl(
-        `/v1/voice/sessions/${encodeURIComponent(this.voiceSessionId)}/receipts/${encodeURIComponent(receiptId)}/confirm`,
-      ),
+      `${this.path}/receipts/${encodeURIComponent(receiptId)}/confirm`,
       { method: "POST" },
+      this.routingKey,
     );
     if (!res.ok) {
       throw new Error(await parseErrorDetail(res, `Could not confirm dispatch (${res.status})`));
@@ -417,10 +382,9 @@ export class VoiceLiveClient {
   /** Cancel a pending delegation receipt without dispatching anything to the agent. */
   async cancelReceipt(receiptId: string): Promise<VoiceDelegationReceipt | null> {
     const res = await authenticatedFetch(
-      voiceApiUrl(
-        `/v1/voice/sessions/${encodeURIComponent(this.voiceSessionId)}/receipts/${encodeURIComponent(receiptId)}/cancel`,
-      ),
+      `${this.path}/receipts/${encodeURIComponent(receiptId)}/cancel`,
       { method: "POST" },
+      this.routingKey,
     );
     if (!res.ok) {
       throw new Error(await parseErrorDetail(res, `Could not cancel dispatch (${res.status})`));
@@ -431,28 +395,9 @@ export class VoiceLiveClient {
 
   /** End the live voice session and release mic/WebRTC/sideband without stopping coding work. */
   async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    try {
-      this.eventWs.close();
-    } catch {
-      // Ignore close error.
-    }
-    try {
-      this.pc.close();
-    } catch {
-      // Ignore close error.
-    }
-    for (const track of this.mediaStream.getTracks()) track.stop();
-    try {
-      this.audioEl.pause();
-      this.audioEl.srcObject = null;
-    } catch {
-      // Ignore audio teardown error.
-    }
-    await authenticatedFetch(
-      voiceApiUrl(`/v1/voice/sessions/${encodeURIComponent(this.voiceSessionId)}`),
-      { method: "DELETE" },
-    ).catch(() => {});
+    if (this.ended) return;
+    this.ended = true;
+    this.transport?.abort();
+    await authenticatedFetch(this.path, { method: "DELETE" }, this.routingKey).catch(() => {});
   }
 }

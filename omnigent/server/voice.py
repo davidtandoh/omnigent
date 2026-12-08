@@ -473,7 +473,9 @@ def _parse_role(
     if "turn_detection" in raw and turn_detection not in VALID_TURN_DETECTION_MODES:
         raise ValueError("Unsupported voice turn detection setting.")
     role_logging = _enabled(raw["enable_logging"]) if "enable_logging" in raw else None
-    if provider == PROVIDER_OPENAI and (profile_logging is False or role_logging is False):
+    if provider in {PROVIDER_OPENAI, PROVIDER_OPENAI_LIVE} and (
+        profile_logging is False or role_logging is False
+    ):
         raise ValueError("OpenAI voice does not support the enable_logging setting.")
     if stt_defaults and provider in stt_defaults:
         turn_detection = resolve_turn_detection(
@@ -953,7 +955,7 @@ def voice_capabilities(
         },
         {
             "id": PROVIDER_OPENAI_LIVE,
-            "label": "OpenAI GPT-Live (WebRTC + Sideband)",
+            "label": "OpenAI Realtime (WebRTC + Sideband)",
             "roles": ["conversation"],
             "available": openai_ok,
             "unavailable_reason": openai_reason,
@@ -1065,11 +1067,10 @@ def default_voice_settings(config: VoiceServerConfig | None = None) -> dict[str,
         "tts_voice": tts.voice if tts else None,
         "tts_speed": tts.speed if tts and tts.speed is not None else DEFAULT_TTS_SPEED,
         "conversation_mode": "cascaded",
-        "conversation_provider": PROVIDER_CASCADED,
+        "conversation_profile": profile_id if profile and profile.conversation else "custom",
         "conversation_model": None,
         "conversation_voice": None,
         "conversation_turn_mode": "manual",
-        "conversation_confirm_dispatch": True,
         "cloud_opt_in": False,
     }
 
@@ -1163,13 +1164,11 @@ def normalize_voice_settings(raw: Any) -> dict[str, Any]:
         else "cascaded"
     )
 
-    valid_conv_providers = {PROVIDER_CASCADED, PROVIDER_OPENAI_LIVE}
-    conv_provider_raw = raw.get("conversation_provider", PROVIDER_CASCADED)
-    conversation_provider = (
-        conv_provider_raw.strip().lower()
-        if isinstance(conv_provider_raw, str)
-        and conv_provider_raw.strip().lower() in valid_conv_providers
-        else PROVIDER_CASCADED
+    profile = raw.get("conversation_profile")
+    conversation_profile = (
+        profile.strip()
+        if isinstance(profile, str) and _SAFE_ID_RE.fullmatch(profile.strip())
+        else "custom"
     )
 
     conv_model_raw = raw.get("conversation_model")
@@ -1198,8 +1197,6 @@ def normalize_voice_settings(raw: Any) -> dict[str, Any]:
         else "manual"
     )
 
-    conversation_confirm_dispatch = raw.get("conversation_confirm_dispatch") is not False
-
     return {
         "profile": stt_profile if stt_profile == tts_profile else "custom",
         "stt_profile": stt_profile,
@@ -1213,11 +1210,10 @@ def normalize_voice_settings(raw: Any) -> dict[str, Any]:
         "tts_voice": tts_voice,
         "tts_speed": tts_speed,
         "conversation_mode": conversation_mode,
-        "conversation_provider": conversation_provider,
+        "conversation_profile": conversation_profile,
         "conversation_model": conversation_model,
         "conversation_voice": conversation_voice,
         "conversation_turn_mode": conversation_turn_mode,
-        "conversation_confirm_dispatch": conversation_confirm_dispatch,
         "cloud_opt_in": cloud_opt_in,
     }
 

@@ -1,3 +1,5 @@
+import { useChatStore } from "@/store/chatStore";
+import { parseEvent } from "@/lib/sse";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as HostModule from "@/lib/host";
@@ -102,15 +104,15 @@ const mocks = vi.hoisted(() => ({
         },
         {
           id: "openai-live",
-          label: "OpenAI GPT-Live (WebRTC + Sideband)",
+          label: "OpenAI Realtime (WebRTC + Sideband)",
           roles: ["conversation"],
           available: true,
           unavailable_reason: null,
           external_data: true,
           data_destination: "OpenAI Realtime WebRTC + server sideband",
           streaming: true,
-          models: ["gpt-live-1.1"],
-          default_model: "gpt-live-1.1",
+          models: ["gpt-realtime-2.1"],
+          default_model: "gpt-realtime-2.1",
           voices: [{ id: "coral", label: "Coral" }],
           default_voice: "coral",
           supports_language: false,
@@ -149,6 +151,7 @@ vi.mock("@/lib/dictation", () => ({
 
 vi.mock("@/lib/readAloud", () => ({
   startReadAloud: mocks.startReadAloud,
+  resumeReadAloud: vi.fn(),
   stopReadAloud: mocks.stopReadAloud,
   useReadAloudState: () => ({
     activeId: mocks.readAloudPhase === "idle" ? null : "conv-reply-2",
@@ -211,17 +214,19 @@ describe("VoiceConversationPanel", () => {
     await fetchVoiceCapabilities();
     await fetchVoiceSettings();
 
-    const onSendTurn = vi.fn();
+    const onSendTurn = vi.fn((_text: string, _target: string, id: string) => id);
     const onInterruptAgent = vi.fn();
     const onClose = vi.fn();
-    mocks.dictationStop.mockResolvedValue("now");
+    mocks.dictationStop.mockImplementation(async () => {
+      mocks.dictationEvents?.onFinal("now");
+      return "";
+    });
 
-    const { rerender } = render(
+    render(
       <VoiceConversationPanel
         sessionId="sess_1"
         sessionLabel="Voice Feature"
         isAgentRunning={false}
-        latestAssistantReply={{ id: "reply-1", text: "Older reply." }}
         onSendTurn={onSendTurn}
         onInterruptAgent={onInterruptAgent}
         onClose={onClose}
@@ -242,26 +247,63 @@ describe("VoiceConversationPanel", () => {
     fireEvent.click(screen.getByTestId("voice-cascaded-send"));
     await waitFor(() => {
       expect(onSendTurn).toHaveBeenCalledTimes(1);
-      expect(onSendTurn).toHaveBeenCalledWith("Run the backend voice tests now");
+      expect(onSendTurn).toHaveBeenCalledWith(
+        "Run the backend voice tests now",
+        "sess_1",
+        expect.stringMatching(/^[a-f0-9]{32}$/),
+      );
     });
 
     // Agent finishes with a new completed reply -> auto-reads aloud via Read Aloud controller.
     mocks.readAloudPhase = "playing";
-    rerender(
-      <VoiceConversationPanel
-        sessionId="sess_1"
-        sessionLabel="Voice Feature"
-        isAgentRunning={false}
-        latestAssistantReply={{ id: "reply-2", text: "All 42 voice tests passed." }}
-        onSendTurn={onSendTurn}
-        onInterruptAgent={onInterruptAgent}
-        onClose={onClose}
-      />,
-    );
+    function complete(id: string) {
+      const ctx = {
+        agent: null,
+        depth: 0,
+        turn: 0,
+        timestamp: 0,
+        responseId: "reply-2",
+        itemId: "answer",
+        createdAtS: 1,
+      };
+      const event = parseEvent("response.completed", {
+        input_stable_id: id,
+        response: { id: "reply-2", status: "completed", model: "test" },
+      });
+      if (event?.type !== "response_completed") throw new Error("Missing response");
+      act(() =>
+        useChatStore.setState({
+          conversationId: "sess_1",
+          activeResponse: {
+            responseId: event.response.id,
+            inputStableId: event.response.inputStableId,
+            state: "completed",
+            error: null,
+          },
+          blocks: [
+            {
+              type: "text_done",
+              ctx,
+              fullText: "All 42 voice tests passed.",
+              hasCodeBlocks: false,
+            },
+            {
+              type: "response_end",
+              ctx: { ...ctx, itemId: null },
+              status: "completed",
+              response: event.response,
+            },
+          ],
+        }),
+      );
+    }
+    complete("unrelated");
+    expect(mocks.startReadAloud).not.toHaveBeenCalled();
+    complete(onSendTurn.mock.calls[0][2]);
 
     await waitFor(() => {
       expect(mocks.startReadAloud).toHaveBeenCalledWith(
-        "conv-reply-2",
+        "sess_1:answer",
         "All 42 voice tests passed.",
         expect.any(String),
       );
@@ -278,13 +320,43 @@ describe("VoiceConversationPanel", () => {
     expect(onInterruptAgent).not.toHaveBeenCalled();
   });
 
-  it("runs GPT-Live connection, shows verbatim confirmation instruction, and keeps playback stop separate", async () => {
+  it("retains the corrected draft if sending becomes blocked while dictation stops", async () => {
+    await fetchVoiceCapabilities();
+    await fetchVoiceSettings();
+    let finish!: () => void;
+    mocks.dictationStop.mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          finish = () => {
+            mocks.dictationEvents?.onFinal("corrected words");
+            resolve("");
+          };
+        }),
+    );
+    const props = {
+      sessionId: "sess_1",
+      sessionLabel: "Voice",
+      isAgentRunning: false,
+      onSendTurn: vi.fn(),
+      onClose: vi.fn(),
+    };
+    const view = render(<VoiceConversationPanel {...props} />);
+    fireEvent.click(screen.getByTestId("voice-cascaded-mic-toggle"));
+    await waitFor(() => expect(mocks.dictationEvents).not.toBeNull());
+    act(() => mocks.dictationEvents?.onPartial("partial"));
+    fireEvent.click(screen.getByTestId("voice-cascaded-send"));
+    await waitFor(() => expect(mocks.dictationStop).toHaveBeenCalledTimes(1));
+    view.rerender(<VoiceConversationPanel {...props} sendDisabled />);
+    await act(async () => finish());
+    expect(props.onSendTurn).not.toHaveBeenCalled();
+    expect(screen.getByTestId("voice-cascaded-draft")).toHaveValue("corrected words");
+  });
+
+  it("runs OpenAI Realtime connection, shows verbatim confirmation instruction, and keeps playback stop separate", async () => {
     mocks.voiceSettings = {
       ...DEFAULT_VOICE_PREFERENCES,
       cloud_opt_in: true,
       conversation_mode: "live",
-      conversation_provider: "openai-live",
-      conversation_confirm_dispatch: true,
     };
     await fetchVoiceCapabilities();
     await fetchVoiceSettings();
@@ -311,7 +383,6 @@ describe("VoiceConversationPanel", () => {
         sessionId="sess_1"
         sessionLabel="Ops Session"
         isAgentRunning={true}
-        latestAssistantReply={null}
         onSendTurn={vi.fn()}
         onInterruptAgent={onInterruptAgent}
         onClose={vi.fn()}

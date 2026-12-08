@@ -125,6 +125,7 @@ export interface IncompleteDetails {
  */
 export interface Response {
   id: string;
+  inputStableId?: string;
   /** "queued" | "in_progress" | "completed" | "failed" | "incomplete" | "cancelled". */
   status: string;
   model: string;

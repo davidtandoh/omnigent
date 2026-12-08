@@ -1131,6 +1131,18 @@
       "CancelledEvent": {
         "description": "Terminal event for a turn cancelled before completion.",
         "properties": {
+          "input_stable_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Input Stable Id"
+          },
           "response": {
             "$ref": "#/components/schemas/ResponseObject",
             "description": "The final response object with `status=\"cancelled\"`."
@@ -2221,6 +2233,18 @@
       "CompletedEvent": {
         "description": "Terminal event for a successfully completed turn.\n\nCarries the final\n`omnigent.server.schemas.ResponseObject`.",
         "properties": {
+          "input_stable_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Input Stable Id"
+          },
           "response": {
             "$ref": "#/components/schemas/ResponseObject",
             "description": "The final response object with `status=\"completed\"`."
@@ -2811,11 +2835,6 @@
         "additionalProperties": false,
         "description": "Request payload for `POST /v1/voice/sessions`.",
         "properties": {
-          "confirm_dispatch": {
-            "default": true,
-            "title": "Confirm Dispatch",
-            "type": "boolean"
-          },
           "model": {
             "anyOf": [
               {
@@ -2827,6 +2846,18 @@
               }
             ],
             "title": "Model"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Profile"
           },
           "target_session_id": {
             "maxLength": 128,
@@ -3711,6 +3742,18 @@
       "FailedEvent": {
         "description": "Terminal event for a turn that ended with an error.\n\nCarries a `omnigent.server.schemas.FailedResponseObject`\nwhose `error` field describes the failure. Response metadata may\nbe absent when the failure occurs before response allocation.",
         "properties": {
+          "input_stable_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Input Stable Id"
+          },
           "response": {
             "anyOf": [
               {
@@ -4563,6 +4606,18 @@
       "InProgressEvent": {
         "description": "Event emitted once the task transitions to in-progress.\n\nAlways follows `response.created` (and `response.queued`\nfor background tasks).",
         "properties": {
+          "input_stable_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Input Stable Id"
+          },
           "response": {
             "$ref": "#/components/schemas/ResponseObject",
             "description": "The response object with `status=\"in_progress\"`."
@@ -4768,6 +4823,18 @@
       "IncompleteEvent": {
         "description": "Terminal event for a turn that ended without completing\n(e.g. hit the iteration cap or token budget).",
         "properties": {
+          "input_stable_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Input Stable Id"
+          },
           "response": {
             "$ref": "#/components/schemas/ResponseObject",
             "description": "The final response object with `status=\"incomplete\"` and `incomplete_details` populated describing the reason."
@@ -17141,11 +17208,6 @@
             "title": "Cloud Opt In",
             "type": "boolean"
           },
-          "conversation_confirm_dispatch": {
-            "default": true,
-            "title": "Conversation Confirm Dispatch",
-            "type": "boolean"
-          },
           "conversation_mode": {
             "default": "cascaded",
             "maxLength": 32,
@@ -17164,10 +17226,10 @@
             ],
             "title": "Conversation Model"
           },
-          "conversation_provider": {
-            "default": "cascaded",
-            "maxLength": 64,
-            "title": "Conversation Provider",
+          "conversation_profile": {
+            "default": "custom",
+            "maxLength": 128,
+            "title": "Conversation Profile",
             "type": "string"
           },
           "conversation_turn_mode": {
@@ -29693,7 +29755,7 @@
     },
     "/v1/voice/sessions": {
       "post": {
-        "description": "Create an authorized, session-bound GPT-Live conversation session.",
+        "description": "Create an authorized, session-bound OpenAI Realtime conversation session.",
         "operationId": "create_voice_session_v1_voice_sessions_post",
         "requestBody": {
           "content": {

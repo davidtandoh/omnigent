@@ -603,6 +603,7 @@ async function _isWrongReplica(res: Response): Promise<boolean> {
 export async function authenticatedFetch(
   input: RequestInfo | URL,
   init?: RequestInit,
+  pinnedRoutingKey?: string | null,
 ): Promise<Response> {
   const headers = new Headers(init?.headers);
   if (currentUserId && currentUserId !== RESERVED_USER_LOCAL && !headers.has("X-Forwarded-Email")) {
@@ -627,11 +628,12 @@ export async function authenticatedFetch(
   // (demoted). Lets the retry logic below demote/un-demote the right host.
   let derivedHostId: string | null = null;
   // Sent without a key because its host's tunnels connected without one.
-  let unkeyed = false;
+  let unkeyed = pinnedRoutingKey === null;
   // Names no host (lists, probes, discovery writes). It is keyed by the modal
   // host, and a wrong_replica reply to it is returned as-is.
   let hostless = false;
-  const callerKeyed = headers.has(SLICE_KEY_HEADER);
+  if (pinnedRoutingKey) headers.set(SLICE_KEY_HEADER, pinnedRoutingKey);
+  const callerKeyed = headers.has(SLICE_KEY_HEADER) || unkeyed;
   if (!callerKeyed && isHostRoutingEnabled()) {
     const scope = hostScopeForUrl(url);
     if (isManagedLaunchRequest(url, init?.body)) {

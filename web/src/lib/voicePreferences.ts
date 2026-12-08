@@ -39,11 +39,10 @@ export interface VoicePreferences {
   tts_voice: string | null;
   tts_speed: number;
   conversation_mode: VoiceConversationMode;
-  conversation_provider: string;
+  conversation_profile: string;
   conversation_model: string | null;
   conversation_voice: string | null;
   conversation_turn_mode: VoiceConversationTurnMode;
-  conversation_confirm_dispatch: boolean;
   cloud_opt_in: boolean;
 }
 
@@ -59,11 +58,10 @@ export const DEFAULT_VOICE_PREFERENCES: VoicePreferences = {
   tts_voice: null,
   tts_speed: 1.0,
   conversation_mode: "cascaded",
-  conversation_provider: "cascaded",
+  conversation_profile: "custom",
   conversation_model: null,
   conversation_voice: null,
   conversation_turn_mode: "manual",
-  conversation_confirm_dispatch: true,
   cloud_opt_in: false,
 };
 
@@ -77,7 +75,6 @@ const VALID_STT_PROVIDERS = new Set([
   "fake",
 ]);
 const VALID_TTS_PROVIDERS = new Set(["browser", "openai", "elevenlabs"]);
-const VALID_CONVERSATION_PROVIDERS = new Set(["cascaded", "openai-live"]);
 const CLOUD_PROVIDERS = new Set(["openai", "openai-live", "elevenlabs"]);
 
 export function isCloudVoiceProvider(providerId: string): boolean {
@@ -123,15 +120,10 @@ export function normalizeVoicePreferences(raw: unknown): VoicePreferences {
     : 1.0;
   const conversation_mode: VoiceConversationMode =
     obj.conversation_mode === "live" ? "live" : "cascaded";
-  const convProvRaw =
-    typeof obj.conversation_provider === "string"
-      ? obj.conversation_provider.trim().toLowerCase()
-      : "";
-  const conversation_provider = VALID_CONVERSATION_PROVIDERS.has(convProvRaw)
-    ? convProvRaw
-    : conversation_mode === "live"
-      ? "openai-live"
-      : "cascaded";
+  const conversation_profile =
+    typeof obj.conversation_profile === "string" && obj.conversation_profile.trim()
+      ? obj.conversation_profile.trim()
+      : "custom";
   const conversation_model =
     typeof obj.conversation_model === "string" && obj.conversation_model.trim()
       ? obj.conversation_model.trim()
@@ -142,7 +134,6 @@ export function normalizeVoicePreferences(raw: unknown): VoicePreferences {
       : null;
   const conversation_turn_mode: VoiceConversationTurnMode =
     obj.conversation_turn_mode === "silence" ? "silence" : "manual";
-  const conversation_confirm_dispatch = obj.conversation_confirm_dispatch !== false;
   const cloud_opt_in = obj.cloud_opt_in === true;
 
   return {
@@ -163,11 +154,10 @@ export function normalizeVoicePreferences(raw: unknown): VoicePreferences {
     tts_voice,
     tts_speed,
     conversation_mode,
-    conversation_provider,
+    conversation_profile,
     conversation_model,
     conversation_voice,
     conversation_turn_mode,
-    conversation_confirm_dispatch,
     cloud_opt_in,
   };
 }
@@ -486,7 +476,7 @@ export function unavailableReasonText(reason: string | null, providerId: string)
 function selectionBlockedReason(
   provider: string,
   profile: string,
-  role: "transcription" | "synthesis",
+  role: "transcription" | "synthesis" | "conversation",
   prefs: VoicePreferences,
   caps: VoiceCapabilities | null | undefined,
   descriptor: VoiceProviderCapability | undefined,
@@ -633,7 +623,7 @@ export interface EffectiveConversationSelection {
   model: string | null;
   voice: string | null;
   turnMode: VoiceConversationTurnMode;
-  confirmDispatch: boolean;
+  profile: string | null;
   isCloud: boolean;
   blockedReason: string | null;
   label: string;
@@ -644,114 +634,70 @@ export function resolveEffectiveConversation(
   prefs: VoicePreferences,
   caps: VoiceCapabilities | null | undefined,
   modeOverride?: VoiceConversationMode,
+  serverDictationAvailable = false,
 ): EffectiveConversationSelection {
   const mode = modeOverride ?? prefs.conversation_mode;
   if (mode === "cascaded") {
     const stt = resolveEffectiveStt(prefs, caps);
     const tts = resolveEffectiveTts(prefs, caps);
+    const captureProvider =
+      stt.provider === "auto"
+        ? serverDictationAvailable
+          ? caps?.default_dictation_engine
+          : "browser"
+        : stt.provider;
+    const capture =
+      findProvider(caps?.transcription_providers, captureProvider ?? "")?.data_destination ??
+      (captureProvider === "browser"
+        ? "Browser speech service (may send audio off-device)"
+        : stt.dataDestination);
+    const playback =
+      findProvider(caps?.synthesis_providers, tts.provider)?.data_destination ??
+      (tts.provider === "browser" ? "Local browser" : tts.label);
     const blockedReason = stt.blockedReason ?? tts.blockedReason;
     return {
       mode: "cascaded",
       provider: "cascaded",
+      profile: null,
       model: stt.model,
       voice: tts.voice,
       turnMode: prefs.conversation_turn_mode,
-      confirmDispatch: prefs.conversation_confirm_dispatch,
       isCloud: stt.isCloud || tts.isCloud,
       blockedReason,
       label: `Turn-based (${stt.label} → Agent → ${tts.label})`,
-      dataDestination:
-        stt.isCloud || tts.isCloud ? `${stt.dataDestination} / ${tts.label}` : "Local / Browser",
+      dataDestination: `Capture: ${capture} · Playback: ${playback}`,
     };
   }
 
   const descriptor = findProvider(caps?.conversation_providers, "openai-live");
-  const label = descriptor?.label ?? "OpenAI GPT-Live (WebRTC + Sideband)";
-  const dataDestination =
-    descriptor?.data_destination ?? "OpenAI Realtime WebRTC + server sideband";
-
-  if (caps && !caps.enabled) {
-    return {
-      mode: "live",
-      provider: "openai-live",
-      model: prefs.conversation_model,
-      voice: prefs.conversation_voice,
-      turnMode: prefs.conversation_turn_mode,
-      confirmDispatch: prefs.conversation_confirm_dispatch,
-      isCloud: true,
-      blockedReason: unavailableReasonText("voice_disabled", "openai"),
-      label,
-      dataDestination,
-    };
-  }
-  if (!prefs.cloud_opt_in) {
-    return {
-      mode: "live",
-      provider: "openai-live",
-      model: prefs.conversation_model,
-      voice: prefs.conversation_voice,
-      turnMode: prefs.conversation_turn_mode,
-      confirmDispatch: prefs.conversation_confirm_dispatch,
-      isCloud: true,
-      blockedReason:
-        "Enable cloud voice opt-in in Settings → Voice before starting a GPT-Live WebRTC session.",
-      label,
-      dataDestination,
-    };
-  }
-  if (descriptor && !descriptor.available) {
-    return {
-      mode: "live",
-      provider: "openai-live",
-      model: prefs.conversation_model,
-      voice: prefs.conversation_voice,
-      turnMode: prefs.conversation_turn_mode,
-      confirmDispatch: prefs.conversation_confirm_dispatch,
-      isCloud: true,
-      blockedReason: unavailableReasonText(descriptor.unavailable_reason, "openai"),
-      label,
-      dataDestination,
-    };
-  }
-  if (!descriptor) {
-    return {
-      mode: "live",
-      provider: "openai-live",
-      model: prefs.conversation_model,
-      voice: prefs.conversation_voice,
-      turnMode: prefs.conversation_turn_mode,
-      confirmDispatch: prefs.conversation_confirm_dispatch,
-      isCloud: true,
-      blockedReason: "Server does not advertise OpenAI GPT-Live conversation capabilities.",
-      label,
-      dataDestination,
-    };
-  }
-
-  const allowedModels = descriptor.models ?? [];
-  const chosenModel =
-    prefs.conversation_model &&
-    (allowedModels.length === 0 || allowedModels.includes(prefs.conversation_model))
-      ? prefs.conversation_model
-      : (descriptor.default_model ?? "gpt-live-1.1");
-  const allowedVoices = new Set((descriptor.voices ?? []).map((v) => v.id));
-  const chosenVoice =
-    prefs.conversation_voice &&
-    (allowedVoices.size === 0 || allowedVoices.has(prefs.conversation_voice))
-      ? prefs.conversation_voice
-      : (descriptor.default_voice ?? "coral");
-
+  const profile = prefs.conversation_profile;
+  const role = caps?.profiles.find((entry) => entry.id === profile)?.conversation;
+  const model = role ? role.model : prefs.conversation_model;
+  const voice = role ? role.voice : prefs.conversation_voice;
   return {
     mode: "live",
     provider: "openai-live",
-    model: chosenModel,
-    voice: chosenVoice,
+    profile: profile === "custom" ? null : profile,
+    model:
+      model && (role || descriptor?.models.includes(model))
+        ? model
+        : (descriptor?.default_model ?? null),
+    voice:
+      voice && (role || descriptor?.voices.some((entry) => entry.id === voice))
+        ? voice
+        : (descriptor?.default_voice ?? null),
     turnMode: prefs.conversation_turn_mode,
-    confirmDispatch: prefs.conversation_confirm_dispatch,
     isCloud: true,
-    blockedReason: null,
-    label,
-    dataDestination,
+    blockedReason: selectionBlockedReason(
+      "openai-live",
+      profile,
+      "conversation",
+      prefs,
+      caps,
+      descriptor,
+    ),
+    label: descriptor?.label ?? "OpenAI Realtime (WebRTC + Sideband)",
+    dataDestination: descriptor?.data_destination ?? "OpenAI Realtime WebRTC + server sideband",
   };
 }
 

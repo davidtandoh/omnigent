@@ -37,7 +37,7 @@ OPENAI_VOICE_SYNTHESIS = StaticModelFallback(
 )
 
 OPENAI_VOICE_LIVE = StaticModelFallback(
-    model_ids=("gpt-live-1.1", "gpt-realtime-2.1-mini", "gpt-realtime"),
+    model_ids=("gpt-realtime-2.1", "gpt-realtime-2.1-mini", "gpt-realtime"),
     owner="Omnigent voice conversation",
     provenance="OpenAI Realtime WebRTC full-duplex conversation models",
     discovery_gap="the model listing does not identify WebRTC realtime conversation sessions",

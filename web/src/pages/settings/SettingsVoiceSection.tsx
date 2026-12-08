@@ -49,7 +49,7 @@ import {
 } from "@/lib/voicePreferences";
 import {
   VOICE_CLOUD_OPT_IN_ENTRY,
-  VOICE_CONVERSATION_CONFIRM_ENTRY,
+  VOICE_CONVERSATION_PROFILE_ENTRY,
   VOICE_CONVERSATION_MODE_ENTRY,
   VOICE_CONVERSATION_MODEL_ENTRY,
   VOICE_CONVERSATION_TURN_MODE_ENTRY,
@@ -234,6 +234,11 @@ function VoiceSettings({ scope }: { scope: string }) {
     [conversationProviders],
   );
 
+  const liveProfiles = profiles.filter(
+    (profile) => profile.conversation?.provider === "openai-live",
+  );
+  const canCustomizeLive =
+    prefs.conversation_profile === "custom" && caps?.custom_cloud_allowed === true;
   const cloudPolicyAllows = caps?.allow_cloud === true;
   const sttUsesCloud = isCloudVoiceProvider(stt.provider);
   const ttsUsesCloud = isCloudVoiceProvider(tts.provider);
@@ -256,6 +261,9 @@ function VoiceSettings({ scope }: { scope: string }) {
   const applyProfile = useCallback(
     (profile: VoiceProfileCapability) => {
       void persistPrefs({
+        ...(profile.conversation?.provider === "openai-live" && {
+          conversation_profile: profile.id,
+        }),
         ...(profile.transcription && sttProfileSettings(profile.id, profile.transcription)),
         ...(profile.synthesis && ttsProfileSettings(profile.id, profile.synthesis)),
       });
@@ -897,10 +905,10 @@ function VoiceSettings({ scope }: { scope: string }) {
         </SettingsGroup>
       </div>
 
-      {/* Voice Conversation (Turn-based & GPT-Live) */}
+      {/* Voice Conversation (Turn-based & OpenAI Realtime) */}
       <div className="mt-6">
         <SettingsGroup
-          title="Voice Conversation (Turn-based & GPT-Live)"
+          title="Voice Conversation (Turn-based & OpenAI Realtime)"
           testId="settings-group-voice-conversation"
         >
           <SettingsItem entry={VOICE_CONVERSATION_MODE_ENTRY}>
@@ -909,19 +917,7 @@ function VoiceSettings({ scope }: { scope: string }) {
               <Select
                 value={prefs.conversation_mode}
                 onValueChange={(value) => {
-                  const nextMode = value === "live" ? "live" : "cascaded";
-                  void persistPrefs({
-                    conversation_mode: nextMode,
-                    conversation_provider: nextMode === "live" ? "openai-live" : "cascaded",
-                    conversation_model:
-                      nextMode === "live"
-                        ? (prefs.conversation_model ?? openaiLiveDescriptor?.default_model ?? null)
-                        : prefs.conversation_model,
-                    conversation_voice:
-                      nextMode === "live"
-                        ? (prefs.conversation_voice ?? openaiLiveDescriptor?.default_voice ?? null)
-                        : prefs.conversation_voice,
-                  });
+                  void persistPrefs({ conversation_mode: value === "live" ? "live" : "cascaded" });
                 }}
               >
                 <SelectTrigger
@@ -937,7 +933,7 @@ function VoiceSettings({ scope }: { scope: string }) {
                     value="live"
                     disabled={openaiLiveDescriptor ? !openaiLiveDescriptor.available : false}
                   >
-                    Live (OpenAI GPT-Live WebRTC)
+                    Live (OpenAI Realtime WebRTC)
                     {openaiLiveDescriptor && !openaiLiveDescriptor.available
                       ? " (Unavailable)"
                       : ""}
@@ -979,7 +975,40 @@ function VoiceSettings({ scope }: { scope: string }) {
             </SettingsItem>
           </div>
 
-          {openaiLiveDescriptor && openaiLiveDescriptor.models.length > 0 && (
+          {liveProfiles.length > 0 && (
+            <div className="mt-4 border-t border-border pt-4">
+              <SettingsItem entry={VOICE_CONVERSATION_PROFILE_ENTRY}>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <SettingsEntryLabel entry={VOICE_CONVERSATION_PROFILE_ENTRY} />
+                  <Select
+                    value={
+                      liveProfiles.some((profile) => profile.id === prefs.conversation_profile) ||
+                      canCustomizeLive
+                        ? prefs.conversation_profile
+                        : ""
+                    }
+                    onValueChange={(value) => void persistPrefs({ conversation_profile: value })}
+                  >
+                    <SelectTrigger
+                      {...settingsControlProps(VOICE_CONVERSATION_PROFILE_ENTRY)}
+                      className="w-60"
+                    >
+                      <SelectValue placeholder="Choose a profile" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {liveProfiles.map((profile) => (
+                        <SelectItem key={profile.id} value={profile.id}>
+                          {profile.label}
+                        </SelectItem>
+                      ))}
+                      {caps?.custom_cloud_allowed && <SelectItem value="custom">Custom</SelectItem>}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </SettingsItem>
+            </div>
+          )}
+          {canCustomizeLive && openaiLiveDescriptor && openaiLiveDescriptor.models.length > 0 && (
             <div className="mt-4 border-t border-border pt-4">
               <SettingsItem entry={VOICE_CONVERSATION_MODEL_ENTRY}>
                 <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1008,7 +1037,7 @@ function VoiceSettings({ scope }: { scope: string }) {
             </div>
           )}
 
-          {openaiLiveDescriptor && openaiLiveDescriptor.voices.length > 0 && (
+          {canCustomizeLive && openaiLiveDescriptor && openaiLiveDescriptor.voices.length > 0 && (
             <div className="mt-4 border-t border-border pt-4">
               <SettingsItem entry={VOICE_CONVERSATION_VOICE_ENTRY}>
                 <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1036,22 +1065,6 @@ function VoiceSettings({ scope }: { scope: string }) {
               </SettingsItem>
             </div>
           )}
-
-          <div className="mt-4 border-t border-border pt-4">
-            <SettingsItem entry={VOICE_CONVERSATION_CONFIRM_ENTRY}>
-              <div className="flex items-start justify-between gap-4">
-                <SettingsEntryLabel entry={VOICE_CONVERSATION_CONFIRM_ENTRY} />
-                <Switch
-                  {...settingsControlProps(VOICE_CONVERSATION_CONFIRM_ENTRY)}
-                  data-testid="voice-conversation-confirm-switch"
-                  checked={prefs.conversation_confirm_dispatch}
-                  onCheckedChange={(checked) =>
-                    void persistPrefs({ conversation_confirm_dispatch: checked })
-                  }
-                />
-              </div>
-            </SettingsItem>
-          </div>
         </SettingsGroup>
       </div>
     </div>

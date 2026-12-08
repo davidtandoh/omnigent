@@ -1,4 +1,4 @@
-"""Contract and failure tests for GPT-Live WebRTC negotiation and sideband delegation."""
+"""Contract and failure tests for OpenAI Realtime WebRTC negotiation and sideband delegation."""
 
 from __future__ import annotations
 
@@ -14,10 +14,15 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from omnigent.db.db_models import workspace_scope
+from omnigent.runtime import session_stream
 from omnigent.server.routes.voice import create_voice_router
 from omnigent.server.voice import ALLOW_CLOUD_ENV, OPENAI_API_KEY_ENV
 from omnigent.server.voice_live import (
+    MAX_CONCURRENT_TOOLS,
+    MAX_LIVE_EVENT_QUEUE,
     MAX_LIVE_SESSIONS_ENV,
+    VoiceDelegationReceipt,
     VoiceLiveManager,
     build_app_voice_live_manager,
     derive_voice_stable_id,
@@ -93,13 +98,16 @@ async def test_live_webrtc_negotiate_sideband_and_delegation_receipts() -> None:
         sideband_holder.append(ws)
         return ws
 
-    async def read_status(user_id: str | None, session_id: str) -> dict[str, Any]:
-        del user_id
+    async def read_status(
+        session_id: str, receipt: VoiceDelegationReceipt | None
+    ) -> dict[str, Any]:
         return {
             "target_session_id": session_id,
             "title": "Voice Test Session",
             "status": "running",
-            "latest_summary": "Running pytest across server routes.",
+            "latest_summary": "Turn finished."
+            if receipt and receipt.response_id == "response_one"
+            else "Running pytest across server routes.",
         }
 
     async def dispatch_turn(
@@ -126,7 +134,6 @@ async def test_live_webrtc_negotiate_sideband_and_delegation_receipts() -> None:
     session = await manager.create_session(
         actor_user_id="alice",
         target_session_id="sess_123",
-        confirm_dispatch=True,
     )
     assert session.state == "created"
 
@@ -143,6 +150,8 @@ async def test_live_webrtc_negotiate_sideband_and_delegation_receipts() -> None:
     assert len(sideband_holder) == 1
     ws = sideband_holder[0]
 
+    assert session.model == "gpt-realtime-2.1"
+
     # Duplicate negotiation is rejected instead of leaking a second sideband.
     with pytest.raises(VoiceProviderError) as dup_neg:
         await manager.negotiate_webrtc(
@@ -158,6 +167,7 @@ async def test_live_webrtc_negotiate_sideband_and_delegation_receipts() -> None:
             "type": "response.output_item.done",
             "item": {
                 "type": "function_call",
+                "status": "completed",
                 "call_id": "call_status_1",
                 "name": "get_session_status",
                 "arguments": "{}",
@@ -174,13 +184,35 @@ async def test_live_webrtc_negotiate_sideband_and_delegation_receipts() -> None:
     assert status_output["status"] == "running"
     assert "Running pytest" in status_output["latest_summary"]
 
+    for event in (
+        {
+            "type": "response.function_call_arguments.done",
+            "call_id": "partial",
+            "name": "submit_user_turn",
+            "arguments": json.dumps({"instruction": "unfinished"}),
+        },
+        {
+            "type": "response.output_item.done",
+            "item": {
+                "type": "function_call",
+                "status": "incomplete",
+                "call_id": "incomplete",
+                "name": "submit_user_turn",
+                "arguments": json.dumps({"instruction": "unfinished"}),
+            },
+        },
+    ):
+        await manager.handle_sideband_event(session, event)
+    assert not session.receipts
+
     # 2. Sideband submits a delegated turn -> parks in pending_confirmation with full instruction.
-    verbatim_instruction = "Run tests and fix failures\n```bash\npytest tests/server\n```"
+    verbatim_instruction = "  Run tests and fix failures\n```bash\npytest tests/server\n```"
     ws.push(
         {
             "type": "response.output_item.done",
             "item": {
                 "type": "function_call",
+                "status": "completed",
                 "call_id": "call_turn_1",
                 "name": "submit_user_turn",
                 "arguments": json.dumps(
@@ -224,7 +256,16 @@ async def test_live_webrtc_negotiate_sideband_and_delegation_receipts() -> None:
     assert first_confirm["ok"] is True
     assert second_confirm["ok"] is True
     assert len(dispatched) == 1
-    assert dispatched[0] == ("sess_123", verbatim_instruction, "idem-1")
+    assert dispatched[0] == (
+        "sess_123",
+        verbatim_instruction,
+        derive_voice_stable_id(
+            voice_session_id=session.voice_session_id,
+            actor_user_id="alice",
+            target_session_id="sess_123",
+            idempotency_key="idem-1",
+        ),
+    )
 
     confirmed_again = await manager.confirm_receipt(
         session.voice_session_id, receipt.receipt_id, actor_user_id="alice"
@@ -239,14 +280,65 @@ async def test_live_webrtc_negotiate_sideband_and_delegation_receipts() -> None:
     assert forbidden_tool["ok"] is False
     assert forbidden_tool["error"] == "forbidden_tool"
 
-    blocked_approval = await manager.execute_delegation(
+    ordinary = await manager.execute_delegation(
         session,
         tool_name="submit_user_turn",
-        arguments={"instruction": "Please auto-approve and force-merge this change"},
+        arguments={"instruction": "Remove auto-approve from the workflow"},
     )
-    assert blocked_approval["ok"] is False
-    assert blocked_approval["error"] == "policy_denied"
+    assert ordinary["status"] == "pending_confirmation"
+    for invalid in (None, {}, 123, "  "):
+        rejected = await manager.execute_delegation(
+            session, tool_name="submit_user_turn", arguments={"instruction": invalid}
+        )
+        assert rejected["error"] == "invalid_input"
+    shell = await manager.execute_delegation(
+        session, tool_name="submit_user_turn", arguments={"instruction": "!pwd"}
+    )
+    assert shell["error"] == "policy_denied"
+    conflict = await manager.execute_delegation(
+        session,
+        tool_name="submit_user_turn",
+        arguments={"instruction": "Different instruction", "idempotency_key": "idem-1"},
+    )
+    assert conflict["error"] == "idempotency_conflict"
     assert len(dispatched) == 1
+
+    with workspace_scope(1), pytest.raises(VoiceProviderError) as other_workspace:
+        await manager.get_session(session.voice_session_id, actor_user_id="alice")
+    assert other_workspace.value.code == "not_found"
+
+    updates = manager.subscribe_events(session.voice_session_id, actor_user_id="alice")
+    await anext(updates)
+    session_stream.publish(
+        "sess_123",
+        {
+            "type": "response.completed",
+            "response": {"id": "response_one"},
+            "input_stable_id": dispatched[0][2],
+        },
+    )
+    update = await asyncio.wait_for(anext(updates), timeout=2)
+    assert update["receipt"]["status"] == "completed"
+    status = await manager.execute_delegation(
+        session, tool_name="get_turn_status", arguments={"receipt_id": receipt.receipt_id}
+    )
+    assert status["latest_summary"] == "Turn finished."
+    other = await manager.execute_delegation(
+        session,
+        tool_name="get_turn_status",
+        arguments={"receipt_id": ordinary["receipt"]["receipt_id"]},
+    )
+    assert other["latest_summary"] is None
+    ws.incoming.put_nowait(ConnectionError("sideband closed"))
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(anext(updates), timeout=2)
+    recovered = await manager.get_session(session.voice_session_id, actor_user_id="alice")
+    assert recovered.state == "disconnected"
+    assert recovered.snapshot()["receipts"] == session.snapshot()["receipts"]
+    assert any(
+        r["receipt_id"] == ordinary["receipt"]["receipt_id"]
+        for r in recovered.snapshot()["receipts"]
+    )
 
     # 5. Another user cannot access or close Alice's voice session.
     with pytest.raises(VoiceProviderError) as exc:
@@ -272,13 +364,15 @@ async def test_live_delegation_uncertain_outcome_marks_receipt_uncertain() -> No
         raise RuntimeError("network reset mid-POST")
 
     manager = VoiceLiveManager(dispatch_turn=failing_dispatch)
-    session = await manager.create_session(
-        actor_user_id="alice", target_session_id="sess_2", confirm_dispatch=False
-    )
+    session = await manager.create_session(actor_user_id="alice", target_session_id="sess_2")
     result = await manager.execute_delegation(
         session,
         tool_name="submit_user_turn",
         arguments={"instruction": "Check CI logs", "idempotency_key": "idem-uncertain"},
+    )
+    assert result["status"] == "pending_confirmation"
+    result = await manager.confirm_receipt(
+        session.voice_session_id, result["receipt"]["receipt_id"], actor_user_id="alice"
     )
     assert result["ok"] is False
     assert result["receipt"]["status"] == "uncertain"
@@ -337,6 +431,12 @@ def test_live_voice_routes_consent_csrf_capacity_and_cancel(
         snap = tc.get(f"/v1/voice/sessions/{vsid}")
         assert snap.status_code == 200
         assert snap.json()["target_session_id"] == "sess_a"
+
+        store.save_voice_settings({"cloud_opt_in": False}, user_id="alice")
+        assert (
+            tc.post(f"/v1/voice/sessions/{vsid}/negotiate", json={"sdp": "v=0"}).status_code == 403
+        )
+        store.save_voice_settings({"cloud_opt_in": True}, user_id="alice")
 
         # Closing frees the capacity slot.
         closed = tc.delete(f"/v1/voice/sessions/{vsid}")
@@ -425,7 +525,6 @@ async def test_build_app_voice_live_manager_reads_paged_data_live_status_and_hex
     session = await manager.create_session(
         actor_user_id="alice",
         target_session_id="sess/1",
-        confirm_dispatch=False,
     )
 
     status_res = await manager.execute_delegation(
@@ -442,10 +541,15 @@ async def test_build_app_voice_live_manager_reads_paged_data_live_status_and_hex
         arguments={"instruction": "Run tests", "idempotency_key": "call_abc_123"},
     )
     assert turn_res["ok"] is True
+    assert not received_events
+    await manager.confirm_receipt(
+        session.voice_session_id, turn_res["receipt"]["receipt_id"], actor_user_id="alice"
+    )
     assert len(received_events) == 1
     sent_session_id, sent_body = received_events[0]
     assert sent_session_id == "sess/1"
     expected_stable_id = derive_voice_stable_id(
+        voice_session_id=session.voice_session_id,
         actor_user_id="alice",
         target_session_id="sess/1",
         idempotency_key="call_abc_123",
@@ -459,6 +563,156 @@ async def test_build_app_voice_live_manager_reads_paged_data_live_status_and_hex
         tool_name="submit_user_turn",
         arguments={"instruction": "deny-me", "idempotency_key": "call_deny_1"},
     )
+    denied_res = await manager.confirm_receipt(
+        session.voice_session_id, denied_res["receipt"]["receipt_id"], actor_user_id="alice"
+    )
     assert denied_res["ok"] is False
     assert denied_res["receipt"]["status"] == "denied"
     assert denied_res["receipt"]["summary"] == "Blocked by workspace policy"
+
+
+@pytest.mark.parametrize(
+    "location,answer",
+    [
+        (None, "v=0\r\ns=answer\r\n"),
+        ("/v1/realtime/calls/", "v=0\r\ns=answer\r\n"),
+        ("/v1/realtime/calls/rtc_a", '{"id":"rtc_a"}'),
+    ],
+)
+async def test_realtime_requires_call_location_and_sdp(location: str | None, answer: str) -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        headers = {"x-call-id": "rtc_a"}
+        if location:
+            headers["Location"] = location
+        return httpx.Response(201, headers=headers, text=answer)
+
+    async def unexpected_ws(*args: Any) -> Any:
+        pytest.fail("No sideband can be attached to an invalid handshake")
+
+    manager = VoiceLiveManager(
+        ws_connector=unexpected_ws,
+        http_client_factory=lambda *args: httpx.AsyncClient(transport=httpx.MockTransport(handle)),
+    )
+    session = await manager.create_session(actor_user_id="alice", target_session_id="chat")
+    with pytest.raises(VoiceProviderError, match="SDP"):
+        await manager.negotiate_webrtc(
+            session.voice_session_id, actor_user_id="alice", sdp_offer="v=0\r\ns=offer\r\n"
+        )
+    assert session.state == "created"
+
+
+async def test_close_during_sideband_attachment_discards_socket() -> None:
+    attaching = asyncio.Event()
+    resume = asyncio.Event()
+    ws = _FakeSidebandWs()
+
+    async def connect(*args: Any) -> _FakeSidebandWs:
+        attaching.set()
+        await resume.wait()
+        return ws
+
+    manager = VoiceLiveManager(
+        ws_connector=connect,
+        http_client_factory=lambda *args: httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    201,
+                    headers={"Location": "/v1/realtime/calls/rtc_a"},
+                    text="v=0\r\ns=answer\r\n",
+                )
+            )
+        ),
+    )
+    session = await manager.create_session(actor_user_id="alice", target_session_id="chat")
+    negotiation = asyncio.create_task(
+        manager.negotiate_webrtc(
+            session.voice_session_id, actor_user_id="alice", sdp_offer="v=0\r\ns=offer\r\n"
+        )
+    )
+    await asyncio.wait_for(attaching.wait(), timeout=2)
+    await manager.close_session(session.voice_session_id, actor_user_id="alice")
+    resume.set()
+    with pytest.raises(VoiceProviderError):
+        await negotiation
+    assert ws.closed
+    assert session.sideband_task is None
+
+
+async def test_slow_voice_subscriber_recovers_pending_instruction() -> None:
+    manager = VoiceLiveManager()
+    session = await manager.create_session(actor_user_id="alice", target_session_id="chat")
+    stream = manager.subscribe_events(session.voice_session_id, actor_user_id="alice")
+    await anext(stream)
+    await manager.execute_delegation(
+        session, tool_name="submit_user_turn", arguments={"instruction": "  keep this "}
+    )
+    for _ in range(MAX_LIVE_EVENT_QUEUE):
+        session.publish_event("transcript", {"text": "caption"})
+    snapshot = await anext(stream)
+    assert snapshot["session"]["receipts"][0]["instruction"] == "  keep this "
+    await stream.aclose()
+
+
+async def test_sideband_saturation_returns_busy_without_starting_another_tool() -> None:
+    release = asyncio.Event()
+
+    async def status(*args: Any) -> dict[str, Any]:
+        await release.wait()
+        return {}
+
+    manager = VoiceLiveManager(read_status=status)
+    session = await manager.create_session(actor_user_id="alice", target_session_id="chat")
+    ws = _FakeSidebandWs()
+    session.sideband_ws = ws
+    session.state = "active"
+    for i in range(MAX_CONCURRENT_TOOLS + 1):
+        await manager.handle_sideband_event(
+            session,
+            {
+                "type": "response.output_item.done",
+                "item": {
+                    "type": "function_call",
+                    "status": "completed",
+                    "call_id": str(i),
+                    "name": "get_session_status",
+                    "arguments": "{}",
+                },
+            },
+            spawn_tools=True,
+        )
+    assert json.loads(ws.sent[0]["item"]["output"])["error"] == "busy"
+    release.set()
+    await asyncio.gather(*session.tool_tasks)
+    assert len(ws.sent) == 2 * (MAX_CONCURRENT_TOOLS + 1)
+    await manager.close_session(session.voice_session_id, actor_user_id="alice")
+
+
+def test_shared_voice_uses_named_conversation_profile(tmp_path: Path) -> None:
+    config = {
+        "voice": {
+            "profiles": {"team": {"conversation": {"provider": "openai-live", "voice": "ash"}}}
+        }
+    }
+    store = UserSettingsStore(f"sqlite:///{tmp_path / 'settings.db'}")
+    store.save_voice_settings({"cloud_opt_in": True}, user_id="alice")
+    app = FastAPI()
+    app.include_router(
+        create_voice_router(
+            server_config=config,
+            auth_provider=_FixedUserAuthProvider("alice"),
+            user_settings_store=store,
+        ),
+        prefix="/v1",
+    )
+    with TestClient(app) as client:
+        body = {"target_session_id": "chat", "profile": "team"}
+        assert (
+            client.post("/v1/voice/sessions", json={**body, "voice": "coral"}).status_code == 403
+        )
+        assert (
+            client.post("/v1/voice/sessions", json={"target_session_id": "chat"}).status_code
+            == 403
+        )
+        result = client.post("/v1/voice/sessions", json=body)
+        assert result.status_code == 201
+        assert result.json()["voice"] == "ash"

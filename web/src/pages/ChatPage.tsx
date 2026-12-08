@@ -1005,7 +1005,7 @@ export function ChatPage() {
   const sendReconnectsArca = isUnreachable && liveness.kind === "host_offline" && reconnectsArca;
 
   const onSend = useCallback(
-    (text: string, files?: File[], replyDraft?: StoredReplyDraft) => {
+    (text: string, files?: File[], replyDraft?: StoredReplyDraft, stableId?: string) => {
       if (!agentId) return;
       // No server session yet (still creating) — nothing to POST to.
       if (isTempConvId(urlConvId)) return;
@@ -1015,6 +1015,7 @@ export function ChatPage() {
       // into a session the user may switch to first; carry any attachments
       // so the replay sends the same payload.
       if (urlConvId && runnerOnline === false && routesToResumePicker) {
+        if (stableId) return;
         setPendingResumePrompt({ sessionId: urlConvId, text, files: files ?? [], replyDraft });
         setResumeDirDialogOpen(true);
         return;
@@ -1026,7 +1027,8 @@ export function ChatPage() {
         if (sendReconnectsArca) {
           useChatStore
             .getState()
-            .enqueueMessage(text, files, replyDraft, urlConvId, { waitingForHost: true });
+            .enqueueMessage(text, files, replyDraft, urlConvId, { waitingForHost: true, stableId });
+          return stableId;
         }
         return;
       }
@@ -1052,11 +1054,13 @@ export function ChatPage() {
           holdsInitialDraft(chat),
         )
       ) {
-        chat.enqueueMessage(text, files, replyDraft);
-        return;
+        chat.enqueueMessage(text, files, replyDraft, undefined, { stableId });
+        return stableId;
       }
       void useChatStore.getState().send(text, agentId, files, {
         replyDraft,
+        stableId,
+        pinnedConversationId: stableId ? (urlConvId ?? undefined) : undefined,
         onConversationCreated: (newId) => {
           // Eager URL update: the moment the server tells us this
           // conversation's id, promote `/` → `/c/:newId`. Replace (not
@@ -1065,6 +1069,7 @@ export function ChatPage() {
           navigate(`/c/${newId}`, { replace: true });
         },
       });
+      return stableId;
     },
     [
       agentId,
@@ -1394,7 +1399,12 @@ interface MainAgentSurfaceProps {
   liveness: SessionLiveness;
   agentsError: unknown;
   disabled: boolean;
-  onSend: (text: string, files?: File[], replyDraft?: StoredReplyDraft) => void;
+  onSend: (
+    text: string,
+    files?: File[],
+    replyDraft?: StoredReplyDraft,
+    stableId?: string,
+  ) => string | void;
   /**
    * Invoke a skill via the `slash_command` event path. Gated off inside
    * `MainAgentSurface` for terminal-first (native) sessions, where `/skill`
@@ -1730,7 +1740,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   const handleSend = useCallback(
     (...args: Parameters<MainAgentSurfaceProps["onSend"]>) => {
       setSendScrollNonce((n) => n + 1);
-      onSend(...args);
+      return onSend(...args);
     },
     [onSend],
   );
@@ -2042,7 +2052,12 @@ interface ComposerProps {
   /** Local stream OR cross-client `session.status: running`. */
   isWorking: boolean;
   disabled: boolean;
-  onSend: (text: string, files?: File[], replyDraft?: StoredReplyDraft) => void;
+  onSend: (
+    text: string,
+    files?: File[],
+    replyDraft?: StoredReplyDraft,
+    stableId?: string,
+  ) => string | void;
   /**
    * Send a recognised skill as a `slash_command` event (the REPL's wire
    * shape) instead of plaintext. When present and the typed command names
@@ -2827,7 +2842,7 @@ function ComposerImpl(
   const micRef = useRef<ComposerMicButtonHandle>(null);
   // While dictation listens, Esc cancels the take instead of interrupting the turn.
   const [dictating, setDictating] = useState(false);
-  // Session-scoped voice conversation dock (Turn-based cascaded / GPT-Live).
+  // Session-scoped voice conversation dock (Turn-based cascaded / OpenAI Realtime).
   const [voiceConversationOpen, setVoiceConversationOpen] = useState(false);
   useEffect(() => setVoiceConversationOpen(false), [conversationId]);
   // On mobile, programmatic focus immediately summons the software keyboard.
@@ -4536,8 +4551,25 @@ function ComposerImpl(
             sessionId={composerSession.id}
             sessionLabel={composerSession.title || composerSession.id}
             isAgentRunning={isWorking}
-            onSendTurn={(text) => {
-              onSend(text);
+            sendDisabled={
+              disabled ||
+              isReadOnly ||
+              sendDisabledReason !== null ||
+              hasPendingElicitation ||
+              composerLockedByBtw
+            }
+            onSendTurn={(text, targetId, stableId) => {
+              const state = useChatStore.getState();
+              if (
+                state.conversationId !== targetId ||
+                disabled ||
+                isReadOnly ||
+                composerLockedByBtw ||
+                sendDisabledReason !== null ||
+                hasPendingOwnElicitation(state.blocks, targetId)
+              )
+                return;
+              return onSend(text, undefined, undefined, stableId);
             }}
             onInterruptAgent={isWorking ? onStop : undefined}
             onClose={() => setVoiceConversationOpen(false)}
@@ -4973,7 +5005,7 @@ function ComposerImpl(
                     <TooltipContent>
                       {voiceConversationOpen
                         ? "Hide voice conversation"
-                        : "Voice conversation (Turn-based or GPT-Live)"}
+                        : "Voice conversation (Turn-based or OpenAI Realtime)"}
                     </TooltipContent>
                   </Tooltip>
                 </TooltipProvider>
