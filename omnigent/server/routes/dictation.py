@@ -5,15 +5,13 @@ composer mic button (``designs/server-dictation.md``):
 
 - ``WS /v1/dictation/stream`` — one connection per dictation take.
 
-Availability is advertised as ``dictation_available`` on ``GET /v1/info``
-(the web UI's boot-time capability probe); there is no separate probe
-endpoint.
-
 Wire protocol on the WebSocket
 ------------------------------
 
 - **Client → server, binary frames**: raw 16 kHz mono s16le PCM. The
   browser worklet downsamples from the capture rate before sending.
+- **Selection**: the main server accepts optional ``profile`` and ``provider``
+  query parameters. Omit both to request the configured default engine.
 - **Client → server, text frames**: JSON control messages.
   ``{"type": "stop"}`` asks the server to flush trailing audio and
   finish the take. Unknown shapes are ignored so future control
@@ -23,9 +21,8 @@ Wire protocol on the WebSocket
       the client may start streaming audio.
     - ``{"type": "partial", "text": ...}`` — revisable in-progress
       utterance, throttled server-side.
-    - ``{"type": "final", "text": ...}`` — an utterance completed by
-      endpoint detection (a pause). The client appends it and clears
-      its partial region.
+    - ``{"type": "final", "text": ...}`` — a committed transcript
+      segment. The client appends it and clears its partial region.
     - ``{"type": "stopped", "text": ...}`` — reply to ``stop``: the
       flushed tail utterance (possibly empty). The server closes the
       socket after sending it.
@@ -34,12 +31,10 @@ Wire protocol on the WebSocket
 Auth
 ----
 
-Dictation is not session-scoped — the new-chat composer dictates before
-any session exists — so the check is identity-level only, matching
-``GET /v1/harnesses``: when an auth provider is configured the caller
-must be authenticated (the WebSocket handshake carries identity via the
-ingress/dev proxy exactly like the terminal-attach socket); in
-single-user/dev mode the route is open.
+The new-chat composer can dictate before a session exists. When an auth
+provider is configured, the caller must authenticate at the WebSocket
+handshake. In single-user/dev mode the handshake can be open. Cloud takes
+also require the caller's saved consent and a server-authorized provider or profile.
 
 Capacity
 --------

@@ -1,14 +1,4 @@
-"""Voice capabilities, streaming Read-Aloud (TTS), and user voice settings routes.
-
-Routes mounted under ``/v1``:
-
-- ``GET /v1/voice/capabilities`` — sanitized provider/profile descriptors (no secrets).
-- ``POST /v1/voice/tts`` — streaming read-aloud synthesis for completed assistant
-  text; never dispatches a model turn or mutates session state.
-- ``GET /v1/settings/voice`` / ``PUT /v1/settings/voice`` — per-user non-secret
-  voice preferences (profile, STT/TTS provider, model, voice, language, keyterms,
-  speed, and explicit cloud opt-in).
-"""
+"""Voice capabilities, server credentials, per-user settings and read-aloud routes."""
 
 from __future__ import annotations
 

@@ -634,7 +634,8 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
             return
 
         if etype == "conversation.item.input_audio_transcription.failed":
-            err_obj = event.get("error") if isinstance(event.get("error"), dict) else {}
+            error = event.get("error")
+            err_obj = error if isinstance(error, dict) else {}
             code, msg = classify_provider_error(
                 provider=PROVIDER_OPENAI,
                 vendor_code=str(err_obj.get("code", "")),
@@ -644,7 +645,8 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
             return
 
         if etype == "error":
-            err_obj = event.get("error") if isinstance(event.get("error"), dict) else {}
+            error = event.get("error")
+            err_obj = error if isinstance(error, dict) else {}
             vendor_code = str(err_obj.get("code", ""))
             if (
                 self._stopping

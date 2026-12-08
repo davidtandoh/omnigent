@@ -5,8 +5,7 @@
 // owns the microphone stream, an AudioWorklet that downsamples the capture
 // rate to 16 kHz mono s16le, and the WebSocket that streams those frames to
 // the server and receives transcript events back. The wire protocol is
-// documented in omnigent/server/routes/dictation.py; availability is gated
-// by the `dictation_available` capability from GET /v1/info.
+// documented in omnigent/server/routes/dictation.py.
 //
 // The WebSocket URL rides the host seam (`resolveWebSocketUrl`) exactly like
 // the terminal-attach and session-updates sockets, so embed hosts and the

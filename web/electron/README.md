@@ -88,10 +88,8 @@ adds native niceties:
   > Electron's bundled Chromium does **not** ship. Configure server dictation
   > using the [server dictation design](../../designs/server-dictation.md),
   > which owns transport selection, model setup, and fallback behavior.
-  > Without server dictation, macOS builds hand the mic to macOS Dictation
-  > (the Edit > Start Dictation… action, via `omnigent:start-system-dictation`),
-  > which types into the focused message box. Windows and Linux builds offer no
-  > mic button at all.
+  > The macOS fallback invokes Edit > Start Dictation… via
+  > `omnigent:start-system-dictation` with the message box focused.
 
 ## How it works (zero UI duplication)
 

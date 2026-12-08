@@ -287,11 +287,8 @@ export interface ServerInfo {
    */
   installable_harnesses: string[];
   /**
-   * True when the server can transcribe dictation audio
-   * (``WS /v1/dictation/stream``; the ``dictation`` extra plus models
-   * are installed). Gates the composer mic button's server
-   * speech-to-text fallback where the browser Web Speech API has no
-   * backend (Electron, Firefox/Chromium).
+   * Whether automatic dictation can use the server's default engine.
+   * Explicit provider selections use the voice capabilities.
    */
   dictation_available: boolean;
   /**

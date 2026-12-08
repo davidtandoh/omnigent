@@ -318,19 +318,20 @@ function VoiceSettings({ scope }: { scope: string }) {
           {Array.from(
             new Set([...sttProviders, ...ttsProviders].map((provider) => provider.id)),
           ).map((pid) => {
-            const stt = findProvider(sttProviders, pid);
-            const tts = findProvider(ttsProviders, pid);
-            const item = tts?.available && !stt?.available ? tts : (stt ?? tts);
+            const dictation = findProvider(sttProviders, pid);
+            const synthesis = findProvider(ttsProviders, pid);
+            const item =
+              synthesis?.available && !dictation?.available ? synthesis : (dictation ?? synthesis);
             if (!item) return null;
             const ready = item.available;
             const roles: string[] = [];
-            if (stt)
+            if (dictation)
               roles.push(
-                `Dictation · ${stt.data_destination}${ready && !stt.available ? " (Unavailable)" : ""}`,
+                `Dictation · ${dictation.data_destination}${ready && !dictation.available ? " (Unavailable)" : ""}`,
               );
-            if (tts)
+            if (synthesis)
               roles.push(
-                `Read aloud · ${tts.data_destination}${ready && !tts.available ? " (Unavailable)" : ""}`,
+                `Read aloud · ${synthesis.data_destination}${ready && !synthesis.available ? " (Unavailable)" : ""}`,
               );
             return (
               <div

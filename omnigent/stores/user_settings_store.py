@@ -200,13 +200,14 @@ class UserSettingsStore:
 
 
 def _decode_voice_settings(raw: bytes | None, config: VoiceServerConfig | None) -> dict[str, Any]:
-    if raw is not None:
-        try:
-            parsed = json.loads(decode(raw, max_decoded_bytes=_MAX_VOICE_SETTINGS_BYTES))
+    try:
+        decoded = decode(raw, max_decoded_bytes=_MAX_VOICE_SETTINGS_BYTES)
+        if decoded is not None:
+            parsed = json.loads(decoded)
             if isinstance(parsed, dict) and parsed:
                 return normalize_voice_settings(parsed)
-        except (ValueError, zstandard.ZstdError):
-            _logger.warning("stored voice settings are unreadable")
+    except (ValueError, zstandard.ZstdError):
+        _logger.warning("stored voice settings are unreadable")
     return default_voice_settings(config)
 
 

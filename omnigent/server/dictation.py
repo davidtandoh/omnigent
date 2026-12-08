@@ -1,16 +1,14 @@
-"""Local streaming speech-to-text engine for composer dictation.
+"""Streaming speech-to-text engines for composer dictation.
 
 Backs the ``WS /v1/dictation/stream`` route
-(:mod:`omnigent.server.routes.dictation`) with an on-server recognizer
-so dictation works where the browser Web Speech API does not (Electron,
-Firefox/Chromium, self-hosted deployments) and audio never leaves the
-operator's infrastructure. See ``designs/server-dictation.md``.
+(:mod:`omnigent.server.routes.dictation`). For automatic routing and local
+engine setup, see ``designs/server-dictation.md``. For cloud adapters, see
+``designs/provider-neutral-voice.md``.
 
 Engine selection
 ----------------
 
-Engines are looked up by name in a small registry
-(:func:`register_engine`), selected via ``OMNIGENT_DICTATION_ENGINE``:
+The registry resolves the default synchronous engine via ``OMNIGENT_DICTATION_ENGINE``:
 
 - unset (default) — the sherpa-onnx engine. Requires the ``dictation``
   extra (``pip install omnigent[dictation]``) and a streaming transducer
@@ -25,7 +23,7 @@ Engines are looked up by name in a small registry
 - ``fake`` — a deterministic scripted engine used by tests and the
   Playwright e2e suite; no native dependency, no models, no microphone.
 
-Adding an engine (e.g. Whisper) is one :func:`register_engine` call with
+Adding a synchronous engine is one :func:`register_engine` call with
 a factory and an availability probe — no edits to :func:`get_engine` or
 :func:`engine_availability`. Third-party engines register themselves on
 import.
@@ -223,12 +221,9 @@ def register_engine(
     *,
     available: AvailabilityProbe | None = None,
 ) -> None:
-    """Register a dictation engine under *name*.
+    """Register a synchronous dictation engine under *name*.
 
-    Selected via ``OMNIGENT_DICTATION_ENGINE=<name>``. This is the whole
-    swap-in surface: a new engine (Whisper, Parakeet, …) is one call with
-    a factory and an optional availability probe — no edits to
-    :func:`get_engine` or :func:`engine_availability`.
+    Select the default engine with ``OMNIGENT_DICTATION_ENGINE=<name>``.
 
     :param name: Selector value, e.g. ``"whisper"``.
     :param factory: Builds the engine on first use (weights load here —

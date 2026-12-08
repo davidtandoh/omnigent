@@ -16,10 +16,9 @@ Two backends, picked transparently:
   :data:`_KEYRING_SERVICE`.
 - **A ``0600`` JSON file** at ``<config_home>/secrets.json`` (a flat
   ``{name: secret}`` mapping). Used when the user forces it via
-  ``OMNIGENT_DISABLE_KEYRING`` or a keyring call raises
-  :class:`keyring.errors.KeyringError` (e.g. a headless box with no
-  unlocked keyring backend). The file is created with — and re-chmod'd
-  to — mode ``0600`` so other users on a shared host cannot read it.
+  ``OMNIGENT_DISABLE_KEYRING`` or the operation permits file fallback.
+  Updates replace the file atomically with
+  mode ``0600`` so other users on a shared host cannot read it.
 
 ``keyring`` is a dependency, but it has no usable backend on every host
 (headless Linux without a Secret Service, locked keyrings, CI); the file
@@ -81,10 +80,7 @@ def _use_keyring() -> bool:
     """Return whether the OS-keychain backend should be used.
 
     The keychain backend is used unless the user forces the file backend
-    via :data:`_DISABLE_KEYRING_ENV`. A failure *inside* a keyring call (a
-    :class:`keyring.errors.KeyringError`, e.g. a locked or headless
-    backend) is handled at the call site by falling back to the file
-    backend, not here.
+    via :data:`_DISABLE_KEYRING_ENV`. Each operation handles keyring failures.
 
     :returns: ``True`` unless ``OMNIGENT_DISABLE_KEYRING`` is truthy.
     """
@@ -95,10 +91,7 @@ def active_backend() -> str:
     """Return the secret backend currently in effect, for diagnostics.
 
     Used by the readout / setup command to tell the user where their
-    secrets are stored. This reflects the *configured* preference (keyring
-    when importable and not disabled), not whether a specific keyring call
-    would succeed — a transient keyring failure falls back to the file
-    backend at the call site.
+    secrets are stored. The result reflects the configured backend preference.
 
     :returns: :data:`KEYRING_BACKEND` (``"keyring"``) or
         :data:`FILE_BACKEND` (``"file"``).
@@ -164,13 +157,13 @@ def _update_file_secret(name: str, value: str | None) -> None:
 def store_secret(name: str, value: str, *, require_keyring_confirmation: bool = False) -> None:
     """Store *value* under *name*, using the active backend.
 
-    Tries the OS keychain when enabled; on a :class:`keyring.errors.KeyringError`
-    (e.g. a locked or absent keyring) it transparently falls back to the
-    ``0600`` JSON file so the secret is never lost to a keyring hiccup.
+    By default, a keyring failure falls back to the ``0600`` JSON file.
 
     :param name: The stable secret name, matching the ``<name>`` in a
         ``keychain:<name>`` reference, e.g. ``"anthropic"``.
     :param value: The secret value to store, e.g. ``"sk-ant-..."``.
+    :param require_keyring_confirmation: Fail if an enabled keyring backend
+        rejects the write. A disabled or absent backend uses the file.
     """
     if _use_keyring():
         try:
@@ -197,6 +190,8 @@ def load_secret(name: str, *, include_file_if_missing: bool = False) -> str | No
     the keyring access failure instead of treating the secret as absent.
 
     :param name: The stable secret name, e.g. ``"anthropic"``.
+    :param include_file_if_missing: Also check the file when a successful
+        keyring lookup finds no entry.
     :returns: The stored secret value, e.g. ``"sk-ant-..."``, or ``None``
         when the selected backend is accessible but has no secret under *name*.
     :raises OmnigentError: If the keyring is inaccessible and no file secret exists.
@@ -225,7 +220,7 @@ def load_secret(name: str, *, include_file_if_missing: bool = False) -> str | No
 
 
 def delete_secret(name: str, *, require_keyring_confirmation: bool = False) -> None:
-    """Remove the secret from the keyring and file backends."""
+    """Delete from the active backend. Confirmed deletion also clears the file copy."""
     if _use_keyring():
         try:
             try:

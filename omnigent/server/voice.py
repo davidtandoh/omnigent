@@ -576,9 +576,8 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
         cloud_env is None or _enabled(cloud_env)
     )
 
-    providers_cfg = (
-        voice_cfg.get("providers") if isinstance(voice_cfg.get("providers"), Mapping) else {}
-    )
+    raw_providers = voice_cfg.get("providers")
+    providers_cfg = raw_providers if isinstance(raw_providers, Mapping) else {}
 
     openai_cfg = _parse_cloud_provider(
         PROVIDER_OPENAI,

@@ -4090,10 +4090,7 @@ def create_app(
         installable_harnesses = (
             sorted(ui_installable_harnesses()) if current_harness_install_enabled else []
         )
-        # dictation_available gates the composer mic button's server
-        # speech-to-text fallback (designs/server-dictation.md). Checks
-        # config presence only (extra installed + models on disk) — no
-        # model is loaded here.
+        # Probe the default engine without loading its model during client startup.
         from omnigent.server.dictation import engine_availability
 
         dictation_available, _ = engine_availability()

@@ -289,12 +289,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   stop is still pending, the composer waits for the last words and sends once.
   Sending any other way also ends the take. Cmd/Ctrl+Enter also sends a live
   take; Shift+Enter and Alt/Option+Enter insert newlines. Voice sends do not
-  invoke Interrupt. A send still requires the composer's normal prerequisites,
-  such as a selected host and agent. The button is absent when neither the
-  browser nor the server can transcribe; the desktop app's browser engine
-  cannot, so there the button uses the connected server's dictation. Without
-  it, the button starts macOS Dictation in the message box on a Mac, which
-  then uses its own Dictation controls, and is absent elsewhere.
+  invoke Interrupt. If the server cannot finalize the take, the draft stays
+  unsent. A send still requires the composer's normal prerequisites, such as
+  a selected host and agent. For provider selection and desktop fallback, see
+  [microphone routing](../designs/server-dictation.md#mic-button--composermicbuttontsx).
 - `send-shortcut`: Enter or Mod+Enter, chosen in settings; only one gesture sends.
   Shift+Enter and Alt/Option+Enter insert a newline in both composers. The
   Inbox reply box follows the same shortcut.
@@ -429,11 +427,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   a Retry link.
 - Click the microphone button, or press ⌘/Ctrl+Alt+V, to dictate into the
   message box. See `dictation` above for the send, keep, and discard controls.
-  In the desktop app the button uses the connected server's dictation; without
-  it, a Mac opens macOS Dictation in the message box (stop it with the macOS
-  Dictation controls), and other platforms show no button. A side chat's
-  composer ("Ask a side question...") shows the same button under the same
-  rule; the shortcut belongs to the main composer.
+  The side-chat composer ("Ask a side question...") uses the same button.
+  The shortcut belongs to the main composer. When macOS Dictation starts,
+  stop it using the system's own controls.
 - Type `@` mid-sentence and pick a session, a subagent of this session, or (in a
   native coding-agent session) a file or folder; the pick becomes a pill in the
   sentence. Send it, then click the session pill in the sent message to open
@@ -570,8 +566,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   to select it; for Databricks, first enter the workspace URL and choose
   **Connect workspace**. Bearer-token services require **Manage MCP accounts**
   before selection. Use **Reconnect** if a selected service loses its connection.
-- Dictate with the microphone button or ⌘/Ctrl+Alt+V before the first send,
-  under the same desktop rule as above.
+- Dictate with the microphone button or ⌘/Ctrl+Alt+V before the first send.
 - Open the agent picker's custom agents, then Create custom agent → Import
   bundle: pick a `.tar.gz` agent bundle. It installs, closes the dialog, and
   selects the agent, which stays listed after a reload. A rejected bundle (for
@@ -1215,7 +1210,6 @@ Other connection providers alone do not enable the managed MCP picker.
   [server dictation design](../designs/server-dictation.md#mic-button--composermicbuttontsx).
   Audio comes from the client device; choosing a remote host does not change
   the microphone. Denying microphone permission must not start a fallback
-  recording. The desktop app uses the server, falls back to macOS Dictation on
-  a Mac, and hides the button elsewhere. A verification instance without a
+  recording. With automatic dictation, a verification instance without a
   transcription engine depends on browser support; a missing microphone there
   does not prove that dictation is unavailable on a configured server.
