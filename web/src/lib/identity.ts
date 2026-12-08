@@ -603,14 +603,15 @@ async function _isWrongReplica(res: Response): Promise<boolean> {
 export async function authenticatedFetch(
   input: RequestInfo | URL,
   init?: RequestInit,
+  pinnedRoutingKey?: string | null,
 ): Promise<Response> {
   const headers = new Headers(init?.headers);
   if (currentUserId && currentUserId !== RESERVED_USER_LOCAL && !headers.has("X-Forwarded-Email")) {
     headers.set("X-Forwarded-Email", currentUserId);
   }
-  // Route host-scoped requests with that host's key; other requests may use
-  // the modal host for cache affinity. An explicit caller header wins.
-  // OSS ingress deployments opt in to this routing.
+  // A pinned key overrides the caller's header. Passing null skips automatic
+  // key selection so follow-up requests can stay on the keyless replica.
+  // With neither a pin nor a header, opted-in deployments derive a routing key.
   const url = typeof input === "string" ? input : input.toString();
   // Resolve this session's host BEFORE deriving the slice key below, so a fresh
   // session sub-path request keys to the right replica on the first attempt
@@ -627,11 +628,12 @@ export async function authenticatedFetch(
   // (demoted). Lets the retry logic below demote/un-demote the right host.
   let derivedHostId: string | null = null;
   // Sent without a key because its host's tunnels connected without one.
-  let unkeyed = false;
+  let unkeyed = pinnedRoutingKey === null;
   // Names no host (lists, probes, discovery writes). It is keyed by the modal
   // host, and a wrong_replica reply to it is returned as-is.
   let hostless = false;
-  const callerKeyed = headers.has(SLICE_KEY_HEADER);
+  if (pinnedRoutingKey) headers.set(SLICE_KEY_HEADER, pinnedRoutingKey);
+  const callerKeyed = headers.has(SLICE_KEY_HEADER) || unkeyed;
   if (!callerKeyed && isHostRoutingEnabled()) {
     const scope = hostScopeForUrl(url);
     if (isManagedLaunchRequest(url, init?.body)) {

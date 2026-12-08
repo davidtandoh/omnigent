@@ -1,6 +1,6 @@
 /**
- * Client-side voice preferences, server sync, provider resolution, and speech-safe
- * text sanitization for Dictation (STT) and Read Aloud (TTS).
+ * Client-side preferences and provider selection for dictation, read-aloud and conversation.
+ * Read-aloud filters reply text before synthesis.
  *
  * Non-secret settings only: API keys remain strictly on the server and are never
  * stored in localStorage or serialized to clients. Default posture preserves local
@@ -24,6 +24,9 @@ import {
 } from "./host";
 import { apiErrorFromResponse } from "./sessionsApi";
 
+export type VoiceConversationMode = "cascaded" | "live";
+export type VoiceConversationTurnMode = "manual" | "silence";
+
 export interface VoicePreferences {
   stt_profile: string;
   tts_profile: string;
@@ -35,6 +38,11 @@ export interface VoicePreferences {
   tts_model: string | null;
   tts_voice: string | null;
   tts_speed: number;
+  conversation_mode: VoiceConversationMode;
+  conversation_profile: string;
+  conversation_model: string | null;
+  conversation_voice: string | null;
+  conversation_turn_mode: VoiceConversationTurnMode;
   cloud_opt_in: boolean;
 }
 
@@ -49,6 +57,11 @@ export const DEFAULT_VOICE_PREFERENCES: VoicePreferences = {
   tts_model: null,
   tts_voice: null,
   tts_speed: 1.0,
+  conversation_mode: "cascaded",
+  conversation_profile: "custom",
+  conversation_model: null,
+  conversation_voice: null,
+  conversation_turn_mode: "manual",
   cloud_opt_in: false,
 };
 
@@ -62,7 +75,7 @@ const VALID_STT_PROVIDERS = new Set([
   "fake",
 ]);
 const VALID_TTS_PROVIDERS = new Set(["browser", "openai", "elevenlabs"]);
-const CLOUD_PROVIDERS = new Set(["openai", "elevenlabs"]);
+const CLOUD_PROVIDERS = new Set(["openai", "openai-live", "elevenlabs"]);
 
 export function isCloudVoiceProvider(providerId: string): boolean {
   return CLOUD_PROVIDERS.has(providerId.toLowerCase());
@@ -105,6 +118,22 @@ export function normalizeVoicePreferences(raw: unknown): VoicePreferences {
   const tts_speed = Number.isFinite(rawSpeed)
     ? Math.round(Math.max(0.5, Math.min(2.0, rawSpeed)) * 100) / 100
     : 1.0;
+  const conversation_mode: VoiceConversationMode =
+    obj.conversation_mode === "live" ? "live" : "cascaded";
+  const conversation_profile =
+    typeof obj.conversation_profile === "string" && obj.conversation_profile.trim()
+      ? obj.conversation_profile.trim()
+      : "custom";
+  const conversation_model =
+    typeof obj.conversation_model === "string" && obj.conversation_model.trim()
+      ? obj.conversation_model.trim()
+      : null;
+  const conversation_voice =
+    typeof obj.conversation_voice === "string" && obj.conversation_voice.trim()
+      ? obj.conversation_voice.trim()
+      : null;
+  const conversation_turn_mode: VoiceConversationTurnMode =
+    obj.conversation_turn_mode === "silence" ? "silence" : "manual";
   const cloud_opt_in = obj.cloud_opt_in === true;
 
   return {
@@ -124,6 +153,11 @@ export function normalizeVoicePreferences(raw: unknown): VoicePreferences {
     tts_model,
     tts_voice,
     tts_speed,
+    conversation_mode,
+    conversation_profile,
+    conversation_model,
+    conversation_voice,
+    conversation_turn_mode,
     cloud_opt_in,
   };
 }
@@ -442,7 +476,7 @@ export function unavailableReasonText(reason: string | null, providerId: string)
 function selectionBlockedReason(
   provider: string,
   profile: string,
-  role: "transcription" | "synthesis",
+  role: "transcription" | "synthesis" | "conversation",
   prefs: VoicePreferences,
   caps: VoiceCapabilities | null | undefined,
   descriptor: VoiceProviderCapability | undefined,
@@ -580,6 +614,90 @@ export function resolveEffectiveTts(
       descriptor,
     ),
     label: descriptor?.label ?? provider,
+  };
+}
+
+export interface EffectiveConversationSelection {
+  mode: VoiceConversationMode;
+  provider: string;
+  model: string | null;
+  voice: string | null;
+  turnMode: VoiceConversationTurnMode;
+  profile: string | null;
+  isCloud: boolean;
+  blockedReason: string | null;
+  label: string;
+  dataDestination: string;
+}
+
+export function resolveEffectiveConversation(
+  prefs: VoicePreferences,
+  caps: VoiceCapabilities | null | undefined,
+  modeOverride?: VoiceConversationMode,
+  serverDictationAvailable = false,
+): EffectiveConversationSelection {
+  const mode = modeOverride ?? prefs.conversation_mode;
+  if (mode === "cascaded") {
+    const stt = resolveEffectiveStt(prefs, caps);
+    const tts = resolveEffectiveTts(prefs, caps);
+    const captureProvider =
+      stt.provider === "auto"
+        ? serverDictationAvailable
+          ? caps?.default_dictation_engine
+          : "browser"
+        : stt.provider;
+    const capture =
+      findProvider(caps?.transcription_providers, captureProvider ?? "")?.data_destination ??
+      (captureProvider === "browser"
+        ? "Browser speech service (may send audio off-device)"
+        : stt.dataDestination);
+    const playback =
+      findProvider(caps?.synthesis_providers, tts.provider)?.data_destination ??
+      (tts.provider === "browser" ? "Local browser" : tts.label);
+    const blockedReason = stt.blockedReason ?? tts.blockedReason;
+    return {
+      mode: "cascaded",
+      provider: "cascaded",
+      profile: null,
+      model: stt.model,
+      voice: tts.voice,
+      turnMode: prefs.conversation_turn_mode,
+      isCloud: stt.isCloud || tts.isCloud,
+      blockedReason,
+      label: `Turn-based (${stt.label} → Agent → ${tts.label})`,
+      dataDestination: `Capture: ${capture} · Playback: ${playback}`,
+    };
+  }
+
+  const descriptor = findProvider(caps?.conversation_providers, "openai-live");
+  const profile = prefs.conversation_profile;
+  const role = caps?.profiles.find((entry) => entry.id === profile)?.conversation;
+  const model = role ? role.model : prefs.conversation_model;
+  const voice = role ? role.voice : prefs.conversation_voice;
+  return {
+    mode: "live",
+    provider: "openai-live",
+    profile: profile === "custom" ? null : profile,
+    model:
+      model && (role || descriptor?.models.includes(model))
+        ? model
+        : (descriptor?.default_model ?? null),
+    voice:
+      voice && (role || descriptor?.voices.some((entry) => entry.id === voice))
+        ? voice
+        : (descriptor?.default_voice ?? null),
+    turnMode: prefs.conversation_turn_mode,
+    isCloud: true,
+    blockedReason: selectionBlockedReason(
+      "openai-live",
+      profile,
+      "conversation",
+      prefs,
+      caps,
+      descriptor,
+    ),
+    label: descriptor?.label ?? "OpenAI Realtime (WebRTC + Sideband)",
+    dataDestination: descriptor?.data_destination ?? "OpenAI Realtime WebRTC + server sideband",
   };
 }
 

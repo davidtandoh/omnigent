@@ -36,6 +36,13 @@ OPENAI_VOICE_SYNTHESIS = StaticModelFallback(
     discovery_gap="the model listing does not identify supported synthesis endpoints",
 )
 
+OPENAI_VOICE_LIVE = StaticModelFallback(
+    model_ids=("gpt-realtime-2.1", "gpt-realtime-2.1-mini", "gpt-realtime"),
+    owner="Omnigent voice conversation",
+    provenance="OpenAI Realtime WebRTC full-duplex conversation models",
+    discovery_gap="the model listing does not identify WebRTC realtime conversation sessions",
+)
+
 
 # The gateway catalog does not yet describe whether thinking can be disabled.
 PI_ANTHROPIC_THINKING_REQUIRED = StaticModelFallback(

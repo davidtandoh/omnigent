@@ -4410,12 +4410,20 @@ def create_app(
         prefix="/v1",
         tags=["dictation"],
     )
+    from omnigent.server.voice_live import build_app_voice_live_manager
+
     app.include_router(
         create_voice_router(
             auth_provider=auth_provider,
             permission_store=permission_store,
             server_config=resolved_server_config,
             user_settings_store=user_settings_store,
+            live_manager=build_app_voice_live_manager(
+                app=app,
+                server_config=resolved_server_config,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+            ),
         ),
         prefix="/v1",
         tags=["voice"],

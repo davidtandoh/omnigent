@@ -22,7 +22,11 @@ from urllib.parse import urlparse
 import certifi
 
 from omnigent.errors import OmnigentError
-from omnigent.models.model_fallbacks import OPENAI_VOICE_SYNTHESIS, OPENAI_VOICE_TRANSCRIPTION
+from omnigent.models.model_fallbacks import (
+    OPENAI_VOICE_LIVE,
+    OPENAI_VOICE_SYNTHESIS,
+    OPENAI_VOICE_TRANSCRIPTION,
+)
 from omnigent.process_logging import redact_log_text
 from omnigent.server.dictation import (
     ENGINE_FAKE,
@@ -38,7 +42,9 @@ PROVIDER_BROWSER = "browser"
 PROVIDER_SHERPA = ENGINE_SHERPA
 PROVIDER_REMOTE = ENGINE_REMOTE
 PROVIDER_OPENAI = "openai"
+PROVIDER_OPENAI_LIVE = "openai-live"
 PROVIDER_ELEVENLABS = "elevenlabs"
+PROVIDER_CASCADED = "cascaded"
 PROVIDER_FAKE = ENGINE_FAKE
 
 # Stable machine-readable unavailability reasons (supplementing dictation.py).
@@ -55,6 +61,7 @@ OPENAI_VOICE_API_KEY_ENV = "OMNIGENT_VOICE_OPENAI_API_KEY"
 OPENAI_STT_MODEL_ENV = "OMNIGENT_VOICE_OPENAI_STT_MODEL"
 OPENAI_TTS_MODEL_ENV = "OMNIGENT_VOICE_OPENAI_TTS_MODEL"
 OPENAI_TTS_VOICE_ENV = "OMNIGENT_VOICE_OPENAI_TTS_VOICE"
+OPENAI_LIVE_MODEL_ENV = "OMNIGENT_VOICE_OPENAI_LIVE_MODEL"
 
 ELEVENLABS_API_KEY_ENV = "ELEVENLABS_API_KEY"
 ELEVENLABS_VOICE_API_KEY_ENV = "OMNIGENT_VOICE_ELEVENLABS_API_KEY"
@@ -75,6 +82,7 @@ DEFAULT_ELEVENLABS_BASE_URL = "https://api.elevenlabs.io"
 DEFAULT_OPENAI_STT_MODELS = OPENAI_VOICE_TRANSCRIPTION.model_ids
 OPENAI_LIVE_TRANSCRIPTION_MODEL = "gpt-live-transcribe"
 DEFAULT_OPENAI_TTS_MODELS = OPENAI_VOICE_SYNTHESIS.model_ids
+DEFAULT_OPENAI_LIVE_MODELS = OPENAI_VOICE_LIVE.model_ids
 DEFAULT_OPENAI_VOICES: tuple[tuple[str, str], ...] = (
     ("coral", "Coral"),
     ("alloy", "Alloy"),
@@ -118,6 +126,8 @@ MIN_TTS_SPEED = 0.5
 MAX_TTS_SPEED = 2.0
 DEFAULT_TTS_SPEED = 1.0
 VALID_TURN_DETECTION_MODES = frozenset({"server_vad", "manual"})
+VALID_CONVERSATION_MODES = frozenset({"cascaded", "live"})
+VALID_CONVERSATION_TURN_MODES = frozenset({"manual", "silence"})
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 _SAFE_VOICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -280,6 +290,8 @@ class CloudProviderConfig:
     default_tts_model: str
     voices: tuple[VoiceOption, ...]
     default_voice: str
+    live_models: tuple[str, ...] = ()
+    default_live_model: str | None = None
     enable_logging: bool | None = None
     timeout_s: float = 15.0
 
@@ -347,6 +359,7 @@ class VoiceProfileSpec:
     label: str
     transcription: VoiceRoleSpec | None = None
     synthesis: VoiceRoleSpec | None = None
+    conversation: VoiceRoleSpec | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -354,6 +367,7 @@ class VoiceProfileSpec:
             "label": self.label,
             "transcription": self.transcription.to_dict() if self.transcription else None,
             "synthesis": self.synthesis.to_dict() if self.synthesis else None,
+            "conversation": self.conversation.to_dict() if self.conversation else None,
         }
 
 
@@ -459,7 +473,9 @@ def _parse_role(
     if "turn_detection" in raw and turn_detection not in VALID_TURN_DETECTION_MODES:
         raise ValueError("Unsupported voice turn detection setting.")
     role_logging = _enabled(raw["enable_logging"]) if "enable_logging" in raw else None
-    if provider == PROVIDER_OPENAI and (profile_logging is False or role_logging is False):
+    if provider in {PROVIDER_OPENAI, PROVIDER_OPENAI_LIVE} and (
+        profile_logging is False or role_logging is False
+    ):
         raise ValueError("OpenAI voice does not support the enable_logging setting.")
     if stt_defaults and provider in stt_defaults:
         turn_detection = resolve_turn_detection(
@@ -491,6 +507,8 @@ def _parse_cloud_provider(
     default_tts_models: tuple[str, ...],
     tts_voice_env: str,
     default_voices: tuple[tuple[str, str], ...],
+    live_model_env: str | None = None,
+    default_live_models: tuple[str, ...] = (),
 ) -> CloudProviderConfig:
     cfg = raw if isinstance(raw, Mapping) else {}
     enabled = _enabled(cfg.get("enabled", True))
@@ -539,6 +557,19 @@ def _parse_cloud_provider(
     if default_voice not in {v.id for v in voices} and _SAFE_VOICE_ID_RE.match(default_voice):
         voices = (VoiceOption(id=default_voice, label=default_voice), *voices)
 
+    live_models = _coerce_str_tuple(cfg.get("live_models"), default_live_models)
+    default_live_model: str | None = None
+    if live_models or live_model_env:
+        env_live = os.environ.get(live_model_env, "").strip() if live_model_env else ""
+        cfg_live = (
+            str(cfg.get("default_live_model", "")).strip()
+            if isinstance(cfg.get("default_live_model"), str)
+            else ""
+        )
+        default_live_model = env_live or cfg_live or (live_models[0] if live_models else None)
+        if default_live_model and default_live_model not in live_models:
+            live_models = (default_live_model, *live_models)
+
     timeout_raw = cfg.get("timeout_s", 15.0)
     timeout_s = (
         float(timeout_raw)
@@ -561,6 +592,8 @@ def _parse_cloud_provider(
         default_tts_model=default_tts_model,
         voices=voices,
         default_voice=default_voice,
+        live_models=live_models,
+        default_live_model=default_live_model,
         timeout_s=min(timeout_s, 60.0),
         enable_logging=logging_policy if provider_id == PROVIDER_ELEVENLABS else None,
     )
@@ -590,6 +623,8 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
         default_tts_models=DEFAULT_OPENAI_TTS_MODELS,
         tts_voice_env=OPENAI_TTS_VOICE_ENV,
         default_voices=DEFAULT_OPENAI_VOICES,
+        live_model_env=OPENAI_LIVE_MODEL_ENV,
+        default_live_models=DEFAULT_OPENAI_LIVE_MODELS,
     )
     elevenlabs_cfg = _parse_cloud_provider(
         PROVIDER_ELEVENLABS,
@@ -637,10 +672,17 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
                 synthesis = _parse_role(
                     raw_profile.get("synthesis"), profile_logging=profile_logging
                 )
+                conversation = _parse_role(
+                    raw_profile.get("conversation"), profile_logging=profile_logging
+                )
             except ValueError:
                 continue
             profiles[pid] = VoiceProfileSpec(
-                id=pid, label=label, transcription=transcription, synthesis=synthesis
+                id=pid,
+                label=label,
+                transcription=transcription,
+                synthesis=synthesis,
+                conversation=conversation,
             )
 
     if DEFAULT_VOICE_PROFILE not in profiles:
@@ -889,11 +931,60 @@ def voice_capabilities(
         },
     ]
 
+    conversation_providers: list[dict[str, Any]] = [
+        {
+            "id": PROVIDER_CASCADED,
+            "label": "Turn-based (STT → Agent → TTS)",
+            "roles": ["conversation"],
+            "available": cfg.enabled,
+            "unavailable_reason": None if cfg.enabled else REASON_VOICE_DISABLED,
+            "external_data": False,
+            "data_destination": "Uses selected dictation & read-aloud providers",
+            "streaming": True,
+            "models": [],
+            "default_model": None,
+            "voices": [],
+            "default_voice": None,
+            "supports_language": True,
+            "supports_keyterms": True,
+            "supports_speed": True,
+            "transport": "cascaded",
+            "turn_modes": ["manual", "silence"],
+            "supports_barge_in": False,
+            "supports_delegation": False,
+        },
+        {
+            "id": PROVIDER_OPENAI_LIVE,
+            "label": "OpenAI Realtime (WebRTC + Sideband)",
+            "roles": ["conversation"],
+            "available": openai_ok,
+            "unavailable_reason": openai_reason,
+            "external_data": True,
+            "data_destination": "OpenAI Realtime WebRTC + server sideband",
+            "streaming": True,
+            "models": list(cfg.openai.live_models) if cfg.openai else [],
+            "default_model": cfg.openai.default_live_model if cfg.openai else None,
+            "voices": [v.to_dict() for v in cfg.openai.voices] if cfg.openai else [],
+            "default_voice": cfg.openai.default_voice if cfg.openai else None,
+            "supports_language": False,
+            "supports_keyterms": False,
+            "supports_speed": False,
+            "transport": "webrtc_sideband",
+            "turn_modes": ["full_duplex"],
+            "supports_barge_in": True,
+            "supports_delegation": True,
+            "credential_source": openai_cred_source,
+            "has_stored_credential": openai_stored,
+            "can_manage_credentials": can_manage_credentials,
+        },
+    ]
+
     custom_allowed = cfg.custom_cloud_allowed(single_user)
     if not custom_allowed:
         for role_name, providers in (
             ("transcription", transcription_providers),
             ("synthesis", synthesis_providers),
+            ("conversation", conversation_providers),
         ):
             allowed = {
                 role.provider
@@ -901,13 +992,11 @@ def voice_capabilities(
                 if (role := getattr(profile, role_name)) is not None
             }
             for provider in providers:
-                if (
-                    cfg.cloud_provider(provider["id"])
-                    and provider["available"]
-                    and provider["id"] not in allowed
-                ):
+                is_cloud = bool(
+                    cfg.cloud_provider(provider["id"]) or provider["id"] == PROVIDER_OPENAI_LIVE
+                )
+                if is_cloud and provider["available"] and provider["id"] not in allowed:
                     provider.update(available=False, unavailable_reason=REASON_CLOUD_DISABLED)
-
     return {
         "enabled": cfg.enabled,
         "allow_cloud": cfg.allow_cloud,
@@ -917,6 +1006,7 @@ def voice_capabilities(
         "profiles": [profile.to_dict() for profile in cfg.profiles.values()],
         "transcription_providers": transcription_providers,
         "synthesis_providers": synthesis_providers,
+        "conversation_providers": conversation_providers,
     }
 
 
@@ -976,6 +1066,11 @@ def default_voice_settings(config: VoiceServerConfig | None = None) -> dict[str,
         "tts_model": tts.model if tts else None,
         "tts_voice": tts.voice if tts else None,
         "tts_speed": tts.speed if tts and tts.speed is not None else DEFAULT_TTS_SPEED,
+        "conversation_mode": "cascaded",
+        "conversation_profile": profile_id if profile and profile.conversation else "custom",
+        "conversation_model": None,
+        "conversation_voice": None,
+        "conversation_turn_mode": "manual",
         "cloud_opt_in": False,
     }
 
@@ -1061,6 +1156,47 @@ def normalize_voice_settings(raw: Any) -> dict[str, Any]:
 
     cloud_opt_in = raw.get("cloud_opt_in") is True
 
+    conv_mode_raw = raw.get("conversation_mode", "cascaded")
+    conversation_mode = (
+        conv_mode_raw.strip().lower()
+        if isinstance(conv_mode_raw, str)
+        and conv_mode_raw.strip().lower() in VALID_CONVERSATION_MODES
+        else "cascaded"
+    )
+
+    profile = raw.get("conversation_profile")
+    conversation_profile = (
+        profile.strip()
+        if isinstance(profile, str) and _SAFE_ID_RE.fullmatch(profile.strip())
+        else "custom"
+    )
+
+    conv_model_raw = raw.get("conversation_model")
+    conversation_model = (
+        conv_model_raw.strip()
+        if isinstance(conv_model_raw, str)
+        and conv_model_raw.strip()
+        and _SAFE_ID_RE.match(conv_model_raw.strip())
+        else None
+    )
+
+    conv_voice_raw = raw.get("conversation_voice")
+    conversation_voice = (
+        conv_voice_raw.strip()
+        if isinstance(conv_voice_raw, str)
+        and conv_voice_raw.strip()
+        and _SAFE_VOICE_ID_RE.match(conv_voice_raw.strip())
+        else None
+    )
+
+    conv_turn_raw = raw.get("conversation_turn_mode", "manual")
+    conversation_turn_mode = (
+        conv_turn_raw.strip().lower()
+        if isinstance(conv_turn_raw, str)
+        and conv_turn_raw.strip().lower() in VALID_CONVERSATION_TURN_MODES
+        else "manual"
+    )
+
     return {
         "profile": stt_profile if stt_profile == tts_profile else "custom",
         "stt_profile": stt_profile,
@@ -1073,6 +1209,11 @@ def normalize_voice_settings(raw: Any) -> dict[str, Any]:
         "tts_model": tts_model,
         "tts_voice": tts_voice,
         "tts_speed": tts_speed,
+        "conversation_mode": conversation_mode,
+        "conversation_profile": conversation_profile,
+        "conversation_model": conversation_model,
+        "conversation_voice": conversation_voice,
+        "conversation_turn_mode": conversation_turn_mode,
         "cloud_opt_in": cloud_opt_in,
     }
 

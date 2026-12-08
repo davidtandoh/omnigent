@@ -107,6 +107,10 @@ export interface VoiceProviderCapability {
   supports_language: boolean;
   supports_keyterms: boolean;
   supports_speed: boolean;
+  transport?: string;
+  turn_modes?: string[];
+  supports_barge_in?: boolean;
+  supports_delegation?: boolean;
   credential_source?: "keychain" | "env" | "config" | "unavailable" | "none";
   has_stored_credential?: boolean;
   can_manage_credentials?: boolean;
@@ -127,6 +131,7 @@ export interface VoiceProfileCapability {
   label: string;
   transcription: VoiceRoleCapability | null;
   synthesis: VoiceRoleCapability | null;
+  conversation?: VoiceRoleCapability | null;
 }
 
 export interface VoiceCapabilities {
@@ -138,6 +143,7 @@ export interface VoiceCapabilities {
   profiles: VoiceProfileCapability[];
   transcription_providers: VoiceProviderCapability[];
   synthesis_providers: VoiceProviderCapability[];
+  conversation_providers?: VoiceProviderCapability[];
 }
 
 /** Shape of the response from ``GET /v1/info``. */
@@ -726,6 +732,12 @@ function parseVoiceProvider(raw: unknown): VoiceProviderCapability | null {
     supports_language: item.supports_language === true,
     supports_keyterms: item.supports_keyterms === true,
     supports_speed: item.supports_speed === true,
+    transport: typeof item.transport === "string" ? item.transport : undefined,
+    turn_modes: Array.isArray(item.turn_modes)
+      ? item.turn_modes.filter((m): m is string => typeof m === "string")
+      : undefined,
+    supports_barge_in: item.supports_barge_in === true,
+    supports_delegation: item.supports_delegation === true,
     credential_source:
       item.credential_source === "keychain" ||
       item.credential_source === "env" ||
@@ -777,6 +789,7 @@ export function parseVoiceCapabilities(raw: unknown): VoiceCapabilities | null {
             label: typeof entry.label === "string" && entry.label.trim() ? entry.label : entry.id,
             transcription: parseVoiceRole(entry.transcription),
             synthesis: parseVoiceRole(entry.synthesis),
+            conversation: parseVoiceRole(entry.conversation),
           },
         ];
       })
@@ -793,6 +806,12 @@ export function parseVoiceCapabilities(raw: unknown): VoiceCapabilities | null {
         return parsed ? [parsed] : [];
       })
     : [];
+  const conversation_providers = Array.isArray(data.conversation_providers)
+    ? data.conversation_providers.flatMap((p) => {
+        const parsed = parseVoiceProvider(p);
+        return parsed ? [parsed] : [];
+      })
+    : [];
   return {
     enabled: data.enabled !== false,
     allow_cloud: data.allow_cloud === true,
@@ -803,6 +822,7 @@ export function parseVoiceCapabilities(raw: unknown): VoiceCapabilities | null {
     profiles,
     transcription_providers,
     synthesis_providers,
+    conversation_providers,
   };
 }
 
