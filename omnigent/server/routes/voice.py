@@ -35,6 +35,7 @@ from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._voice_policy import authorized_cloud_settings, is_single_voice_user
 from omnigent.server.voice import (
     DEFAULT_TTS_SPEED,
+    MAX_CONVERSATION_INSTRUCTIONS_CHARS,
     MAX_KEYTERMS,
     MAX_TTS_INPUT_CHARS,
     MAX_TTS_SPEED,
@@ -44,6 +45,7 @@ from omnigent.server.voice import (
     VOICE_SECRET_NAMES,
     delete_voice_credential,
     load_voice_config,
+    normalize_conversation_instructions,
     store_voice_credential,
     voice_capabilities,
 )
@@ -104,6 +106,9 @@ class VoiceSettingsPayload(BaseModel):
     conversation_profile: str = Field(default="custom", max_length=128)
     conversation_model: str | None = Field(default=None, max_length=128)
     conversation_voice: str | None = Field(default=None, max_length=64)
+    conversation_instructions: str | None = Field(
+        default=None, max_length=MAX_CONVERSATION_INSTRUCTIONS_CHARS
+    )
     conversation_turn_mode: str = Field(default="manual", max_length=32)
     cloud_opt_in: bool = False
 
@@ -117,6 +122,7 @@ class CreateVoiceSessionPayload(BaseModel):
     model: str | None = Field(default=None, max_length=128)
     voice: str | None = Field(default=None, max_length=64)
     profile: str | None = Field(default=None, max_length=128)
+    instructions: str | None = Field(default=None, max_length=MAX_CONVERSATION_INSTRUCTIONS_CHARS)
 
 
 class NegotiateVoiceSessionPayload(BaseModel):
@@ -591,12 +597,18 @@ def create_voice_router(
         user_id = require_user(request, auth_provider)
         try:
             model, voice = await live_selection(user_id, body.profile, body.model, body.voice)
+            custom_instructions = normalize_conversation_instructions(body.instructions)
+            if body.profile is not None and custom_instructions:
+                raise HTTPException(
+                    403, "Custom voice style instructions require a custom conversation profile."
+                )
             session = await manager.create_session(
                 actor_user_id=user_id,
                 target_session_id=body.target_session_id.strip(),
                 model=model,
                 voice=voice,
                 profile=body.profile,
+                custom_instructions=custom_instructions,
             )
             return session.snapshot()
         except VoiceProviderError as exc:

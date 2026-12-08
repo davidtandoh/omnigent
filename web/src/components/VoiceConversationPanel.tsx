@@ -536,6 +536,7 @@ export function VoiceConversationPanel({
         model: liveSelection.model,
         voice: liveSelection.voice,
         profile: liveSelection.profile,
+        instructions: liveSelection.instructions,
         audioElement: liveAudioRef.current,
         onSession: (client) => {
           liveClientRef.current = client;

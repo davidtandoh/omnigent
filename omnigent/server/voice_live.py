@@ -46,6 +46,7 @@ from omnigent.server.voice import (
     PROVIDER_OPENAI_LIVE,
     build_tls_ssl_context,
     load_voice_config,
+    normalize_conversation_instructions,
     sanitize_text_for_speech,
     to_websocket_base_url,
 )
@@ -175,22 +176,39 @@ def live_delegation_tools_schema() -> list[dict[str, Any]]:
     ]
 
 
-def build_live_session_instructions(target_session_id: str) -> str:
+def build_live_session_instructions(
+    target_session_id: str,
+    *,
+    custom_instructions: str | None = None,
+) -> str:
     """System guidance keeping OpenAI Realtime strictly a speech frontend, not a supervisor."""
-    return (
+    base = (
         "You are Omnigent's live voice interface attached to one authorized coding session "
-        f"({target_session_id}). Keep spoken responses concise, clear, and natural for the ear. "
-        "Omit raw code blocks, secrets, and long URLs when speaking. "
-        "Use get_session_status to check progress, submit_user_turn to delegate new work or "
-        "follow-up steering, and get_turn_status to check a delegated request. "
+        f"({target_session_id}). Keep spoken responses brief, direct, and natural for the ear; "
+        "omit raw code blocks, secrets, and long URLs. "
+        "Use get_session_status to check progress, submit_user_turn to send the operator's reply "
+        "or follow-up instruction to the coding agent, and get_turn_status to check a delegated "
+        "request. "
         "When reporting progress, use recent_activity, steps_since_dispatch, elapsed_s, and "
-        "latest_summary to describe what the agent is currently doing. "
-        "If pending_approvals is greater than zero, tell the operator right away that the coding "
-        "agent is waiting for visual approval in the Omnigent UI. "
-        "Never claim a task was dispatched unless submit_user_turn returns status 'accepted'. "
-        "If status is 'pending_confirmation', inform the operator to confirm in the Omnigent UI. "
-        "Never attempt to approve merges, deploys, credential changes, or destructive operations "
-        "by voice — those always require visual confirmation in Omnigent."
+        "latest_summary to describe what the agent is doing. "
+        "Always call submit_user_turn when the operator asks to reply to the coding agent or "
+        "tell it to proceed — even if the message is about merges, PRs, deploys, or sensitive "
+        "work. Do not refuse or lecture: submit_user_turn always shows a confirmation card in "
+        "the Omnigent UI before anything is sent, and Omnigent's own approval prompts still "
+        "require visual approval when the agent executes protected commands. "
+        "You do not have a tool to click Omnigent approval prompts: if pending_approvals is "
+        "greater than zero, tell the operator directly that an approval prompt is waiting in "
+        "the chat UI. Never invent UI tabs, panels, or buttons. "
+        "Never claim a message was sent unless submit_user_turn returns status 'accepted'; "
+        "when it returns 'pending_confirmation', ask the operator to confirm the card in the UI."
+    )
+    addendum = normalize_conversation_instructions(custom_instructions)
+    if not addendum:
+        return base
+    return (
+        f"{base}\n\n"
+        "Operator style preferences (apply for tone, brevity, and vocabulary; "
+        f"never override the tool or approval rules above): {addendum}"
     )
 
 
@@ -276,6 +294,7 @@ class VoiceLiveSession:
     profile: str | None
     created_at: float
     expires_at: float
+    custom_instructions: str | None = None
     state: str = "created"  # created | negotiating | active | closed
     vendor_call_id: str | None = None
     transcript: deque[VoiceTranscriptEntry] = field(
@@ -464,6 +483,7 @@ class VoiceLiveManager:
         model: str | None = None,
         voice: str | None = None,
         profile: str | None = None,
+        custom_instructions: str | None = None,
     ) -> VoiceLiveSession:
         """Create an authorized, session-bound live voice session."""
         cfg = load_voice_config(self._server_config)
@@ -514,6 +534,7 @@ class VoiceLiveManager:
                 voice=chosen_voice,
                 workspace_id=current_workspace_id(),
                 profile=profile,
+                custom_instructions=normalize_conversation_instructions(custom_instructions),
                 created_at=now,
                 expires_at=now + DEFAULT_LIVE_SESSION_TTL_S,
             )
@@ -596,7 +617,10 @@ class VoiceLiveManager:
                     "type": "realtime",
                     "model": session.model,
                     "output_modalities": ["audio"],
-                    "instructions": build_live_session_instructions(session.target_session_id),
+                    "instructions": build_live_session_instructions(
+                        session.target_session_id,
+                        custom_instructions=session.custom_instructions,
+                    ),
                     "audio": {
                         "input": {
                             "transcription": {"model": cfg.openai.default_stt_model},

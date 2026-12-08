@@ -18,6 +18,7 @@ import { SettingsGroup } from "@/components/SettingsGroup";
 import { SettingsLabel } from "@/components/SettingsLabel";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import {
   Select,
   SelectContent,
@@ -29,7 +30,9 @@ import { Switch } from "@/components/ui/switch";
 import type { VoiceProfileCapability } from "@/lib/capabilities";
 import { resumeReadAloud, startReadAloud, stopReadAloud, useReadAloudState } from "@/lib/readAloud";
 import {
+  MAX_CONVERSATION_INSTRUCTIONS_CHARS,
   effectiveSpeechSpeed,
+  normalizeConversationInstructions,
   resolveEffectiveStt,
   resolveEffectiveTts,
   sttProfileSettings,
@@ -49,6 +52,7 @@ import {
 } from "@/lib/voicePreferences";
 import {
   VOICE_CLOUD_OPT_IN_ENTRY,
+  VOICE_CONVERSATION_INSTRUCTIONS_ENTRY,
   VOICE_CONVERSATION_PROFILE_ENTRY,
   VOICE_CONVERSATION_MODE_ENTRY,
   VOICE_CONVERSATION_MODEL_ENTRY,
@@ -132,6 +136,7 @@ function VoiceSettings({ scope }: { scope: string }) {
   const [pendingSaves, setPendingSaves] = useState(0);
   const [languageDraft, setLanguageDraft] = useState(stt.language ?? "");
   const [keytermsDraft, setKeytermsDraft] = useState(keytermValue);
+  const [instructionsDraft, setInstructionsDraft] = useState(prefs.conversation_instructions ?? "");
   const [editingKeyProvider, setEditingKeyProvider] = useState<string | null>(null);
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [keyBusyProvider, setKeyBusyProvider] = useState<string | null>(null);
@@ -143,6 +148,10 @@ function VoiceSettings({ scope }: { scope: string }) {
   useEffect(() => {
     setKeytermsDraft(keytermValue);
   }, [keytermValue]);
+
+  useEffect(() => {
+    setInstructionsDraft(prefs.conversation_instructions ?? "");
+  }, [prefs.conversation_instructions]);
 
   useEffect(() => () => stopReadAloud(TEST_READ_ALOUD_ID), []);
 
@@ -288,6 +297,13 @@ function VoiceSettings({ scope }: { scope: string }) {
       void persistPrefs({ stt_keyterms: deduped });
     }
   }, [canCustomizeStt, keytermsDraft, persistPrefs, keytermValue]);
+
+  const commitInstructions = useCallback(() => {
+    const cleaned = normalizeConversationInstructions(instructionsDraft);
+    if (canCustomizeLive && cleaned !== prefs.conversation_instructions) {
+      void persistPrefs({ conversation_instructions: cleaned });
+    }
+  }, [canCustomizeLive, instructionsDraft, persistPrefs, prefs.conversation_instructions]);
 
   const isTestingAudio = readAloud.activeId === TEST_READ_ALOUD_ID;
   const handleTestReadAloud = useCallback(async () => {
@@ -1063,6 +1079,35 @@ function VoiceSettings({ scope }: { scope: string }) {
                       ))}
                     </SelectContent>
                   </Select>
+                </div>
+              </SettingsItem>
+            </div>
+          )}
+
+          {canCustomizeLive && openaiLiveDescriptor && (
+            <div className="mt-4 border-t border-border pt-4">
+              <SettingsItem entry={VOICE_CONVERSATION_INSTRUCTIONS_ENTRY}>
+                <div className="flex flex-col gap-2">
+                  <SettingsEntryLabel entry={VOICE_CONVERSATION_INSTRUCTIONS_ENTRY} />
+                  <Textarea
+                    {...settingsControlProps(VOICE_CONVERSATION_INSTRUCTIONS_ENTRY)}
+                    rows={3}
+                    maxLength={MAX_CONVERSATION_INSTRUCTIONS_CHARS}
+                    placeholder="e.g. Keep updates to 1–2 sentences. Use British English and pronounce PR numbers plainly."
+                    value={instructionsDraft}
+                    onChange={(e) => setInstructionsDraft(e.target.value)}
+                    onBlur={commitInstructions}
+                    data-testid="voice-conversation-instructions-input"
+                  />
+                  <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                    <span>
+                      Appended as tone &amp; style guidance only; core tool and approval rules
+                      always apply.
+                    </span>
+                    <span className="shrink-0 tabular-nums">
+                      {instructionsDraft.length}/{MAX_CONVERSATION_INSTRUCTIONS_CHARS}
+                    </span>
+                  </div>
                 </div>
               </SettingsItem>
             </div>

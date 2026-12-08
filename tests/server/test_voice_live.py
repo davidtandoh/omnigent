@@ -712,6 +712,12 @@ def test_shared_voice_uses_named_conversation_profile(tmp_path: Path) -> None:
             client.post("/v1/voice/sessions", json={**body, "voice": "coral"}).status_code == 403
         )
         assert (
+            client.post(
+                "/v1/voice/sessions", json={**body, "instructions": "Be terse."}
+            ).status_code
+            == 403
+        )
+        assert (
             client.post("/v1/voice/sessions", json={"target_session_id": "chat"}).status_code
             == 403
         )
@@ -860,3 +866,74 @@ async def test_live_progress_breadcrumbs_hangup_benign_cancel_and_policy_revocat
     await stream.aclose()
     await manager.close_session(session.voice_session_id, actor_user_id="alice")
     assert any(u.endswith("/v1/realtime/calls/rtc_hangup_1/hangup") for u in posted_urls)
+
+
+def test_live_session_instructions_allow_delegating_merge_replies() -> None:
+    """Instructions must allow submit_user_turn for merge/PR replies while gating approvals."""
+    from omnigent.server.voice_live import build_live_session_instructions
+
+    prompt = build_live_session_instructions("sess_42")
+    assert "sess_42" in prompt
+    assert "Always call submit_user_turn" in prompt
+    assert "pending_approvals" in prompt
+    assert "Never invent UI tabs" in prompt
+    assert "Operator style preferences" not in prompt
+
+
+def test_live_session_instructions_append_bounded_style_addendum() -> None:
+    """Custom voice style addendum is sanitized, capped at 500 chars, and appended last."""
+    from omnigent.server.voice import MAX_CONVERSATION_INSTRUCTIONS_CHARS
+    from omnigent.server.voice_live import build_live_session_instructions
+
+    blank = build_live_session_instructions("sess_42", custom_instructions="   \x00\x07  ")
+    assert "Operator style preferences" not in blank
+
+    raw = "  Use British English.\x00 Keep updates to one sentence. " + ("x" * 600)
+    prompt = build_live_session_instructions("sess_42", custom_instructions=raw)
+    assert prompt.index("Always call submit_user_turn") < prompt.index(
+        "Operator style preferences"
+    )
+    assert "\x00" not in prompt
+    addendum = prompt.split("never override the tool or approval rules above): ", 1)[1]
+    assert len(addendum) == MAX_CONVERSATION_INSTRUCTIONS_CHARS
+    assert addendum.startswith("Use British English. Keep updates to one sentence.")
+
+
+async def test_live_session_forwards_custom_instructions_to_realtime_negotiate() -> None:
+    """create_session(custom_instructions=...) is included in the negotiated Realtime session."""
+    captured_bodies: list[bytes] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        captured_bodies.append(req.content)
+        return httpx.Response(
+            201,
+            headers={"Location": "/v1/realtime/calls/rtc_style_1"},
+            text="v=0\r\ns=answer\r\n",
+        )
+
+    ws = _FakeSidebandWs()
+
+    async def fake_ws(*args: Any) -> _FakeSidebandWs:
+        return ws
+
+    manager = VoiceLiveManager(
+        ws_connector=fake_ws,
+        http_client_factory=lambda *args: httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ),
+    )
+    session = await manager.create_session(
+        actor_user_id="alice",
+        target_session_id="sess_style",
+        custom_instructions="Speak briskly and use UK English.",
+    )
+    await manager.negotiate_webrtc(
+        session.voice_session_id,
+        actor_user_id="alice",
+        sdp_offer="v=0\r\ns=offer\r\n",
+    )
+    assert captured_bodies
+    payload_text = captured_bodies[0].decode("utf-8", errors="ignore")
+    assert "Speak briskly and use UK English." in payload_text
+    assert "Always call submit_user_turn" in payload_text
+    await manager.close_session(session.voice_session_id, actor_user_id="alice")
