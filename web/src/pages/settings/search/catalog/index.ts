@@ -17,6 +17,7 @@ import { POLICIES_SETTINGS } from "./policies";
 import { SHARING_SETTINGS } from "./sharing";
 import type { SettingsEntry } from "./types";
 import { UPDATES_SETTINGS } from "./updates";
+import { VOICE_SETTINGS } from "./voice";
 
 export const SECTION_CATALOGS: Readonly<Record<SettingsSectionId, readonly SettingsEntry[]>> = {
   appearance: [],
@@ -24,6 +25,7 @@ export const SECTION_CATALOGS: Readonly<Record<SettingsSectionId, readonly Setti
   "custom-agents": CUSTOM_AGENTS_SETTINGS,
   general: [],
   git: GIT_SETTINGS,
+  voice: VOICE_SETTINGS,
   integrations: INTEGRATION_SETTINGS,
   mcp: MCP_SETTINGS,
   shortcuts: [],

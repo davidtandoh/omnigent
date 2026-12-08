@@ -15,6 +15,19 @@
 
 import { resolveWebSocketUrl } from "@/lib/host";
 
+export interface DictationStartOptions {
+  /** Optional server-authorized voice profile ID. */
+  profile?: string;
+  /** Optional explicit server STT provider ID (e.g. ``openai``, ``elevenlabs``). */
+  provider?: string;
+  /** Optional provider model ID validated on the server. */
+  model?: string | null;
+  /** Optional BCP-47 / ISO-639 language hint (e.g. ``en``, ``en-GB``). */
+  language?: string | null;
+  /** Optional technical vocabulary hints. */
+  keyterms?: readonly string[];
+}
+
 /**
  * Build the `ws(s)://` URL for the dictation stream.
  *
@@ -23,8 +36,20 @@ import { resolveWebSocketUrl } from "@/lib/host";
  * replicas instead of piling a tenant onto one replica's concurrent-take cap
  * ({@link DictationBusyError} / `OMNIGENT_DICTATION_MAX_STREAMS`).
  */
-function buildDictationUrl(): string {
-  return resolveWebSocketUrl("/v1/dictation/stream");
+export function buildDictationUrl(options?: DictationStartOptions): string {
+  const base = resolveWebSocketUrl("/v1/dictation/stream");
+  if (!options) return base;
+  const params = new URLSearchParams();
+  if (options.profile) params.set("profile", options.profile);
+  if (options.provider) params.set("provider", options.provider);
+  if (options.model) params.set("model", options.model);
+  if (options.language) params.set("language", options.language);
+  if (options.keyterms && options.keyterms.length > 0) {
+    params.set("keyterms", options.keyterms.join(","));
+  }
+  const query = params.toString();
+  if (!query) return base;
+  return `${base}${base.includes("?") ? "&" : "?"}${query}`;
 }
 
 /** A transcript event pushed by the server over the dictation stream. */
@@ -234,6 +259,7 @@ export class DictationSession {
   static async start(
     events: DictationSessionEvents,
     signal?: AbortSignal,
+    options?: DictationStartOptions,
   ): Promise<DictationSession> {
     if (signal?.aborted) throw new DOMException("Dictation cancelled", "AbortError");
     const mediaStream = await navigator.mediaDevices.getUserMedia({
@@ -253,7 +279,7 @@ export class DictationSession {
     signal?.addEventListener("abort", release, { once: true });
     try {
       if (signal?.aborted) throw new DOMException("Dictation cancelled", "AbortError");
-      ws = new WebSocket(buildDictationUrl());
+      ws = new WebSocket(buildDictationUrl(options));
       ws.binaryType = "arraybuffer";
       await waitForReady(ws, signal);
       if (signal?.aborted) throw new DOMException("Dictation cancelled", "AbortError");

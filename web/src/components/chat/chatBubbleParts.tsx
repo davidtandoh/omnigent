@@ -99,6 +99,7 @@ import { useWorkingLabelTick } from "@/hooks/useWorkingLabelTick";
 import { useForkDialog } from "@/shell/ForkDialogContext";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
 import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
+import { ReadAloudButton } from "@/components/ReadAloudButton";
 import { ImageAttachmentPlaceholder, InlineImage, SessionImage } from "@/components/SessionImage";
 import { UndeliveredMessageNotice } from "@/components/chat/UndeliveredMessageNotice";
 import { EditSentMessageContext } from "@/components/chat/editSentMessage";
@@ -1576,6 +1577,9 @@ function AssistantBubble({
                   >
                     {isCopied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
                   </MessageAction>
+                )}
+                {markdownText && bubble.lifecycle !== "streaming" && (
+                  <ReadAloudButton messageId={bubble.stableId} text={markdownText} />
                 )}
                 {/* Fork from this response: clone the session with history
                     truncated after this turn. Hidden while streaming and when

@@ -6,7 +6,8 @@ import { showToast } from "@/components/ui/toast";
 import { useIsCoarsePointer } from "@/hooks/useIsCoarsePointer";
 import { useVoiceDictationHotkey, VOICE_DICTATION_KEYS } from "@/hooks/useVoiceDictationHotkey";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { DictationBusyError, DictationSession } from "@/lib/dictation";
+import { DictationBusyError, DictationSession, type DictationStartOptions } from "@/lib/dictation";
+import { resolveEffectiveStt, useVoicePreferences } from "@/lib/voicePreferences";
 import {
   isElectronShell,
   isIOSShell,
@@ -171,14 +172,26 @@ function ComposerMicButtonImpl(
   const electron = isElectronShell();
   const [systemDictationBridge] = useState(supportsSystemDictation);
   const serverInfo = useServerInfo();
-  const serverAvailable = serverInfo !== "loading" && serverInfo.dictation_available;
+  const voicePrefs = useVoicePreferences();
+  const voiceCaps = serverInfo !== "loading" ? (serverInfo.voice ?? null) : null;
+  const effectiveStt = resolveEffectiveStt(voicePrefs, voiceCaps);
+  const explicitServerProvider =
+    effectiveStt.provider !== "auto" && effectiveStt.provider !== "browser";
+  const explicitServerAvailable = explicitServerProvider && effectiveStt.blockedReason === null;
+  const serverAvailable =
+    (serverInfo !== "loading" && serverInfo.dictation_available) || explicitServerAvailable;
   const systemDictation =
     electron &&
     systemDictationBridge &&
     inputRef !== undefined &&
     serverInfo !== "loading" &&
-    !serverAvailable;
-  const canDictate = serverAvailable || (Ctor !== null && !electron) || systemDictation;
+    !serverAvailable &&
+    !explicitServerProvider;
+  const canDictate =
+    serverAvailable || explicitServerProvider || (Ctor !== null && !electron) || systemDictation;
+  const effectiveLang = effectiveStt.language ?? lang;
+  const effectiveSttRef = useRef(effectiveStt);
+  effectiveSttRef.current = effectiveStt;
   // Mirrored into a ref so the mount-time recognition handlers (closed
   // over [Ctor, lang]) see the current probe result.
   const serverAvailableRef = useRef(serverAvailable);
@@ -283,7 +296,7 @@ function ComposerMicButtonImpl(
     // Ask for one long take; handleEnd restarts browsers that end it anyway.
     recognition.continuous = true;
     recognition.interimResults = false;
-    recognition.lang = lang;
+    recognition.lang = effectiveLang;
 
     // A dead recognizer keeps firing start/end/error after the take has
     // fallen back to the server; those stale events must not clobber the
@@ -365,6 +378,7 @@ function ComposerMicButtonImpl(
       // capture with server transcription. getUserMedia checks mic permission.
       if (
         (err === "network" || err === "service-not-allowed") &&
+        effectiveSttRef.current.provider === "auto" &&
         serverAvailableRef.current &&
         !disabledRef.current
       ) {
@@ -413,7 +427,7 @@ function ComposerMicButtonImpl(
       recognition.stop();
       recognitionRef.current = null;
     };
-  }, [Ctor, electron, lang, reportError]);
+  }, [Ctor, electron, effectiveLang, reportError]);
 
   // Auto-stop if the composer goes disabled mid-dictation. Stops the
   // recognizer; the disabledRef guard in handleResult catches any final
@@ -559,6 +573,23 @@ function ComposerMicButtonImpl(
       return;
     }
     try {
+      const sttSelection = effectiveSttRef.current;
+      if (sttSelection.provider !== "auto" && sttSelection.provider !== "browser") {
+        if (sttSelection.blockedReason) {
+          serverBusyRef.current = false;
+          reportError(sttSelection.blockedReason);
+          return;
+        }
+      }
+      const startOptions: DictationStartOptions | undefined =
+        sttSelection.provider !== "auto" && sttSelection.provider !== "browser"
+          ? {
+              provider: sttSelection.provider,
+              model: sttSelection.model,
+              language: sttSelection.language,
+              keyterms: sttSelection.keyterms,
+            }
+          : undefined;
       // Snapshot point: let the parent record the text so Esc can revert to it.
       discardingRef.current = false;
       endPendingRef.current = false;
@@ -586,7 +617,7 @@ function ComposerMicButtonImpl(
               onTranscriptRef.current(trimmed);
             }
           },
-          onError: () => {
+          onError: (message) => {
             sessionRef.current = null;
             // Preserve anything spoken but not yet finalized: pin the pending
             // partial as a final rather than blanking it, so a crash mid-take
@@ -598,11 +629,16 @@ function ComposerMicButtonImpl(
             } else {
               onInterimRef.current?.("");
             }
-            reportError("Voice input failed. Please try again.");
+            const useDetailedMessage =
+              effectiveSttRef.current.isCloud &&
+              message &&
+              message !== "Dictation connection closed";
+            reportError(useDetailedMessage ? message : "Voice input failed. Please try again.");
             setIsListening(false);
           },
         },
         startAbort.signal,
+        startOptions,
       );
       startAbortRef.current = null;
       if (endPendingRef.current) {
@@ -666,9 +702,17 @@ function ComposerMicButtonImpl(
         void toggleServer();
         return;
       }
+      // Explicit server/cloud STT selection bypasses Web Speech and fails closed if blocked.
+      if (explicitServerProvider) {
+        void toggleServer();
+        return;
+      }
       // Electron's SpeechRecognition has no backend, so a Web Speech take there
       // always fails: go straight to the server, else to macOS Dictation.
-      if (!Ctor || electron || (serverAvailable && prefersServer)) {
+      if (
+        effectiveStt.provider !== "browser" &&
+        (!Ctor || electron || (serverAvailable && prefersServer))
+      ) {
         if (serverAvailable) void toggleServer();
         else if (systemDictation) startMacDictation();
         return;
@@ -714,6 +758,8 @@ function ComposerMicButtonImpl(
       systemDictation,
       startMacDictation,
       toggleServer,
+      explicitServerProvider,
+      effectiveStt.provider,
     ],
   );
 
@@ -825,8 +871,13 @@ function ComposerMicButtonImpl(
   // Stable accessible name with aria-pressed signals toggle state to
   // screen readers. Error text takes over the tooltip when set.
   const a11yLabel = "Voice dictation";
+  const idleTooltip = explicitServerProvider
+    ? effectiveStt.isCloud
+      ? `${a11yLabel} (${effectiveStt.label} — sends audio to ${effectiveStt.dataDestination})`
+      : `${a11yLabel} (${effectiveStt.label})`
+    : a11yLabel;
   const tooltip =
-    error ?? (connecting ? "Starting voice input…" : isListening ? "Send dictation" : a11yLabel);
+    error ?? (connecting ? "Starting voice input…" : isListening ? "Send dictation" : idleTooltip);
 
   return (
     <KeyboardShortcutTooltip

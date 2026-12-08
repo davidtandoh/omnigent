@@ -7,6 +7,7 @@ Account deletion already removes a user's ``preferences`` rows.
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from collections.abc import Callable
@@ -30,12 +31,15 @@ from omnigent.server.server_config import (
     SESSION_TITLE_INSTRUCTIONS_MAX_CHARS,
     normalize_session_title_instructions,
 )
+from omnigent.server.voice import default_voice_settings, normalize_voice_settings
 
 _logger = logging.getLogger(__name__)
 
 SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY = "session_title_instructions"
+VOICE_SETTINGS_PREFERENCE_KEY = "voice_settings"
 # UTF-8 needs at most four bytes per character.
 _MAX_DECODED_BYTES = SESSION_TITLE_INSTRUCTIONS_MAX_CHARS * 4
+_MAX_VOICE_SETTINGS_BYTES = 16_384
 
 
 class UserSettingsStore:
@@ -117,6 +121,49 @@ class UserSettingsStore:
 
         run_write_transaction(self._session_immediate, "save_session_title_instructions", write)
         return value or None
+
+    def get_voice_settings(self, *, user_id: str | None) -> dict[str, Any]:
+        """Return the user's saved non-secret voice settings, or defaults when unset."""
+        preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+        with self._session("read_voice_settings") as session:
+            raw = session.scalar(
+                select(type_coerce(SqlPreference.value, LargeBinary)).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == preference_user_id,
+                    SqlPreference.key == VOICE_SETTINGS_PREFERENCE_KEY,
+                )
+            )
+        if raw is None:
+            return default_voice_settings()
+        try:
+            decoded = decode(raw, max_decoded_bytes=_MAX_VOICE_SETTINGS_BYTES)
+            parsed = json.loads(decoded)
+        except (ValueError, zstandard.ZstdError):
+            _logger.warning("stored voice settings are unreadable — using defaults")
+            return default_voice_settings()
+        return normalize_voice_settings(parsed)
+
+    def save_voice_settings(
+        self, settings: dict[str, Any], *, user_id: str | None
+    ) -> dict[str, Any]:
+        """Persist normalized non-secret voice settings for *user_id*."""
+        normalized = normalize_voice_settings(settings)
+        encoded = json.dumps(normalized, sort_keys=True)
+        if len(encoded.encode("utf-8")) > _MAX_VOICE_SETTINGS_BYTES:
+            raise ValueError("Voice settings payload exceeds size limit")
+        preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+
+        def write(session: Session) -> None:
+            require_active_account(session, user_id)
+            upsert_preference_row(
+                session,
+                user_id=preference_user_id,
+                key=VOICE_SETTINGS_PREFERENCE_KEY,
+                value=encoded,
+            )
+
+        run_write_transaction(self._session_immediate, "save_voice_settings", write)
+        return normalized
 
 
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by database URL; queries scope rows

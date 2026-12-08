@@ -86,6 +86,57 @@ export function parseSiblingSessionDestinations(value: unknown): SiblingSessionD
   return value === "current_host_or_new_sandbox" ? value : "current_host";
 }
 
+export interface VoiceVoiceOption {
+  id: string;
+  label: string;
+}
+
+export interface VoiceProviderCapability {
+  id: string;
+  label: string;
+  roles: string[];
+  available: boolean;
+  unavailable_reason: string | null;
+  external_data: boolean;
+  data_destination: string;
+  streaming: boolean;
+  models: string[];
+  default_model: string | null;
+  voices: VoiceVoiceOption[];
+  default_voice: string | null;
+  supports_language: boolean;
+  supports_keyterms: boolean;
+  supports_speed: boolean;
+}
+
+export interface VoiceRoleCapability {
+  provider: string;
+  model?: string;
+  voice?: string;
+  language?: string;
+  keyterms?: string[];
+  speed?: number;
+  turn_detection?: string;
+}
+
+export interface VoiceProfileCapability {
+  id: string;
+  label: string;
+  transcription: VoiceRoleCapability | null;
+  synthesis: VoiceRoleCapability | null;
+}
+
+export interface VoiceCapabilities {
+  enabled: boolean;
+  allow_cloud: boolean;
+  default_profile: string;
+  default_dictation_engine: string;
+  default_dictation_available: boolean;
+  profiles: VoiceProfileCapability[];
+  transcription_providers: VoiceProviderCapability[];
+  synthesis_providers: VoiceProviderCapability[];
+}
+
 /** Shape of the response from ``GET /v1/info``. */
 export interface ServerInfo {
   /** The server enforces the browser's Admin view cookie; absent on older servers. */
@@ -240,6 +291,8 @@ export interface ServerInfo {
    * backend (Electron, Firefox/Chromium).
    */
   dictation_available: boolean;
+  /** Sanitized provider-neutral voice capabilities (STT/TTS providers and profiles). */
+  voice?: VoiceCapabilities | null;
   /**
    * True when the archive PATCH accepts ``delete_worktree``. Older servers
    * reject the unknown field, so the archive worktree prompt and setting are
@@ -637,6 +690,107 @@ function parseSandboxProviderCapabilities(
   );
 }
 
+function parseVoiceProvider(raw: unknown): VoiceProviderCapability | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const item = raw as Record<string, unknown>;
+  if (typeof item.id !== "string" || !item.id.trim()) return null;
+  const voices = Array.isArray(item.voices)
+    ? item.voices.flatMap((v): VoiceVoiceOption[] => {
+        if (v === null || typeof v !== "object" || Array.isArray(v)) return [];
+        const entry = v as Record<string, unknown>;
+        if (typeof entry.id !== "string" || !entry.id.trim()) return [];
+        return [
+          {
+            id: entry.id,
+            label: typeof entry.label === "string" && entry.label.trim() ? entry.label : entry.id,
+          },
+        ];
+      })
+    : [];
+  return {
+    id: item.id,
+    label: typeof item.label === "string" && item.label.trim() ? item.label : item.id,
+    roles: Array.isArray(item.roles)
+      ? item.roles.filter((r): r is string => typeof r === "string")
+      : [],
+    available: item.available === true,
+    unavailable_reason:
+      typeof item.unavailable_reason === "string" ? item.unavailable_reason : null,
+    external_data: item.external_data === true,
+    data_destination: typeof item.data_destination === "string" ? item.data_destination : "",
+    streaming: item.streaming === true,
+    models: Array.isArray(item.models)
+      ? item.models.filter((m): m is string => typeof m === "string")
+      : [],
+    default_model: typeof item.default_model === "string" ? item.default_model : null,
+    voices,
+    default_voice: typeof item.default_voice === "string" ? item.default_voice : null,
+    supports_language: item.supports_language === true,
+    supports_keyterms: item.supports_keyterms === true,
+    supports_speed: item.supports_speed === true,
+  };
+}
+
+function parseVoiceRole(raw: unknown): VoiceRoleCapability | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const item = raw as Record<string, unknown>;
+  if (typeof item.provider !== "string" || !item.provider.trim()) return null;
+  return {
+    provider: item.provider,
+    model: typeof item.model === "string" ? item.model : undefined,
+    voice: typeof item.voice === "string" ? item.voice : undefined,
+    language: typeof item.language === "string" ? item.language : undefined,
+    keyterms: Array.isArray(item.keyterms)
+      ? item.keyterms.filter((k): k is string => typeof k === "string")
+      : undefined,
+    speed: typeof item.speed === "number" ? item.speed : undefined,
+    turn_detection: typeof item.turn_detection === "string" ? item.turn_detection : undefined,
+  };
+}
+
+export function parseVoiceCapabilities(raw: unknown): VoiceCapabilities | null {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const data = raw as Record<string, unknown>;
+  const profiles = Array.isArray(data.profiles)
+    ? data.profiles.flatMap((p): VoiceProfileCapability[] => {
+        if (p === null || typeof p !== "object" || Array.isArray(p)) return [];
+        const entry = p as Record<string, unknown>;
+        if (typeof entry.id !== "string" || !entry.id.trim()) return [];
+        return [
+          {
+            id: entry.id,
+            label: typeof entry.label === "string" && entry.label.trim() ? entry.label : entry.id,
+            transcription: parseVoiceRole(entry.transcription),
+            synthesis: parseVoiceRole(entry.synthesis),
+          },
+        ];
+      })
+    : [];
+  const transcription_providers = Array.isArray(data.transcription_providers)
+    ? data.transcription_providers.flatMap((p) => {
+        const parsed = parseVoiceProvider(p);
+        return parsed ? [parsed] : [];
+      })
+    : [];
+  const synthesis_providers = Array.isArray(data.synthesis_providers)
+    ? data.synthesis_providers.flatMap((p) => {
+        const parsed = parseVoiceProvider(p);
+        return parsed ? [parsed] : [];
+      })
+    : [];
+  return {
+    enabled: data.enabled !== false,
+    allow_cloud: data.allow_cloud !== false,
+    default_profile: typeof data.default_profile === "string" ? data.default_profile : "local",
+    default_dictation_engine:
+      typeof data.default_dictation_engine === "string" ? data.default_dictation_engine : "sherpa",
+    default_dictation_available: data.default_dictation_available === true,
+    profiles,
+    transcription_providers,
+    synthesis_providers,
+  };
+}
+
 function parseProviderAutomationNotices(value: unknown): Record<string, string> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return {};
   return Object.fromEntries(
@@ -712,6 +866,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
             ? data.installable_harnesses.filter((h): h is string => typeof h === "string")
             : [],
           dictation_available: data.dictation_available === true,
+          voice: parseVoiceCapabilities(data.voice),
           scheduled_task_worktrees: data.scheduled_task_worktrees === true,
           archive_worktree_cleanup: data.archive_worktree_cleanup === true,
           automations_enabled: data.automations_enabled !== false,

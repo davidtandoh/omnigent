@@ -1,0 +1,214 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as HostModule from "@/lib/host";
+import { SettingsVoiceSection } from "./SettingsVoiceSection";
+import {
+  DEFAULT_VOICE_PREFERENCES,
+  readVoicePreferences,
+  resetVoicePreferencesCache,
+} from "@/lib/voicePreferences";
+
+const mocks = vi.hoisted(() => ({
+  hostFetch: vi.fn(),
+  serverInfo: {
+    dictation_available: false,
+    voice: {
+      enabled: true,
+      allow_cloud: true,
+      default_profile: "local",
+      default_dictation_engine: "sherpa",
+      default_dictation_available: false,
+      profiles: [
+        {
+          id: "local",
+          label: "Local / Browser (Default)",
+          transcription: { provider: "auto" },
+          synthesis: { provider: "browser" },
+        },
+      ],
+      transcription_providers: [
+        {
+          id: "browser",
+          label: "Browser Web Speech",
+          roles: ["transcription"],
+          available: true,
+          unavailable_reason: null,
+          external_data: false,
+          data_destination: "Browser speech service",
+          streaming: true,
+          models: [],
+          default_model: null,
+          voices: [],
+          default_voice: null,
+          supports_language: true,
+          supports_keyterms: false,
+          supports_speed: false,
+        },
+        {
+          id: "sherpa",
+          label: "Local Server (Sherpa)",
+          roles: ["transcription"],
+          available: false,
+          unavailable_reason: "models_missing",
+          external_data: false,
+          data_destination: "Local Omnigent server",
+          streaming: true,
+          models: [],
+          default_model: null,
+          voices: [],
+          default_voice: null,
+          supports_language: false,
+          supports_keyterms: false,
+          supports_speed: false,
+        },
+        {
+          id: "openai",
+          label: "OpenAI Realtime Transcription",
+          roles: ["transcription"],
+          available: true,
+          unavailable_reason: null,
+          external_data: true,
+          data_destination: "OpenAI API",
+          streaming: true,
+          models: ["gpt-live-transcribe", "gpt-4o-transcribe"],
+          default_model: "gpt-live-transcribe",
+          voices: [],
+          default_voice: null,
+          supports_language: true,
+          supports_keyterms: true,
+          supports_speed: false,
+        },
+        {
+          id: "elevenlabs",
+          label: "ElevenLabs Scribe Realtime",
+          roles: ["transcription"],
+          available: false,
+          unavailable_reason: "api_key_missing",
+          external_data: true,
+          data_destination: "ElevenLabs API",
+          streaming: true,
+          models: ["scribe_v3_live"],
+          default_model: "scribe_v3_live",
+          voices: [],
+          default_voice: null,
+          supports_language: true,
+          supports_keyterms: true,
+          supports_speed: false,
+        },
+      ],
+      synthesis_providers: [
+        {
+          id: "browser",
+          label: "Browser Speech Synthesis",
+          roles: ["synthesis"],
+          available: true,
+          unavailable_reason: null,
+          external_data: false,
+          data_destination: "Local browser",
+          streaming: false,
+          models: [],
+          default_model: null,
+          voices: [],
+          default_voice: null,
+          supports_language: true,
+          supports_keyterms: false,
+          supports_speed: true,
+        },
+        {
+          id: "openai",
+          label: "OpenAI Text-to-Speech",
+          roles: ["synthesis"],
+          available: true,
+          unavailable_reason: null,
+          external_data: true,
+          data_destination: "OpenAI API",
+          streaming: true,
+          models: ["gpt-4o-mini-tts"],
+          default_model: "gpt-4o-mini-tts",
+          voices: [{ id: "coral", label: "Coral" }],
+          default_voice: "coral",
+          supports_language: false,
+          supports_keyterms: false,
+          supports_speed: true,
+        },
+        {
+          id: "elevenlabs",
+          label: "ElevenLabs Streaming TTS",
+          roles: ["synthesis"],
+          available: false,
+          unavailable_reason: "api_key_missing",
+          external_data: true,
+          data_destination: "ElevenLabs API",
+          streaming: true,
+          models: ["eleven_flash_v2_5"],
+          default_model: "eleven_flash_v2_5",
+          voices: [{ id: "EXAVITQu4vr4xnSDxMaL", label: "Sarah" }],
+          default_voice: "EXAVITQu4vr4xnSDxMaL",
+          supports_language: false,
+          supports_keyterms: false,
+          supports_speed: true,
+        },
+      ],
+    },
+  },
+}));
+
+vi.mock("@/lib/CapabilitiesContext", () => ({
+  useServerInfo: () => mocks.serverInfo,
+}));
+
+vi.mock("@/lib/host", async (importOriginal) => ({
+  ...(await importOriginal<typeof HostModule>()),
+  hostFetch: mocks.hostFetch,
+}));
+
+describe("SettingsVoiceSection", () => {
+  beforeEach(() => {
+    window.localStorage?.clear?.();
+    resetVoicePreferencesCache();
+    mocks.hostFetch.mockReset();
+    mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/v1/voice/capabilities") {
+        return { ok: true, json: async () => mocks.serverInfo.voice };
+      }
+      if (path === "/v1/settings/voice" && init?.method === "PUT") {
+        return { ok: true, json: async () => JSON.parse(String(init.body)) };
+      }
+      if (path === "/v1/settings/voice") {
+        return { ok: true, json: async () => DEFAULT_VOICE_PREFERENCES };
+      }
+      return { ok: false, status: 404 };
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("displays server provider readiness and saves cloud opt-in and keyterms", async () => {
+    render(
+      <MemoryRouter initialEntries={["/settings/voice"]}>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByTestId("voice-provider-status-openai")).toHaveTextContent("Ready");
+    expect(screen.getByTestId("voice-provider-status-elevenlabs")).toHaveTextContent(
+      "Set ELEVENLABS_API_KEY on the server",
+    );
+
+    const optInSwitch = screen.getByTestId("voice-cloud-opt-in-switch");
+    fireEvent.click(optInSwitch);
+
+    const keytermsInput = screen.getByTestId("voice-stt-keyterms-input");
+    fireEvent.change(keytermsInput, { target: { value: "Omnigent, Keel, pytest" } });
+    fireEvent.blur(keytermsInput);
+
+    await waitFor(() => {
+      const saved = readVoicePreferences();
+      expect(saved.cloud_opt_in).toBe(true);
+      expect(saved.stt_keyterms).toEqual(["Omnigent", "Keel", "pytest"]);
+    });
+  });
+});
