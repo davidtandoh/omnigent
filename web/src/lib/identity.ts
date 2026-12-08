@@ -609,9 +609,9 @@ export async function authenticatedFetch(
   if (currentUserId && currentUserId !== RESERVED_USER_LOCAL && !headers.has("X-Forwarded-Email")) {
     headers.set("X-Forwarded-Email", currentUserId);
   }
-  // Route host-scoped requests with that host's key; other requests may use
-  // the modal host for cache affinity. An explicit caller header wins.
-  // OSS ingress deployments opt in to this routing.
+  // A pinned key overrides the caller's header. Passing null skips automatic
+  // key selection so follow-up requests can stay on the keyless replica.
+  // With neither a pin nor a header, opted-in deployments derive a routing key.
   const url = typeof input === "string" ? input : input.toString();
   // Resolve this session's host BEFORE deriving the slice key below, so a fresh
   // session sub-path request keys to the right replica on the first attempt

@@ -1,6 +1,6 @@
 /**
- * Client-side voice preferences, server sync, provider resolution, and speech-safe
- * text sanitization for Dictation (STT) and Read Aloud (TTS).
+ * Client-side preferences and provider selection for dictation, read-aloud and conversation.
+ * Read-aloud filters reply text before synthesis.
  *
  * Non-secret settings only: API keys remain strictly on the server and are never
  * stored in localStorage or serialized to clients. Default posture preserves local

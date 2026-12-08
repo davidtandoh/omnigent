@@ -1,4 +1,4 @@
-"""Voice capabilities, server credentials, per-user settings and read-aloud routes."""
+"""Routes for voice capabilities, credentials, user settings, playback and live sessions."""
 
 from __future__ import annotations
 

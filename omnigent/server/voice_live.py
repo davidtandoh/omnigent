@@ -1016,7 +1016,8 @@ class VoiceLiveManager:
             async with asyncio.timeout(session.expires_at - time.monotonic()):
                 async for event in events:
                     kind = event.get("type")
-                    if kind not in {
+                    input_stable_id = event.get("input_stable_id")
+                    if input_stable_id is None or kind not in {
                         "response.in_progress",
                         "response.completed",
                         "response.incomplete",
@@ -1024,7 +1025,7 @@ class VoiceLiveManager:
                         "response.cancelled",
                     }:
                         continue
-                    receipt = session.receipts.get(event.get("input_stable_id"))
+                    receipt = session.receipts.get(input_stable_id)
                     if not receipt or receipt.status not in {"dispatching", "accepted"}:
                         continue
                     response = event.get("response")
@@ -1077,7 +1078,6 @@ class VoiceLiveManager:
             receipt.updated_at = time.time()
 
         result = await self._dispatch_receipt(session, receipt, auth_headers or {})
-        # Notify active OpenAI Realtime sideband that the operator confirmed and the turn was dispatched.
         if session.sideband_ws is not None and session.state == "active":
             notice = (
                 f"[System notice] Operator confirmed receipt {receipt.receipt_id}. "
@@ -1364,7 +1364,7 @@ def build_app_voice_live_manager(
         }
 
     async def _dispatch_turn(
-        actor_user_id: str | None,
+        _actor_user_id: str | None,
         target_session_id: str,
         instruction: str,
         stable_id: str,
