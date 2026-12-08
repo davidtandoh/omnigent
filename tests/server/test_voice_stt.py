@@ -166,6 +166,10 @@ def test_sanitize_text_for_speech_omits_code_tables_urls_and_secrets() -> None:
         "Password: `river maple cedar`",
         "Password: ``river `maple` cedar``",
         "> > ~~~py\n> > river maple cedar\n> > ~~~",
+        "1. ~~~sql\n   SELECT 'river maple cedar'\n   ~~~",
+        "1.\t~~~sql\n\tSELECT 'river maple cedar'\n\t~~~",
+        "> - ```sql\n>   SELECT 'river maple cedar'\n>   ```",
+        "`docker login --password 'river maple cedar'`",
         "postgresql+driver://river:maple@db.example.org/cedar",
     ):
         safe = sanitize_text_for_speech(private + "\nPublic summary")
@@ -357,21 +361,19 @@ async def test_openai_stt_contract_flow_revisions_dedup_and_commit(
         "turn_detection",
         "logging_default",
         "logging_override",
-        "expected_strategy",
         "expected_logging",
     ),
     [
-        ("manual", None, None, "manual", None),
-        ("server_vad", True, None, "vad", "true"),
-        ("server_vad", True, False, "vad", "false"),
+        ("manual", None, None, None),
+        (None, True, None, "true"),
+        ("manual", True, False, "false"),
     ],
 )
 async def test_elevenlabs_stt_contract_flow_revisions_and_delayed_commit(
     monkeypatch: pytest.MonkeyPatch,
-    turn_detection: str,
+    turn_detection: str | None,
     logging_default: bool | None,
     logging_override: bool | None,
-    expected_strategy: str,
     expected_logging: str | None,
 ) -> None:
     """ElevenLabs Scribe adapter sends xi-api-key, 16k PCM, replacement partials, commit."""
@@ -382,18 +384,12 @@ async def test_elevenlabs_stt_contract_flow_revisions_and_delayed_commit(
     captured_connect: dict[str, Any] = {}
     ws_holder: list[_ScriptedFakeWs] = []
 
-    silence_commit = asyncio.Event()
-
     def on_send(ws: _ScriptedFakeWs, msg: dict[str, Any]) -> None:
         if msg["message_type"] == "update_keyterms":
             assert msg["keyterms"] == ["Omnigent"]
             ws.push({"message_type": "keyterms_updated", "keyterm_count": 1})
-        elif msg.get("commit"):
-            if msg["audio_base_64"]:
-                silence_commit.set()
-            else:
-                text = "delayed VAD segment" if expected_strategy == "vad" else "committed tail"
-                ws.push({"message_type": "committed_transcript", "text": text})
+        elif msg.get("commit") and not msg["audio_base_64"]:
+            ws.push({"message_type": "committed_transcript", "text": "committed tail"})
 
     async def fake_connect(url: str, headers: dict[str, str], timeout: float) -> _ScriptedFakeWs:
         captured_connect["url"] = url
@@ -432,7 +428,7 @@ async def test_elevenlabs_stt_contract_flow_revisions_and_delayed_commit(
 
     query = parse_qs(urlsplit(captured_connect["url"]).query)
     assert query.get("keyterms") == (None if expected_logging == "false" else ["Omnigent"])
-    assert query["commit_strategy"] == [expected_strategy]
+    assert query["commit_strategy"] == ["manual"]
     assert query.get("enable_logging") == (
         [expected_logging] if expected_logging is not None else None
     )
@@ -455,20 +451,12 @@ async def test_elevenlabs_stt_contract_flow_revisions_and_delayed_commit(
         "message_type": "committed_transcript",
         "text": "Earlier segment.",
     }
+    await stream.feed_pcm16(bytes(10 * 16_000 * 2))
     ws.push(earlier)
     assert await asyncio.wait_for(anext(events_iter), timeout=2.0) == DictationStreamEvent(
         kind="final", text="Earlier segment."
     )
-    finish = asyncio.create_task(stream.finish())
-    if expected_strategy == "vad":
-        assert (
-            await asyncio.wait_for(anext(events_iter), timeout=2.0)
-        ).text == "delayed VAD segment"
-        await asyncio.wait_for(silence_commit.wait(), timeout=2)
-        ws.push({"message_type": "partial_transcript", "text": "committed"})
-        ws.push({"message_type": "committed_transcript", "text": "committed tail"})
-        ws.push({"message_type": "committed_transcript", "text": ""})
-    assert await asyncio.wait_for(finish, timeout=2) == ""
+    assert await asyncio.wait_for(stream.finish(), timeout=2) == ""
     assert [event.text async for event in events_iter if event.kind == "final"] == [
         "committed tail"
     ]
@@ -689,6 +677,41 @@ async def test_retention_must_be_confirmed_before_sending_audio(
     assert ws.closed and not ws.sent
 
 
+async def test_scribe_waits_for_every_requested_commit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(ELEVENLABS_API_KEY_ENV, "test-credential")
+    stop_commit = asyncio.Event()
+
+    def on_send(ws: _ScriptedFakeWs, message: dict[str, Any]) -> None:
+        if message["commit"] and not message["audio_base_64"]:
+            stop_commit.set()
+
+    ws = _ScriptedFakeWs(on_send=on_send)
+    ws.push({"message_type": "session_started"})
+
+    async def connect(*args: object) -> _ScriptedFakeWs:
+        return ws
+
+    provider = load_voice_config().elevenlabs
+    assert provider is not None
+    stream = ElevenLabsScribeSTTEngine(provider, ws_connector=connect).create_async_stream(
+        STTStreamOptions(turn_detection="manual")
+    )
+    await stream.start()
+    audio = bytes(60 * 16_000 * 2) + _pcm_chunk([123] * 1_600)
+    await stream.feed_pcm16(audio)
+    finish = asyncio.create_task(stream.finish())
+    await asyncio.wait_for(stop_commit.wait(), timeout=2)
+    ws.push({"message_type": "committed_transcript", "text": ""})
+    ws.push({"message_type": "committed_transcript", "text": "Earlier words."})
+    events = stream.events()
+    assert (await asyncio.wait_for(anext(events), timeout=2)).text == "Earlier words."
+    assert not finish.done()
+    ws.push({"message_type": "committed_transcript", "text": "Final words."})
+    assert await asyncio.wait_for(finish, timeout=2) == ""
+    assert [event.text async for event in events] == ["Final words."]
+    assert b"".join(base64.b64decode(msg["audio_base_64"]) for msg in ws.sent) == audio
+
+
 @pytest.mark.parametrize("failure", ["timeout", "queue_overflow"])
 async def test_delayed_scribe_final_does_not_confirm_later_audio(
     monkeypatch: pytest.MonkeyPatch, failure: str
@@ -713,6 +736,7 @@ async def test_delayed_scribe_final_does_not_confirm_later_audio(
     stream = engine.create_async_stream()
     stream._stop_timeout_s = 0.05
     await stream.start()
+    await stream.feed_pcm16(bytes(30 * 16_000 * 2))
     await stream.feed_pcm16(_pcm_chunk([250] * 16000))
     with pytest.raises(VoiceProviderError) as raised:
         await stream.finish()
@@ -733,6 +757,16 @@ def test_profiles_cannot_require_zero_retention_for_openai(role: str, logging_sc
     }
     cfg = load_voice_config({"voice": {"profiles": {"mixed": profile}}})
     assert "mixed" not in cfg.profiles
+
+
+@pytest.mark.parametrize(
+    ("provider", "mode"),
+    [("openai", "semantic_vad"), ("elevenlabs", "semantic_vad"), ("elevenlabs", "server_vad")],
+)
+def test_unsupported_turn_detection_excludes_profile(provider: str, mode: str) -> None:
+    role = {"provider": provider, "turn_detection": mode}
+    cfg = load_voice_config({"voice": {"profiles": {"unsupported": {"transcription": role}}}})
+    assert "unsupported" not in cfg.profiles
 
 
 def test_explicit_openai_vad_requires_a_compatible_model(monkeypatch: pytest.MonkeyPatch) -> None:

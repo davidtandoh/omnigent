@@ -34,6 +34,7 @@ from omnigent.server.server_config import (
 from omnigent.server.voice import (
     VoiceServerConfig,
     default_voice_settings,
+    load_voice_config,
     normalize_voice_settings,
 )
 
@@ -150,6 +151,8 @@ class UserSettingsStore:
     ) -> dict[str, Any]:
         """Merge the edited fields into the caller's current settings."""
         preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+        if config is None:
+            config = load_voice_config()
         initial = "{}"
 
         def write(session: Session) -> dict[str, Any]:
@@ -160,7 +163,28 @@ class UserSettingsStore:
                 key=VOICE_SETTINGS_PREFERENCE_KEY,
                 initial=initial,
             )
-            normalized = normalize_voice_settings(_decode_voice_settings(raw, config) | settings)
+            merged = _decode_voice_settings(raw, config) | settings
+            for role_key, role_attr in (("stt", "transcription"), ("tts", "synthesis")):
+                profile_key = f"{role_key}_profile"
+                if profile_key not in settings:
+                    continue
+                profile_id = settings[profile_key]
+                if isinstance(profile_id, str):
+                    profile_id = profile_id.strip()
+                if profile_id == "custom":
+                    continue
+                profile = config.profiles.get(profile_id) if isinstance(profile_id, str) else None
+                role = getattr(profile, role_attr, None)
+                if role is None:
+                    raise ValueError(f"Unknown {role_attr} profile.")
+                provider_key = f"{role_key}_provider"
+                if (
+                    provider_key in settings
+                    and settings[provider_key].strip().lower() != role.provider
+                ):
+                    raise ValueError(f"The selected {role_attr} profile uses another provider.")
+                merged[provider_key] = role.provider
+            normalized = normalize_voice_settings(merged)
             encoded = json.dumps(normalized, sort_keys=True)
             if len(encoded.encode("utf-8")) > _MAX_VOICE_SETTINGS_BYTES:
                 raise ValueError("Voice settings payload exceeds size limit")

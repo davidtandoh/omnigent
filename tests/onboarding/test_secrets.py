@@ -190,6 +190,28 @@ def test_confirmed_delete_attempts_both_backends(
     assert secrets.load_secret(name) is None
 
 
+def test_legacy_keyring_deletion_does_not_reactivate_file_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.voice import load_voice_config
+
+    secrets.store_secret("cursor", "superseded-key")
+    secrets.store_secret("voice_openai_api_key", "file-voice-key")
+    monkeypatch.delenv("OMNIGENT_DISABLE_KEYRING")
+    keychain: dict[str, str] = {}
+    monkeypatch.setattr(keyring, "get_password", lambda service, name: keychain.get(name))
+    monkeypatch.setattr(
+        keyring, "set_password", lambda service, name, key: keychain.update({name: key})
+    )
+    monkeypatch.setattr(keyring, "delete_password", lambda service, name: keychain.pop(name))
+    secrets.store_secret("cursor", "current-key")
+    assert secrets.load_secret("cursor") == "current-key"
+    secrets.delete_secret("cursor")
+    assert secrets.load_secret("cursor") is None
+    provider = load_voice_config().openai
+    assert provider and provider.resolve_api_key() == "file-voice-key"
+
+
 def test_file_secret_removal_without_keyring(monkeypatch: pytest.MonkeyPatch) -> None:
     secrets.store_secret("cursor", "file-key")
     monkeypatch.delenv("OMNIGENT_DISABLE_KEYRING")

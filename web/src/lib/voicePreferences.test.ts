@@ -383,6 +383,10 @@ describe("sanitizeTextForSpeech", () => {
     "Password: `river maple cedar`",
     "Password: ``river `maple` cedar``",
     "> > ~~~python\n> > river maple cedar\n> > ~~~",
+    "1. ~~~sql\n   SELECT 'river maple cedar'\n   ~~~",
+    "1.\t~~~sql\n\tSELECT 'river maple cedar'\n\t~~~",
+    "> - ```sql\n>   SELECT 'river maple cedar'\n>   ```",
+    "`docker login --password 'river maple cedar'`",
     "postgresql+driver://river:maple@db.example.org/cedar",
   ])("omits private Markdown and URLs from local and cloud speech", (privateText) => {
     const speech = sanitizeTextForSpeech(privateText + "\nPublic summary");

@@ -499,7 +499,17 @@ def test_voice_settings_persistence_round_trip(voice_store: UserSettingsStore) -
         updated = tc.put("/v1/settings/voice", json={"tts_speed": 1.1}).json()
         assert updated["cloud_opt_in"] is False
         assert updated["stt_profile"] == "device"
+        assert updated["stt_provider"] == "sherpa"
         assert updated["tts_profile"] == "custom"
+        conflict = tc.put(
+            "/v1/settings/voice",
+            json={"tts_profile": "device", "tts_provider": "elevenlabs", "cloud_opt_in": True},
+        )
+        assert conflict.status_code == 400
+        assert tc.get("/v1/settings/voice").json() == updated
+        selected = tc.put("/v1/settings/voice", json={"tts_profile": "device"})
+        assert selected.status_code == 200
+        assert selected.json()["tts_provider"] == "browser"
 
 
 def test_voice_provider_credential_write_only_lifecycle_and_admin_guard(

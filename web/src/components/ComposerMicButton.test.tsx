@@ -20,7 +20,7 @@ import { ALT_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
 import { useApproveHotkey } from "@/hooks/useApproveHotkey";
 import type { AnyBlock } from "@/lib/blocks";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
-import type { ServerInfo } from "@/lib/capabilities";
+import { parseVoiceCapabilities, type ServerInfo } from "@/lib/capabilities";
 import * as identity from "@/lib/identity";
 import * as voicePreferences from "@/lib/voicePreferences";
 import type { DictationSessionEvents, DictationStartOptions } from "@/lib/dictation";
@@ -187,7 +187,7 @@ describe("ComposerMicButton", () => {
           : Response.json({
               enabled: true,
               profiles: [],
-              transcription_providers: [],
+              transcription_providers: [{ id: "sherpa", available: true }],
               synthesis_providers: [],
             }),
       );
@@ -230,6 +230,41 @@ describe("ComposerMicButton", () => {
           fireEvent.click(retry);
           expect(sessionStartMock).toHaveBeenCalledOnce();
         }
+      } finally {
+        fetch.mockRestore();
+        voicePreferences.resetVoicePreferencesCache();
+      }
+    },
+  );
+  it.each(["browser", "server", "unresolved"])(
+    "resolves %s dictation on servers without voice settings",
+    async (destination) => {
+      vi.mocked(voicePreferences.useVoiceInputReady).mockRestore();
+      voicePreferences.resetVoicePreferencesCache();
+      const fetch = vi.spyOn(identity, "authenticatedFetch").mockImplementation(
+        async (path) =>
+          new Response(null, {
+            status: destination === "unresolved" && path === "/v1/settings/voice" ? 503 : 404,
+          }),
+      );
+      try {
+        await act(async () => {
+          if (destination === "server") renderServerMode();
+          else render(<ComposerMicButton onTranscript={vi.fn()} />);
+        });
+        const mic = screen.getByRole("button", { name: "Voice dictation" });
+        if (destination === "unresolved") expect(mic).toBeDisabled();
+        else expect(mic).toBeEnabled();
+        fireEvent.click(mic);
+        if (destination === "unresolved") {
+          expect(startSpy).not.toHaveBeenCalled();
+          expect(sessionStartMock).not.toHaveBeenCalled();
+        } else if (destination === "browser") expect(startSpy).toHaveBeenCalledOnce();
+        else {
+          expect(sessionStartMock).toHaveBeenCalledOnce();
+          expect(sessionStartMock.mock.calls[0][2]).toBeUndefined();
+        }
+        expect(voicePreferences.confirmedVoiceSettings()).toBeNull();
       } finally {
         fetch.mockRestore();
         voicePreferences.resetVoicePreferencesCache();
@@ -960,23 +995,39 @@ describe("ComposerMicButton (server dictation)", () => {
     }
   });
 
-  it("passes the selected server profile to the dictation transport", async () => {
-    const prefs = vi.spyOn(voicePreferences, "useVoicePreferences").mockReturnValue({
-      ...voicePreferences.DEFAULT_VOICE_PREFERENCES,
-      stt_provider: "sherpa",
-      stt_profile: "manual",
-    });
-    try {
-      renderServerMode();
-      await clickMic();
-      expect(sessionStartMock.mock.calls[0][2]).toMatchObject({
-        profile: "manual",
-        provider: "sherpa",
+  it.each(["sherpa", "remote"])(
+    "opens the selected %s transport only when advertised",
+    async (provider) => {
+      const prefs = vi.spyOn(voicePreferences, "useVoicePreferences").mockReturnValue({
+        ...voicePreferences.DEFAULT_VOICE_PREFERENCES,
+        stt_provider: provider,
+        stt_profile: provider === "sherpa" ? "manual" : "custom",
       });
-    } finally {
-      prefs.mockRestore();
-    }
-  });
+      const caps = vi.spyOn(voicePreferences, "useLiveVoiceCapabilities").mockReturnValue(
+        parseVoiceCapabilities({
+          enabled: true,
+          profiles: [{ id: "manual", transcription: { provider: "sherpa" } }],
+          transcription_providers: [{ id: "sherpa", available: true }],
+          synthesis_providers: [],
+        }),
+      );
+      try {
+        renderServerMode();
+        await clickMic();
+        if (provider === "remote") {
+          expect(sessionStartMock).not.toHaveBeenCalled();
+          expect(showToastMock).toHaveBeenCalledWith(
+            "Server does not advertise the selected dictation provider.",
+          );
+        } else {
+          expect(sessionStartMock.mock.calls[0][2]).toMatchObject({ profile: "manual", provider });
+        }
+      } finally {
+        caps.mockRestore();
+        prefs.mockRestore();
+      }
+    },
+  );
 
   it("renders nothing when neither Web Speech nor the server can help", () => {
     const { container } = renderServerMode({}, NO_DICTATION_INFO);

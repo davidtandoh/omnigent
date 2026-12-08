@@ -722,15 +722,15 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
         self._api_key = api_key
         self._options = options
         self._carry_byte = b""
-        self._stop_commit_sent = False
-        self._drained = False
+        self._uncommitted_bytes = 0
+        self._pending_commits = 0
 
     def _build_url(self) -> str:
         ws_base = to_websocket_base_url(self._base_url)
         params: dict[str, str | tuple[str, ...] | None] = {
             "model_id": self._options.model,
             "audio_format": "pcm_16000",
-            "commit_strategy": "manual" if self._options.turn_detection == "manual" else "vad",
+            "commit_strategy": "manual",
         }
         if self._options.enable_logging is not None:
             params["enable_logging"] = str(self._options.enable_logging).lower()
@@ -821,6 +821,14 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
                 self._check_event(event)
                 kind = event.get("message_type")
                 if kind == "session_started" and not waiting_for_keyterms:
+                    config = event.get("config")
+                    if (
+                        isinstance(config, Mapping)
+                        and config.get("commit_strategy", "manual") != "manual"
+                    ):
+                        raise VoiceProviderError(
+                            "invalid_turn_detection", "ElevenLabs did not accept manual commits."
+                        )
                     if self._options.enable_logging is not False or not self._options.keyterms:
                         break
                     await self._ws.send(
@@ -881,14 +889,13 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
         if kind == "partial_transcript":
             self._emit_partial(str(event.get("text") or "").strip())
         elif kind == "committed_transcript":
-            text = event["text"]
-            self._emit_final(text)
-            if self._stop_commit_sent:
-                if not text.strip() or (
-                    self._options.turn_detection == "manual"
-                    and self._audio_bytes_sent < ELEVENLABS_MANUAL_WINDOW_BYTES
-                ):
-                    self._drained = True
+            if not self._pending_commits:
+                raise VoiceProviderError(
+                    "unexpected_commit", "ElevenLabs returned an unexpected transcript segment."
+                )
+            self._emit_final(event["text"])
+            self._pending_commits -= 1
+            if not self._pending_commits:
                 self._finish_event.set()
 
     async def feed_pcm16(self, data: bytes) -> None:
@@ -904,9 +911,19 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
         if not buf:
             return
 
-        await self._send_chunk(buf, commit=False)
+        offset = 0
+        while offset < len(buf):
+            size = min(len(buf) - offset, ELEVENLABS_MANUAL_WINDOW_BYTES - self._uncommitted_bytes)
+            self._uncommitted_bytes += size
+            commit = self._uncommitted_bytes == ELEVENLABS_MANUAL_WINDOW_BYTES
+            await self._send_chunk(buf[offset : offset + size], commit=commit)
+            offset += size
 
     async def _send_chunk(self, data: bytes, *, commit: bool) -> None:
+        if commit:
+            self._uncommitted_bytes = 0
+            self._pending_commits += 1
+            self._finish_event.clear()
         try:
             await self._ws.send(
                 json.dumps(
@@ -924,19 +941,10 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
             ) from exc
 
     async def _flush(self) -> None:
-        if self._audio_bytes_sent < 2:
-            return
-        self._stop_commit_sent = True
-        await self._send_chunk(b"", commit=True)
-        await self._finish_event.wait()
-        if self._error:
-            raise self._error
-        if not self._drained:
-            self._finish_event.clear()
-            await self._send_chunk(bytes(ELEVENLABS_PCM_RATE * 2), commit=True)
-            while not self._drained and not self._error:
-                await self._finish_event.wait()
-                self._finish_event.clear()
+        if self._uncommitted_bytes:
+            await self._send_chunk(b"", commit=True)
+        if self._pending_commits:
+            await self._finish_event.wait()
 
 
 class OpenAIRealtimeSTTEngine:

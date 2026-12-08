@@ -127,6 +127,11 @@ _SAFE_LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
 # Speech-safe text sanitization patterns.
 _FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
 _QUOTE_PREFIX_RE = re.compile(r"^(?: {0,3}>[ \t]?)+")
+_LIST_PREFIX_RE = re.compile(r"^[ \t]*(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)+")
+_CLI_SECRET_RE = re.compile(
+    r"""(?i)(?<![\w-])--[\w-]*(?:password|passwd|token|secret|api[_-]?key|credential)[ \t]+"""
+    r"""(?:(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|(?:'[^'\n]*'|"(?:\\.|[^"\\\n])*"|\\[^\n]|[^\s'"`\\])+)"""
+)
 _CODE_SECRET_RE = re.compile(
     r"""(?i)(?<![\w.-])[\w.-]*(?:token|api(?:[_-]|[ \t]+)?key|secret|password|credential)"""
     r"""\b["']?\s*[:=]\s*(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)"""
@@ -190,7 +195,7 @@ def build_tls_ssl_context(url: str) -> ssl.SSLContext:
 def _load_stored_voice_secret(secret_name: str) -> str | None:
     from omnigent.onboarding import secrets
 
-    stored = secrets.load_secret(secret_name)
+    stored = secrets.load_secret(secret_name, include_file_if_missing=True)
     return stored.strip() if stored and stored.strip() else None
 
 
@@ -228,6 +233,8 @@ def _resolve_secret_with_source(
         try:
             from omnigent.onboarding.provider_config import resolve_secret
 
+            if secret_name and api_key_ref == f"keychain:{secret_name}":
+                return _load_stored_voice_secret(secret_name), "config"
             value = resolve_secret(api_key_ref).strip()
             if value:
                 return value, "config"
@@ -406,9 +413,13 @@ def effective_tts_speed(provider: str, speed: float) -> float:
 
 
 def resolve_turn_detection(provider: str, model: str, requested: str | None) -> str:
-    if provider == PROVIDER_OPENAI and model == OPENAI_LIVE_TRANSCRIPTION_MODEL:
+    if provider == PROVIDER_ELEVENLABS or (
+        provider == PROVIDER_OPENAI and model == OPENAI_LIVE_TRANSCRIPTION_MODEL
+    ):
         if requested is not None and requested != "manual":
-            raise ValueError("The selected OpenAI transcription model requires manual commits.")
+            raise ValueError(
+                "The selected transcription provider and model require manual commits."
+            )
         return "manual"
     if requested is not None and requested not in VALID_TURN_DETECTION_MODES:
         raise ValueError("Unsupported voice turn detection setting.")
@@ -416,7 +427,7 @@ def resolve_turn_detection(provider: str, model: str, requested: str | None) -> 
 
 
 def _parse_role(
-    raw: Any, *, profile_logging: bool | None, openai_stt_model: str | None = None
+    raw: Any, *, profile_logging: bool | None, stt_defaults: Mapping[str, str] | None = None
 ) -> VoiceRoleSpec | None:
     if not isinstance(raw, Mapping):
         return None
@@ -444,19 +455,16 @@ def _parse_role(
     if isinstance(speed_raw, (int, float)) and not isinstance(speed_raw, bool):
         speed = effective_tts_speed(provider, float(speed_raw))
     turn_raw = raw.get("turn_detection")
-    turn_detection = (
-        turn_raw.strip().lower()
-        if isinstance(turn_raw, str) and turn_raw.strip().lower() in VALID_TURN_DETECTION_MODES
-        else None
-    )
+    turn_detection = turn_raw.strip().lower() if isinstance(turn_raw, str) else None
+    if "turn_detection" in raw and turn_detection not in VALID_TURN_DETECTION_MODES:
+        raise ValueError("Unsupported voice turn detection setting.")
     role_logging = _enabled(raw["enable_logging"]) if "enable_logging" in raw else None
-    if provider == PROVIDER_OPENAI:
-        if profile_logging is False or role_logging is False:
-            raise ValueError("OpenAI voice does not support the enable_logging setting.")
-        if openai_stt_model is not None:
-            turn_detection = resolve_turn_detection(
-                provider, model or openai_stt_model, turn_detection
-            )
+    if provider == PROVIDER_OPENAI and (profile_logging is False or role_logging is False):
+        raise ValueError("OpenAI voice does not support the enable_logging setting.")
+    if stt_defaults and provider in stt_defaults:
+        turn_detection = resolve_turn_detection(
+            provider, model or stt_defaults[provider], turn_detection
+        )
     return VoiceRoleSpec(
         provider=provider,
         model=model,
@@ -600,6 +608,9 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
     profiles: dict[str, VoiceProfileSpec] = {}
     raw_profiles = voice_cfg.get("profiles")
     if isinstance(raw_profiles, Mapping):
+        stt_defaults = {
+            cfg.provider_id: cfg.default_stt_model for cfg in (openai_cfg, elevenlabs_cfg)
+        }
         for profile_id, raw_profile in raw_profiles.items():
             pid = str(profile_id).strip()
             if (
@@ -622,7 +633,7 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
                 transcription = _parse_role(
                     raw_profile.get("transcription"),
                     profile_logging=profile_logging,
-                    openai_stt_model=openai_cfg.default_stt_model,
+                    stt_defaults=stt_defaults,
                 )
                 synthesis = _parse_role(
                     raw_profile.get("synthesis"), profile_logging=profile_logging
@@ -1073,13 +1084,22 @@ def _omit_markdown_blocks(text: str) -> str:
     idx = 0
     fence = ""
     fence_depth = 0
+    list_indent = 0
     while idx < len(lines):
         line = lines[idx]
         prefix = _QUOTE_PREFIX_RE.match(line)
         depth = prefix[0].count(">") if prefix else 0
-        marker = _FENCE_RE.match(line[prefix.end() :] if prefix else line)
-        if depth < fence_depth:
+        content = (line[prefix.end() :] if prefix else line).expandtabs(4)
+        if depth < fence_depth or (
+            fence
+            and depth == fence_depth
+            and list_indent
+            and content.strip()
+            and len(content) - len(content.lstrip(" ")) < list_indent
+        ):
             fence = ""
+        list_prefix = _LIST_PREFIX_RE.match(content) if not fence else None
+        marker = _FENCE_RE.match(content[list_prefix.end() :] if list_prefix else content)
         if fence:
             if (
                 depth == fence_depth
@@ -1093,6 +1113,7 @@ def _omit_markdown_blocks(text: str) -> str:
         if marker:
             fence = marker[1]
             fence_depth = depth
+            list_indent = list_prefix.end() if list_prefix else 0
             out.append("Code block omitted.")
             idx += 1
             continue
@@ -1116,6 +1137,7 @@ def sanitize_text_for_speech(text: str) -> str:
     cleaned = _omit_markdown_blocks(cleaned)
     cleaned = _FORMATTED_LABEL_RE.sub(r"\2\3", cleaned)
     cleaned = _CODE_SECRET_RE.sub("redacted secret", cleaned)
+    cleaned = _CLI_SECRET_RE.sub("redacted secret", cleaned)
     cleaned = _SPEECH_AUTHORIZATION_RE.sub("redacted secret", cleaned)
     cleaned = _MARKDOWN_LINK_RE.sub(r"\1", cleaned)
     cleaned = _BARE_URL_RE.sub("link", cleaned)

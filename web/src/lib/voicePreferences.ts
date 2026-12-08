@@ -140,9 +140,9 @@ export function voiceScopeKey(): string {
 function newVoiceState(scope: string) {
   return {
     scope,
-    preferences: null as VoicePreferences | null,
+    preferences: undefined as VoicePreferences | null | undefined,
     draft: null as VoicePreferences | null,
-    capabilities: null as VoiceCapabilities | null,
+    capabilities: undefined as VoiceCapabilities | null | undefined,
     revision: 0,
     capabilityRevision: 0,
     loadingStarted: false,
@@ -191,7 +191,7 @@ function isCurrent(owner: ReturnType<typeof newVoiceState>): boolean {
 export function useLiveVoiceCapabilities(): VoiceCapabilities | null {
   return useSyncExternalStore(
     subscribe,
-    () => (state && isCurrent(state) ? state.capabilities : null),
+    () => (state && isCurrent(state) ? (state.capabilities ?? null) : null),
     () => null,
   );
 }
@@ -208,7 +208,11 @@ export function confirmedVoiceSettings() {
 export function useVoiceInputReady(): boolean {
   return useSyncExternalStore(
     subscribe,
-    () => confirmedVoiceSettings() !== null,
+    () =>
+      confirmedVoiceSettings() !== null ||
+      Boolean(
+        state && isCurrent(state) && state.preferences === null && state.capabilities === null,
+      ),
     () => false,
   );
 }
@@ -241,11 +245,14 @@ export function useVoicePreferences(includeDraft = false): VoicePreferences {
   useEffect(() => {
     if (scope !== voiceScopeKey()) return;
     const owner = currentState(scope);
-    if (!owner.loadingStarted && (!owner.preferences || !owner.capabilities)) {
+    if (
+      !owner.loadingStarted &&
+      (owner.preferences === undefined || owner.capabilities === undefined)
+    ) {
       owner.loadingStarted = true;
       void Promise.all([
-        owner.preferences ?? fetchVoiceSettings(),
-        owner.capabilities ?? fetchVoiceCapabilities(),
+        owner.preferences === undefined && fetchVoiceSettings(),
+        owner.capabilities === undefined && fetchVoiceCapabilities(),
       ]).finally(() => {
         owner.loadingStarted = false;
       });
@@ -267,7 +274,13 @@ export async function fetchVoiceSettings(): Promise<VoicePreferences | null> {
   const version = ++owner.revision;
   try {
     const res = await authenticatedFetch("/v1/settings/voice");
-    if (!res.ok) return null;
+    if (!res.ok) {
+      if (res.status === 404 && isCurrent(owner) && version === owner.revision) {
+        owner.preferences = null;
+        notifyListeners();
+      }
+      return null;
+    }
     const saved = parseServerPreferences(await res.json());
     if (!isCurrent(owner) || version !== owner.revision) return null;
     owner.preferences = saved;
@@ -314,10 +327,16 @@ export async function fetchVoiceCapabilities(): Promise<VoiceCapabilities | null
   const version = ++owner.capabilityRevision;
   try {
     const res = await authenticatedFetch("/v1/voice/capabilities");
-    if (!res.ok) return null;
+    if (!res.ok) {
+      if (res.status === 404 && isCurrent(owner) && version === owner.capabilityRevision) {
+        owner.capabilities = null;
+        notifyListeners();
+      }
+      return null;
+    }
     const caps = parseVoiceCapabilities(await res.json());
     if (!isCurrent(owner) || version !== owner.capabilityRevision) return null;
-    owner.capabilities = caps;
+    owner.capabilities = caps ?? undefined;
     notifyListeners();
     return caps;
   } catch {
@@ -442,6 +461,8 @@ function selectionBlockedReason(
     if (profile === "custom" && !caps.custom_cloud_allowed)
       return "Select a server-authorized voice profile in Settings → Voice.";
   }
+  if (role === "transcription" && provider !== "auto" && provider !== "browser" && !descriptor)
+    return "Server does not advertise the selected dictation provider.";
   return descriptor && !descriptor.available
     ? unavailableReasonText(descriptor.unavailable_reason, provider)
     : null;
@@ -563,6 +584,9 @@ export function resolveEffectiveTts(
 }
 
 const QUOTE_PREFIX_RE = /^(?: {0,3}>[ \t]?)+/;
+const LIST_PREFIX_RE = /^[ \t]*(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)+/;
+const CLI_SECRET_RE =
+  /(?<![\w-])--[\w-]*(?:password|passwd|token|secret|api[_-]?key|credential)[ \t]+(?:(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|(?:'[^'\n]*'|"(?:\\.|[^"\\\n])*"|\\[^\n]|[^\s'"`\\])+)/gi;
 const FENCE_RE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
 const FORMATTED_LABEL_RE = /(\*\*|__)([\w .-]+)([:=]?)\1/g;
 const PRIVATE_KEY_RE =
@@ -583,18 +607,35 @@ const BULLET_RE = /(^|\n)[ \t]*[-*+][ \t]+/g;
 const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
 const EMPHASIS_RE = /(\*\*|__|\*|~~)/g;
 
+function markdownColumns(prefix: string): number {
+  let column = 0;
+  for (const character of prefix) column += character === "\t" ? 4 - (column % 4) : 1;
+  return column;
+}
+
 function omitMarkdownBlocks(text: string): string {
   const lines = text.split(/\r\n?|\n/);
   const out: string[] = [];
   let i = 0;
   let fence = "";
   let fenceDepth = 0;
+  let listIndent = 0;
   while (i < lines.length) {
     const line = lines[i];
     const prefix = QUOTE_PREFIX_RE.exec(line)?.[0] ?? "";
     const depth = prefix.split(">").length - 1;
-    const marker = FENCE_RE.exec(line.slice(prefix.length));
-    if (depth < fenceDepth) fence = "";
+    const content = line.slice(prefix.length);
+    if (
+      depth < fenceDepth ||
+      (fence &&
+        depth === fenceDepth &&
+        listIndent &&
+        content.trim() &&
+        markdownColumns(/^[ \t]+/.exec(content)?.[0] ?? "") < listIndent)
+    )
+      fence = "";
+    const listPrefix = !fence ? (LIST_PREFIX_RE.exec(content)?.[0] ?? "") : "";
+    const marker = FENCE_RE.exec(content.slice(listPrefix.length));
     if (fence) {
       if (depth === fenceDepth && marker && marker[1].startsWith(fence) && !marker[2].trim())
         fence = "";
@@ -604,6 +645,7 @@ function omitMarkdownBlocks(text: string): string {
     if (marker) {
       fence = marker[1];
       fenceDepth = depth;
+      listIndent = markdownColumns(listPrefix);
       out.push("Code block omitted.");
       i++;
       continue;
@@ -645,6 +687,7 @@ export function sanitizeTextForSpeech(text: string): {
   let cleaned = omitMarkdownBlocks(text.replace(PRIVATE_KEY_RE, "Redacted private key."))
     .replace(FORMATTED_LABEL_RE, "$2$3")
     .replace(AUTHORIZATION_RE, "redacted secret")
+    .replace(CLI_SECRET_RE, "redacted secret")
     .replace(NAMED_SECRET_RE, "redacted secret")
     .replace(MARKDOWN_LINK_RE, "$1")
     .replace(BARE_URL_RE, "link")

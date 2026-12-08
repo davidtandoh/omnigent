@@ -189,7 +189,7 @@ def store_secret(name: str, value: str, *, require_keyring_confirmation: bool = 
     _update_file_secret(name, value)
 
 
-def load_secret(name: str) -> str | None:
+def load_secret(name: str, *, include_file_if_missing: bool = False) -> str | None:
     """Return the secret stored under *name*, or ``None`` if absent.
 
     Tries the OS keychain when enabled; on a :class:`keyring.errors.KeyringError`
@@ -205,7 +205,7 @@ def load_secret(name: str) -> str | None:
     if _use_keyring():
         try:
             stored: str | None = keyring.get_password(_KEYRING_SERVICE, name)
-            if stored is not None:
+            if stored is not None or not include_file_if_missing:
                 return stored
         except keyring.errors.NoKeyringError:
             pass
