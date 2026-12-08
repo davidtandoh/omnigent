@@ -5733,6 +5733,12 @@ class QueuedEvent(_SSEEventBase):
 
 
 class _InputLifecycleEvent(_SSEEventBase):
+    """Base lifecycle event carrying the originating user input's stable ID.
+
+    :param input_stable_id: Optional client- or voice-supplied stable identifier
+        linking the response lifecycle event back to the submitted user message.
+    """
+
     input_stable_id: str | None = None
 
 

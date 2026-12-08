@@ -267,6 +267,7 @@ import {
 } from "@/hooks/useWorkspaceChangedFiles";
 import { ComposerMicButton, type ComposerMicButtonHandle } from "@/components/ComposerMicButton";
 import { VoiceConversationPanel } from "@/components/VoiceConversationPanel";
+import { useLiveVoiceCapabilities, useVoiceScope } from "@/lib/voicePreferences";
 import { ComposerAttachments } from "@/components/ComposerAttachments";
 import { ComposerLocalReviewChips } from "@/components/composer/ComposerLocalReviewChips";
 import { isSubagentRoutingSession } from "@/components/CostRoutingControl";
@@ -2843,12 +2844,21 @@ function ComposerImpl(
   // While dictation listens, Esc cancels the take instead of interrupting the turn.
   const [dictating, setDictating] = useState(false);
   // Session-scoped voice conversation dock (Turn-based cascaded / OpenAI Realtime).
+  const voiceCaps = useLiveVoiceCapabilities();
+  const voiceScope = useVoiceScope();
+  const voiceEnabled = voiceCaps?.enabled !== false;
   const [voiceConversationOpen, setVoiceConversationOpen] = useState(false);
   const [voiceDockMicActive, setVoiceDockMicActive] = useState(false);
   useEffect(() => {
     setVoiceConversationOpen(false);
     setVoiceDockMicActive(false);
-  }, [conversationId]);
+  }, [conversationId, voiceScope]);
+  useEffect(() => {
+    if (isReadOnly || composerLockedByBtw || !voiceEnabled) {
+      setVoiceConversationOpen(false);
+      setVoiceDockMicActive(false);
+    }
+  }, [composerLockedByBtw, isReadOnly, voiceEnabled]);
   // On mobile, programmatic focus immediately summons the software keyboard.
   // Keep desktop's fast-type affordance, but let mobile users explicitly tap
   // the composer when switching back from Terminal or changing sessions.
@@ -4548,43 +4558,47 @@ function ComposerImpl(
           </ComposerWorkspaceBar>
         )}
       </div>
-      {voiceConversationOpen && composerSession?.id && !isReadOnly && !composerLockedByBtw && (
-        <div className={cn("mx-auto", COMPOSER_COLUMN_WIDTH)}>
-          <VoiceConversationPanel
-            key={composerSession.id}
-            sessionId={composerSession.id}
-            sessionLabel={composerSession.title || composerSession.id}
-            isAgentRunning={isWorking}
-            sendDisabled={
-              disabled ||
-              isReadOnly ||
-              sendDisabledReason !== null ||
-              hasPendingElicitation ||
-              composerLockedByBtw
-            }
-            onSendTurn={(text, targetId, stableId) => {
-              const state = useChatStore.getState();
-              if (
-                state.conversationId !== targetId ||
+      {voiceEnabled &&
+        voiceConversationOpen &&
+        composerSession?.id &&
+        !isReadOnly &&
+        !composerLockedByBtw && (
+          <div className={cn("mx-auto", COMPOSER_COLUMN_WIDTH)}>
+            <VoiceConversationPanel
+              key={`${composerSession.id}:${voiceScope}`}
+              sessionId={composerSession.id}
+              sessionLabel={composerSession.title || composerSession.id}
+              isAgentRunning={isWorking}
+              sendDisabled={
                 disabled ||
                 isReadOnly ||
-                composerLockedByBtw ||
                 sendDisabledReason !== null ||
-                hasPendingOwnElicitation(state.blocks, targetId)
-              )
-                return;
-              return onSend(text, undefined, undefined, stableId);
-            }}
-            onInterruptAgent={isWorking ? onStop : undefined}
-            onBeforeMicStart={() => micRef.current?.endTake()}
-            onMicActiveChange={setVoiceDockMicActive}
-            onClose={() => {
-              setVoiceDockMicActive(false);
-              setVoiceConversationOpen(false);
-            }}
-          />
-        </div>
-      )}
+                hasPendingElicitation ||
+                composerLockedByBtw
+              }
+              onSendTurn={(text, targetId, stableId) => {
+                const state = useChatStore.getState();
+                if (
+                  state.conversationId !== targetId ||
+                  disabled ||
+                  isReadOnly ||
+                  composerLockedByBtw ||
+                  sendDisabledReason !== null ||
+                  hasPendingOwnElicitation(state.blocks, targetId)
+                )
+                  return;
+                return onSend(text, undefined, undefined, stableId);
+              }}
+              onInterruptAgent={isWorking ? onStop : undefined}
+              onBeforeMicStart={() => micRef.current?.endTake()}
+              onMicActiveChange={setVoiceDockMicActive}
+              onClose={() => {
+                setVoiceDockMicActive(false);
+                setVoiceConversationOpen(false);
+              }}
+            />
+          </div>
+        )}
       <ChatComposer
         appearance={isMobile ? "glass" : "default"}
         hasContent={
@@ -4954,13 +4968,8 @@ function ComposerImpl(
                 ref={micRef}
                 className="size-8 md:size-7"
                 enableHotkey
-                disabled={
-                  disabled ||
-                  isReadOnly ||
-                  hasPendingElicitation ||
-                  composerLockedByBtw ||
-                  voiceDockMicActive
-                }
+                disabled={disabled || isReadOnly || hasPendingElicitation || composerLockedByBtw}
+                externalMicActive={voiceDockMicActive}
                 onVoiceStart={() => {
                   voiceSnapshotRef.current = value;
                 }}
@@ -4999,7 +5008,7 @@ function ComposerImpl(
                   submit({ voiceDraft, resetNativeInputSession: true });
                 }}
               />
-              {composerSession?.id && !isReadOnly && !composerLockedByBtw && (
+              {voiceEnabled && composerSession?.id && !isReadOnly && !composerLockedByBtw && (
                 <TooltipProvider>
                   <Tooltip>
                     <TooltipTrigger asChild>

@@ -16,20 +16,25 @@ import { clientRoutingKey, SLICE_KEY_PARAM } from "./routingKey";
 import { getSessionHost, isHostKeyless } from "./sessionHost";
 import { apiErrorFromResponse } from "./sessionsApi";
 
+export type VoiceDelegationReceiptStatus =
+  | "pending_confirmation"
+  | "dispatching"
+  | "accepted"
+  | "denied"
+  | "completed"
+  | "failed"
+  | "incomplete"
+  | "uncertain"
+  | "cancelled";
+
 export interface VoiceDelegationReceipt {
   receipt_id: string;
   idempotency_key: string;
   voice_session_id: string;
   target_session_id: string;
   action: string;
-  status:
-    | "pending_confirmation"
-    | "dispatching"
-    | "accepted"
-    | "denied"
-    | "completed"
-    | "uncertain"
-    | "cancelled";
+  status: VoiceDelegationReceiptStatus;
+  turn_status?: string | null;
   instruction: string;
   message_preview: string;
   session_item_id: string | null;
@@ -80,7 +85,34 @@ export interface StartVoiceLiveOptions {
   callbacks?: VoiceLiveCallbacks;
 }
 
+export class VoiceLiveHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "VoiceLiveHttpError";
+    this.status = status;
+  }
+}
+
+export function isStaleVoiceSessionError(error: unknown): boolean {
+  return (
+    error instanceof VoiceLiveHttpError &&
+    (error.status === 400 || error.status === 403 || error.status === 404)
+  );
+}
+
+interface VoiceLiveSessionConfig {
+  targetSessionId: string;
+  model: string | null;
+  voice: string | null;
+  profile: string | null;
+  instructions: string | null;
+}
+
 const ICE_GATHER_TIMEOUT_MS = 1_500;
+export const ICE_DISCONNECT_GRACE_MS = 5_000;
+export const SNAPSHOT_READY_TIMEOUT_MS = 15_000;
 
 async function parseErrorDetail(res: Response, fallback: string): Promise<string> {
   try {
@@ -115,6 +147,21 @@ async function waitForIceGathering(pc: RTCPeerConnection, signal?: AbortSignal):
   });
 }
 
+function normalizeConfig(
+  options: Pick<
+    StartVoiceLiveOptions,
+    "targetSessionId" | "model" | "voice" | "profile" | "instructions"
+  >,
+): VoiceLiveSessionConfig {
+  return {
+    targetSessionId: options.targetSessionId,
+    model: options.model ?? null,
+    voice: options.voice ?? null,
+    profile: options.profile ?? null,
+    instructions: options.instructions ?? null,
+  };
+}
+
 export function supportsWebRtcLive(): boolean {
   return (
     typeof window !== "undefined" &&
@@ -128,6 +175,7 @@ export class VoiceLiveClient {
   readonly voiceSessionId: string;
   private readonly path: string;
   private readonly routingKey: string | null | undefined;
+  private readonly config: VoiceLiveSessionConfig;
   private transport: AbortController | null = null;
   private mediaStream: MediaStream | null = null;
   private dataChannel: RTCDataChannel | null = null;
@@ -135,10 +183,35 @@ export class VoiceLiveClient {
   private ended = false;
   private connectedBefore = false;
 
-  private constructor(id: string, routingKey: string | null | undefined) {
+  private constructor(
+    id: string,
+    routingKey: string | null | undefined,
+    config: VoiceLiveSessionConfig,
+  ) {
     this.voiceSessionId = id;
     this.path = `/v1/voice/sessions/${encodeURIComponent(id)}`;
     this.routingKey = routingKey;
+    this.config = config;
+  }
+
+  get isEnded(): boolean {
+    return this.ended;
+  }
+
+  matchesOptions(
+    options: Pick<
+      StartVoiceLiveOptions,
+      "targetSessionId" | "model" | "voice" | "profile" | "instructions"
+    >,
+  ): boolean {
+    const next = normalizeConfig(options);
+    return (
+      this.config.targetSessionId === next.targetSessionId &&
+      this.config.model === next.model &&
+      this.config.voice === next.voice &&
+      this.config.profile === next.profile &&
+      this.config.instructions === next.instructions
+    );
   }
 
   static async start(options: StartVoiceLiveOptions): Promise<VoiceLiveClient> {
@@ -153,32 +226,43 @@ export class VoiceLiveClient {
           : (host ?? clientRoutingKey());
     }
     options.signal?.throwIfAborted();
-    const created = await authenticatedFetch(
-      "/v1/voice/sessions",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          target_session_id: options.targetSessionId,
-          profile: options.profile,
-          model: options.model,
-          voice: options.voice,
-          ...(options.instructions ? { instructions: options.instructions } : {}),
-        }),
-      },
-      routingKey,
-    );
-    if (!created.ok)
-      throw new Error(await parseErrorDetail(created, "Could not create live voice session."));
+    const created = await authenticatedFetch("/v1/voice/sessions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: options.signal,
+      pinnedRoutingKey: routingKey,
+      body: JSON.stringify({
+        target_session_id: options.targetSessionId,
+        profile: options.profile,
+        model: options.model,
+        voice: options.voice,
+        ...(options.instructions ? { instructions: options.instructions } : {}),
+      }),
+    });
+    if (!created.ok) {
+      throw new VoiceLiveHttpError(
+        created.status,
+        await parseErrorDetail(created, "Could not create live voice session."),
+      );
+    }
     const snapshot = (await created.json()) as VoiceLiveSessionSnapshot;
-    const client = new VoiceLiveClient(snapshot.voice_session_id, routingKey);
+    const client = new VoiceLiveClient(
+      snapshot.voice_session_id,
+      routingKey,
+      normalizeConfig(options),
+    );
     if (options.signal?.aborted) {
       await client.close();
       options.signal.throwIfAborted();
     }
     options.onSession?.(client);
     options.callbacks?.onSnapshot?.(snapshot);
-    await client.connect(options);
+    try {
+      await client.connect(options);
+    } catch (err) {
+      await client.close();
+      throw err;
+    }
     return client;
   }
 
@@ -192,16 +276,26 @@ export class VoiceLiveClient {
     let audio: HTMLAudioElement | undefined = audioElement ?? undefined;
     let ownsAudio = false;
     let deadline: ReturnType<typeof setTimeout> | undefined;
+    let snapshotTimer: ReturnType<typeof setTimeout> | undefined;
+    let iceGraceTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearIceGraceTimer = () => {
+      if (iceGraceTimer !== undefined) {
+        clearTimeout(iceGraceTimer);
+        iceGraceTimer = undefined;
+      }
+    };
     const abort = () => transport.abort(signal?.reason);
-    const drop = () => {
+    const drop = (reason = "Live voice disconnected. Microphone released.") => {
       if (transport.signal.aborted) return;
-      transport.abort(new Error("Live voice disconnected. Microphone released."));
+      transport.abort(new Error(reason));
       callbacks?.onConnectionState?.({ state: "disconnected", sideband_connected: false });
     };
     transport.signal.addEventListener(
       "abort",
       () => {
         clearTimeout(deadline);
+        clearTimeout(snapshotTimer);
+        clearIceGraceTimer();
         signal?.removeEventListener("abort", abort);
         this.transport = null;
         this.mediaStream?.getTracks().forEach((track) => track.stop());
@@ -225,15 +319,18 @@ export class VoiceLiveClient {
 
     try {
       if (this.connectedBefore) {
-        const snapshot = await authenticatedFetch(
-          this.path,
-          { signal: transport.signal },
-          this.routingKey,
-        );
+        const snapshot = await authenticatedFetch(this.path, {
+          signal: transport.signal,
+          pinnedRoutingKey: this.routingKey,
+        });
         if (!snapshot.ok) {
-          if (snapshot.status === 403 || snapshot.status === 404)
+          if (snapshot.status === 400 || snapshot.status === 403 || snapshot.status === 404) {
             callbacks?.onConnectionState?.({ state: "unavailable" });
-          throw new Error(await parseErrorDetail(snapshot, "Voice session unavailable."));
+          }
+          throw new VoiceLiveHttpError(
+            snapshot.status,
+            await parseErrorDetail(snapshot, "Voice session unavailable."),
+          );
         }
       }
       this.connectedBefore = true;
@@ -245,14 +342,22 @@ export class VoiceLiveClient {
       const socket = new WebSocket(resolveWebSocketUrl(url, { unkeyed: this.routingKey === null }));
       ws = socket;
       const snapshotReady = new Promise<void>((resolve, reject) => {
-        const rejectOnAbort = () => reject(transport.signal.reason);
+        const rejectOnAbort = () =>
+          reject(
+            transport.signal.reason instanceof Error
+              ? transport.signal.reason
+              : new Error("Live voice connection aborted."),
+          );
         transport.signal.addEventListener("abort", rejectOnAbort, { once: true });
+        snapshotTimer = setTimeout(() => {
+          drop("Timed out waiting for live voice session snapshot.");
+        }, SNAPSHOT_READY_TIMEOUT_MS);
         socket.onclose = (event) => {
           if (transport.signal.aborted) return;
           drop();
           if (event.code === 1008) callbacks?.onConnectionState?.({ state: "unavailable" });
         };
-        socket.onerror = drop;
+        socket.onerror = () => drop();
         socket.onmessage = (msg) => {
           if (transport.signal.aborted || typeof msg.data !== "string") return;
           let frame: Record<string, unknown>;
@@ -264,8 +369,13 @@ export class VoiceLiveClient {
           }
           if (frame.type === "snapshot") {
             const snapshot = frame.session as VoiceLiveSessionSnapshot;
+            clearTimeout(snapshotTimer);
+            snapshotTimer = undefined;
             clearTimeout(deadline);
-            deadline = setTimeout(drop, Math.max(0, snapshot.expires_in_s * 1000));
+            deadline = undefined;
+            if (Number.isFinite(snapshot.expires_in_s) && snapshot.expires_in_s >= 0) {
+              deadline = setTimeout(drop, Math.max(0, snapshot.expires_in_s * 1000));
+            }
             callbacks?.onSnapshot?.(snapshot);
             transport.signal.removeEventListener("abort", rejectOnAbort);
             resolve();
@@ -318,11 +428,58 @@ export class VoiceLiveClient {
       });
       transport.signal.throwIfAborted();
       pc = new RTCPeerConnection();
+      const scheduleTransientDisconnect = () => {
+        if (iceGraceTimer !== undefined) return;
+        iceGraceTimer = setTimeout(() => {
+          iceGraceTimer = undefined;
+          if (transport.signal.aborted || !pc) return;
+          const iceBad =
+            pc.iceConnectionState === "disconnected" ||
+            pc.iceConnectionState === "failed" ||
+            pc.iceConnectionState === "closed";
+          const connBad =
+            pc.connectionState === "disconnected" ||
+            pc.connectionState === "failed" ||
+            pc.connectionState === "closed";
+          if (iceBad || connBad) drop();
+        }, ICE_DISCONNECT_GRACE_MS);
+      };
+      const maybeClearTransientDisconnect = () => {
+        if (!pc) return;
+        const iceHealthy =
+          pc.iceConnectionState === "connected" ||
+          pc.iceConnectionState === "completed" ||
+          pc.iceConnectionState === "new" ||
+          pc.iceConnectionState === "checking" ||
+          pc.iceConnectionState === undefined;
+        const connHealthy =
+          pc.connectionState === "connected" ||
+          pc.connectionState === "new" ||
+          pc.connectionState === "connecting" ||
+          pc.connectionState === undefined;
+        if (iceHealthy && connHealthy) clearIceGraceTimer();
+      };
       pc.onconnectionstatechange = () => {
-        if (["failed", "closed", "disconnected"].includes(pc!.connectionState)) drop();
+        const state = pc?.connectionState;
+        if (state === "failed" || state === "closed") {
+          clearIceGraceTimer();
+          drop();
+        } else if (state === "disconnected") {
+          scheduleTransientDisconnect();
+        } else if (state === "connected") {
+          maybeClearTransientDisconnect();
+        }
       };
       pc.oniceconnectionstatechange = () => {
-        if (["failed", "closed", "disconnected"].includes(pc!.iceConnectionState)) drop();
+        const state = pc?.iceConnectionState;
+        if (state === "failed" || state === "closed") {
+          clearIceGraceTimer();
+          drop();
+        } else if (state === "disconnected") {
+          scheduleTransientDisconnect();
+        } else if (state === "connected" || state === "completed") {
+          maybeClearTransientDisconnect();
+        }
       };
       if (!audio) {
         audio = document.createElement("audio");
@@ -359,19 +516,21 @@ export class VoiceLiveClient {
       await pc.setLocalDescription(offer);
       await waitForIceGathering(pc, transport.signal);
       transport.signal.throwIfAborted();
-      const response = await authenticatedFetch(
-        `${this.path}/negotiate`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: transport.signal,
-          body: JSON.stringify({ sdp: pc.localDescription?.sdp ?? offer.sdp }),
-        },
-        this.routingKey,
-      );
+      const response = await authenticatedFetch(`${this.path}/negotiate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: transport.signal,
+        pinnedRoutingKey: this.routingKey,
+        body: JSON.stringify({ sdp: pc.localDescription?.sdp ?? offer.sdp }),
+      });
       if (!response.ok) {
-        if (response.status === 404) callbacks?.onConnectionState?.({ state: "unavailable" });
-        throw new Error(await parseErrorDetail(response, "Live voice negotiation failed."));
+        if (response.status === 400 || response.status === 403 || response.status === 404) {
+          callbacks?.onConnectionState?.({ state: "unavailable" });
+        }
+        throw new VoiceLiveHttpError(
+          response.status,
+          await parseErrorDetail(response, "Live voice negotiation failed."),
+        );
       }
       const answer = await response.json();
       transport.signal.throwIfAborted();
@@ -413,8 +572,7 @@ export class VoiceLiveClient {
   async confirmReceipt(receiptId: string): Promise<VoiceDelegationReceipt | null> {
     const res = await authenticatedFetch(
       `${this.path}/receipts/${encodeURIComponent(receiptId)}/confirm`,
-      { method: "POST" },
-      this.routingKey,
+      { method: "POST", pinnedRoutingKey: this.routingKey },
     );
     if (!res.ok) {
       throw new Error(await parseErrorDetail(res, `Could not confirm dispatch (${res.status})`));
@@ -427,8 +585,7 @@ export class VoiceLiveClient {
   async cancelReceipt(receiptId: string): Promise<VoiceDelegationReceipt | null> {
     const res = await authenticatedFetch(
       `${this.path}/receipts/${encodeURIComponent(receiptId)}/cancel`,
-      { method: "POST" },
-      this.routingKey,
+      { method: "POST", pinnedRoutingKey: this.routingKey },
     );
     if (!res.ok) {
       throw new Error(await parseErrorDetail(res, `Could not cancel dispatch (${res.status})`));
@@ -442,6 +599,9 @@ export class VoiceLiveClient {
     if (this.ended) return;
     this.ended = true;
     this.transport?.abort();
-    await authenticatedFetch(this.path, { method: "DELETE" }, this.routingKey).catch(() => {});
+    await authenticatedFetch(this.path, {
+      method: "DELETE",
+      pinnedRoutingKey: this.routingKey,
+    }).catch(() => {});
   }
 }

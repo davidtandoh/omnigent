@@ -264,10 +264,12 @@ export class DictationSession {
 
     let ws: WebSocket | null = null;
     let audioContext: AudioContext | null = null;
+    let markClosed: (() => void) | null = null;
     let released = false;
     const release = () => {
       if (released) return;
       released = true;
+      if (ws && markClosed) ws.removeEventListener("close", markClosed);
       for (const track of mediaStream.getTracks()) track.stop();
       if (audioContext && audioContext.state !== "closed") void audioContext.close();
       ws?.close();
@@ -283,7 +285,7 @@ export class DictationSession {
       // handler-swap in the constructor would otherwise never see it and
       // start() would resolve a dead session that silently drops audio.
       let closedDuringSetup = false;
-      const markClosed = () => {
+      markClosed = () => {
         closedDuringSetup = true;
       };
       ws.addEventListener("close", markClosed);
@@ -309,6 +311,8 @@ export class DictationSession {
       mute.connect(audioContext.destination);
 
       ws.removeEventListener("close", markClosed);
+      markClosed = null;
+      if (signal?.aborted) throw new DOMException("Dictation cancelled", "AbortError");
       if (closedDuringSetup || ws.readyState !== WebSocket.OPEN) {
         throw new Error("dictation connection closed during setup");
       }
@@ -407,9 +411,15 @@ export class DictationSession {
  * or timeout.
  */
 function waitForReady(ws: WebSocket, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException("Dictation cancelled", "AbortError"));
+  }
   return new Promise((resolve, reject) => {
     const finish = (error?: Error) => {
       clearTimeout(timer);
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
       signal?.removeEventListener("abort", abort);
       if (error) reject(error);
       else resolve();

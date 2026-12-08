@@ -94,4 +94,80 @@ describe("DictationSession startup cancellation", () => {
     expect(stop).toHaveBeenCalledTimes(1);
     expect(socket).not.toHaveBeenCalled();
   });
+
+  it("aborts after audioWorklet.addModule and closes AudioContext, mediaStream, and WebSocket", async () => {
+    const stopTrack = vi.fn();
+    vi.stubGlobal("navigator", {
+      mediaDevices: {
+        getUserMedia: vi.fn().mockResolvedValue({ getTracks: () => [{ stop: stopTrack }] }),
+      },
+    });
+    const wsClose = vi.fn();
+    let createdWs: {
+      onmessage: ((ev: MessageEvent) => void) | null;
+      onerror: (() => void) | null;
+      onclose: ((ev: CloseEvent) => void) | null;
+      close: typeof wsClose;
+    } | null = null;
+    class FakeWs extends EventTarget {
+      static OPEN = 1;
+      readyState = 1;
+      binaryType = "";
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: ((ev: CloseEvent) => void) | null = null;
+      close = wsClose;
+    }
+    vi.stubGlobal(
+      "WebSocket",
+      Object.assign(
+        function MockWebSocket() {
+          const instance = new FakeWs();
+          createdWs = instance;
+          return instance;
+        },
+        { OPEN: 1 },
+      ),
+    );
+    vi.stubGlobal(
+      "URL",
+      class extends URL {
+        static override createObjectURL = () => "blob:worklet-test";
+      },
+    );
+
+    let resolveAddModule!: () => void;
+    const audioClose = vi.fn().mockResolvedValue(undefined);
+    class FakeAudioContext {
+      state = "running";
+      audioWorklet = {
+        addModule: vi.fn(
+          () =>
+            new Promise<void>((resolve) => {
+              resolveAddModule = resolve;
+            }),
+        ),
+      };
+      close = audioClose;
+    }
+    vi.stubGlobal("AudioContext", FakeAudioContext);
+
+    const controller = new AbortController();
+    const startPromise = DictationSession.start(
+      { onPartial: vi.fn(), onFinal: vi.fn(), onError: vi.fn() },
+      controller.signal,
+    );
+
+    await vi.waitFor(() => expect(createdWs?.onmessage).toBeTypeOf("function"));
+    createdWs!.onmessage!(new MessageEvent("message", { data: '{"type":"ready"}' }));
+    await vi.waitFor(() => expect(resolveAddModule).toBeTypeOf("function"));
+
+    controller.abort();
+    resolveAddModule();
+
+    await expect(startPromise).rejects.toMatchObject({ name: "AbortError" });
+    expect(stopTrack).toHaveBeenCalledOnce();
+    expect(audioClose).toHaveBeenCalledOnce();
+    expect(wsClose).toHaveBeenCalledOnce();
+  });
 });

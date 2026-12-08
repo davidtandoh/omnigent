@@ -600,11 +600,16 @@ async function _isWrongReplica(res: Response): Promise<boolean> {
   }
 }
 
+export interface AuthenticatedRequestInit extends RequestInit {
+  /** Pin this request to a specific routing slice key, or `null` to force keyless routing. */
+  pinnedRoutingKey?: string | null;
+}
+
 export async function authenticatedFetch(
   input: RequestInfo | URL,
-  init?: RequestInit,
-  pinnedRoutingKey?: string | null,
+  options?: AuthenticatedRequestInit,
 ): Promise<Response> {
+  const { pinnedRoutingKey, ...init } = options ?? {};
   const headers = new Headers(init?.headers);
   if (currentUserId && currentUserId !== RESERVED_USER_LOCAL && !headers.has("X-Forwarded-Email")) {
     headers.set("X-Forwarded-Email", currentUserId);

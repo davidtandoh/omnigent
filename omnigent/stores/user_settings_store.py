@@ -166,9 +166,10 @@ class UserSettingsStore:
             merged = _decode_voice_settings(raw, config) | settings
             for role_key, role_attr in (("stt", "transcription"), ("tts", "synthesis")):
                 profile_key = f"{role_key}_profile"
-                if profile_key not in settings:
+                provider_key = f"{role_key}_provider"
+                if profile_key not in settings and provider_key not in settings:
                     continue
-                profile_id = settings[profile_key]
+                profile_id = merged.get(profile_key)
                 if isinstance(profile_id, str):
                     profile_id = profile_id.strip()
                 if profile_id == "custom":
@@ -176,14 +177,29 @@ class UserSettingsStore:
                 profile = config.profiles.get(profile_id) if isinstance(profile_id, str) else None
                 role = getattr(profile, role_attr, None)
                 if role is None:
-                    raise ValueError(f"Unknown {role_attr} profile.")
-                provider_key = f"{role_key}_provider"
+                    if profile_key in settings:
+                        raise ValueError(f"Unknown {role_attr} profile.")
+                    continue
                 if (
                     provider_key in settings
+                    and isinstance(settings[provider_key], str)
                     and settings[provider_key].strip().lower() != role.provider
                 ):
                     raise ValueError(f"The selected {role_attr} profile uses another provider.")
-                merged[provider_key] = role.provider
+                if profile_key in settings:
+                    merged[provider_key] = role.provider
+            if "conversation_profile" in settings:
+                conv_profile_id = merged.get("conversation_profile")
+                if isinstance(conv_profile_id, str):
+                    conv_profile_id = conv_profile_id.strip()
+                if conv_profile_id != "custom":
+                    conv_profile = (
+                        config.profiles.get(conv_profile_id)
+                        if isinstance(conv_profile_id, str)
+                        else None
+                    )
+                    if conv_profile is None or conv_profile.conversation is None:
+                        raise ValueError("Unknown conversation profile.")
             normalized = normalize_voice_settings(merged)
             encoded = json.dumps(normalized, sort_keys=True)
             if len(encoded.encode("utf-8")) > _MAX_VOICE_SETTINGS_BYTES:
