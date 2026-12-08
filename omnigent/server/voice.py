@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 
 import certifi
 
+from omnigent.errors import OmnigentError
 from omnigent.models.model_fallbacks import OPENAI_VOICE_SYNTHESIS, OPENAI_VOICE_TRANSCRIPTION
 from omnigent.process_logging import redact_log_text
 from omnigent.server.dictation import (
@@ -31,7 +32,6 @@ from omnigent.server.dictation import (
     engine_availability,
     get_engine_availability_by_name,
 )
-from omnigent.server.ws_origin import origin_hostname_is_loopback
 
 # Built-in provider IDs.
 PROVIDER_AUTO = "auto"
@@ -81,12 +81,11 @@ DEFAULT_OPENAI_VOICES: tuple[tuple[str, str], ...] = (
     ("ash", "Ash"),
     ("ballad", "Ballad"),
     ("echo", "Echo"),
-    ("fable", "Fable"),
-    ("nova", "Nova"),
-    ("onyx", "Onyx"),
     ("sage", "Sage"),
     ("shimmer", "Shimmer"),
     ("verse", "Verse"),
+    ("marin", "Marin"),
+    ("cedar", "Cedar"),
 )
 
 DEFAULT_ELEVENLABS_STT_MODELS: tuple[str, ...] = (
@@ -102,7 +101,6 @@ DEFAULT_ELEVENLABS_TTS_MODELS: tuple[str, ...] = (
 # Curated ElevenLabs built-in voice IDs paired with human labels.
 DEFAULT_ELEVENLABS_VOICES: tuple[tuple[str, str], ...] = (
     ("EXAVITQu4vr4xnSDxMaL", "Sarah"),
-    ("21m00Tcm4TlvDq8ikWAM", "Rachel"),
     ("JBFqnCBsd6RMkjVDRZzb", "George"),
     ("N2lVS1w4EtoT3dr4eOWO", "Callum"),
     ("pNInz6obpgDQGcFmaJgB", "Adam"),
@@ -130,6 +128,7 @@ _SAFE_LANGUAGE_RE = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$")
 _FENCED_CODE_RE = re.compile(
     r"(^|\n)[ \t]*(?:```|~~~)[^\n]*\n[\s\S]*?(?:\n[ \t]*(?:```|~~~)[ \t]*(?=\n|$)|$)"
 )
+_INDENTED_CODE_RE = re.compile(r"(?m)^(?:(?: {4}|\t)[^\n]*(?:\n|$))+")
 _PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
     re.IGNORECASE,
@@ -152,73 +151,40 @@ _INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 _HEADING_PREFIX_RE = re.compile(r"(^|\n)[ \t]*#{1,6}[ \t]+")
 _BLOCKQUOTE_PREFIX_RE = re.compile(r"(^|\n)[ \t]*>[ \t]?")
 _LIST_BULLET_RE = re.compile(r"(^|\n)[ \t]*[-*+][ \t]+")
-_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
 _EMPHASIS_RE = re.compile(r"(\*\*|__|\*|~~)")
 _MULTI_SPACE_RE = re.compile(r"[ \t]{2,}")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    lowered = raw.strip().lower()
-    if lowered in {"1", "true", "yes", "on"}:
-        return True
-    if lowered in {"0", "false", "no", "off"}:
-        return False
-    return default
+def _enabled(value: object) -> bool:
+    return value is True or (
+        isinstance(value, str) and value.strip().lower() in {"1", "true", "yes", "on"}
+    )
 
 
 def validate_provider_url(url: str, *, allow_ws: bool = False) -> str:
-    """Validate a voice transport URL.
-
-    Non-loopback endpoints must use TLS (``https://`` or ``wss://``) so
-    credentials and audio never traverse the network in plaintext.
-    """
     cleaned = url.strip().rstrip("/")
     parsed = urlparse(cleaned)
-    allowed_schemes = {"https", "http"}
-    if allow_ws:
-        allowed_schemes.update({"wss", "ws"})
-    if parsed.scheme not in allowed_schemes or not parsed.netloc:
-        raise ValueError(f"invalid provider base URL: {url!r}")
-    if parsed.scheme in {"http", "ws"} and not origin_hostname_is_loopback(cleaned):
-        raise ValueError("non-loopback voice provider URLs must use TLS (https:// or wss://)")
+    if not parsed.hostname or parsed.scheme not in ({"https", "wss"} if allow_ws else {"https"}):
+        raise ValueError("Voice provider URLs require TLS.")
     return cleaned
 
 
 def to_websocket_base_url(base_url: str) -> str:
-    """Convert an ``http(s)://`` or ``ws(s)://`` base URL into its WebSocket scheme."""
-    validated = validate_provider_url(base_url, allow_ws=True)
-    if validated.startswith("https://"):
-        return "wss://" + validated[len("https://") :]
-    if validated.startswith("http://"):
-        return "ws://" + validated[len("http://") :]
-    return validated
+    return validate_provider_url(base_url, allow_ws=True).replace("https://", "wss://", 1)
 
 
-def build_tls_ssl_context(url: str) -> ssl.SSLContext | None:
-    """Return a verified TLS context for ``https://``/``wss://`` URLs, else ``None``."""
-    parsed = urlparse(url)
-    if parsed.scheme in {"https", "wss"}:
-        return ssl.create_default_context(cafile=certifi.where())
-    if not origin_hostname_is_loopback(url):
-        raise ValueError("refusing unencrypted non-loopback voice connection")
-    return None
+def build_tls_ssl_context(url: str) -> ssl.SSLContext:
+    validate_provider_url(url, allow_ws=True)
+    return ssl.create_default_context(cafile=certifi.where())
 
 
-def _load_stored_voice_secret(secret_name: str | None) -> str | None:
-    """Read a voice credential from Omnigent's server secret store (keychain / 0600 file)."""
-    if not secret_name:
-        return None
-    try:
-        from omnigent.onboarding import secrets
+def _load_stored_voice_secret(secret_name: str) -> str | None:
+    from omnigent.onboarding import secrets
 
-        stored = secrets.load_secret(secret_name)
-        return stored.strip() if isinstance(stored, str) and stored.strip() else None
-    except Exception:  # noqa: BLE001 - inaccessible keyring falls back cleanly to env/unconfigured
-        return None
+    stored = secrets.load_secret(secret_name)
+    return stored.strip() if stored and stored.strip() else None
 
 
 def store_voice_credential(provider_id: str, api_key: str) -> None:
@@ -261,7 +227,10 @@ def _resolve_secret_with_source(
         except Exception:  # noqa: BLE001 - missing secret reports unavailable, not crash
             return None, "config"
         return None, "config"
-    stored = _load_stored_voice_secret(secret_name)
+    try:
+        stored = _load_stored_voice_secret(secret_name) if secret_name else None
+    except (OmnigentError, OSError, ValueError):
+        return None, "unavailable"
     if stored:
         return stored, "keychain"
     for var in env_vars:
@@ -297,11 +266,16 @@ class CloudProviderConfig:
     default_tts_model: str
     voices: tuple[VoiceOption, ...]
     default_voice: str
+    enable_logging: bool | None = None
     timeout_s: float = 15.0
 
     @property
     def secret_name(self) -> str | None:
         return VOICE_SECRET_NAMES.get(self.provider_id)
+
+    @property
+    def config_owns_stored_key(self) -> bool:
+        return self.api_key_ref is not None and self.api_key_ref == f"keychain:{self.secret_name}"
 
     def credential(self) -> tuple[str | None, str]:
         return _resolve_secret_with_source(
@@ -332,6 +306,7 @@ class VoiceRoleSpec:
     keyterms: tuple[str, ...] = ()
     speed: float | None = None
     turn_detection: str | None = None
+    enable_logging: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"provider": self.provider}
@@ -374,10 +349,14 @@ class VoiceServerConfig:
 
     enabled: bool = True
     allow_cloud: bool = True
+    custom_cloud_granted: bool = False
     default_profile: str = DEFAULT_VOICE_PROFILE
     profiles: dict[str, VoiceProfileSpec] = field(default_factory=dict)
     openai: CloudProviderConfig | None = None
     elevenlabs: CloudProviderConfig | None = None
+
+    def custom_cloud_allowed(self, single_user: bool) -> bool:
+        return self.enabled and self.allow_cloud and (single_user or self.custom_cloud_granted)
 
     def cloud_provider(self, name: str) -> CloudProviderConfig | None:
         return {PROVIDER_OPENAI: self.openai, PROVIDER_ELEVENLABS: self.elevenlabs}.get(name)
@@ -413,7 +392,13 @@ def _coerce_voices(raw: Any, fallback: tuple[tuple[str, str], ...]) -> tuple[Voi
     return tuple(VoiceOption(id=vid, label=label) for vid, label in fallback)
 
 
-def _parse_role(raw: Any) -> VoiceRoleSpec | None:
+def effective_tts_speed(provider: str, speed: float) -> float:
+    minimum = 0.7 if provider == PROVIDER_ELEVENLABS else MIN_TTS_SPEED
+    maximum = {PROVIDER_ELEVENLABS: 1.2, PROVIDER_OPENAI: 1.5}.get(provider, MAX_TTS_SPEED)
+    return round(max(minimum, min(maximum, speed)), 2)
+
+
+def _parse_role(raw: Any, *, profile_logging: bool | None) -> VoiceRoleSpec | None:
     if not isinstance(raw, Mapping):
         return None
     provider = str(raw.get("provider", "")).strip().lower()
@@ -438,7 +423,7 @@ def _parse_role(raw: Any) -> VoiceRoleSpec | None:
     speed_raw = raw.get("speed")
     speed: float | None = None
     if isinstance(speed_raw, (int, float)) and not isinstance(speed_raw, bool):
-        speed = max(MIN_TTS_SPEED, min(MAX_TTS_SPEED, float(speed_raw)))
+        speed = effective_tts_speed(provider, float(speed_raw))
     turn_raw = raw.get("turn_detection")
     turn_detection = (
         turn_raw.strip().lower()
@@ -453,6 +438,9 @@ def _parse_role(raw: Any) -> VoiceRoleSpec | None:
         keyterms=keyterms,
         speed=speed,
         turn_detection=turn_detection,
+        enable_logging=_enabled(raw["enable_logging"])
+        if "enable_logging" in raw
+        else profile_logging,
     )
 
 
@@ -470,7 +458,7 @@ def _parse_cloud_provider(
     default_voices: tuple[tuple[str, str], ...],
 ) -> CloudProviderConfig:
     cfg = raw if isinstance(raw, Mapping) else {}
-    enabled = cfg.get("enabled", True) is not False
+    enabled = _enabled(cfg.get("enabled", True))
     api_key_ref_raw = cfg.get("api_key_ref")
     api_key_ref = (
         api_key_ref_raw.strip()
@@ -538,6 +526,7 @@ def _parse_cloud_provider(
         voices=voices,
         default_voice=default_voice,
         timeout_s=min(timeout_s, 60.0),
+        enable_logging=_enabled(cfg["enable_logging"]) if "enable_logging" in cfg else None,
     )
 
 
@@ -545,9 +534,11 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
     """Resolve the server's voice configuration from YAML config and env vars."""
     raw_voice = server_config.get("voice") if isinstance(server_config, Mapping) else None
     voice_cfg = raw_voice if isinstance(raw_voice, Mapping) else {}
-    enabled = voice_cfg.get("enabled", True) is not False
-    allow_cloud_cfg = voice_cfg.get("allow_cloud", True) is not False
-    allow_cloud = allow_cloud_cfg and _env_bool(ALLOW_CLOUD_ENV, True)
+    enabled = _enabled(voice_cfg.get("enabled", True))
+    cloud_env = os.environ.get(ALLOW_CLOUD_ENV)
+    allow_cloud = _enabled(voice_cfg.get("allow_cloud", True)) and (
+        cloud_env is None or _enabled(cloud_env)
+    )
 
     providers_cfg = (
         voice_cfg.get("providers") if isinstance(voice_cfg.get("providers"), Mapping) else {}
@@ -590,17 +581,26 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
                 if isinstance(raw_profile.get("label"), str)
                 else ""
             ) or pid.replace("-", " ").replace("_", " ").title()
+            profile_logging = (
+                _enabled(raw_profile["enable_logging"])
+                if "enable_logging" in raw_profile
+                else None
+            )
             profiles[pid] = VoiceProfileSpec(
                 id=pid,
                 label=label,
-                transcription=_parse_role(raw_profile.get("transcription")),
-                synthesis=_parse_role(raw_profile.get("synthesis")),
+                transcription=_parse_role(
+                    raw_profile.get("transcription"), profile_logging=profile_logging
+                ),
+                synthesis=_parse_role(
+                    raw_profile.get("synthesis"), profile_logging=profile_logging
+                ),
             )
 
     if DEFAULT_VOICE_PROFILE not in profiles:
         profiles[DEFAULT_VOICE_PROFILE] = VoiceProfileSpec(
             id=DEFAULT_VOICE_PROFILE,
-            label="Local / Browser (Default)",
+            label="Automatic dictation / local read-aloud",
             transcription=VoiceRoleSpec(provider=PROVIDER_AUTO),
             synthesis=VoiceRoleSpec(provider=PROVIDER_BROWSER),
         )
@@ -615,6 +615,7 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
     return VoiceServerConfig(
         enabled=enabled,
         allow_cloud=allow_cloud,
+        custom_cloud_granted=_enabled(voice_cfg.get("allow_cloud")) or _enabled(cloud_env),
         default_profile=default_profile,
         profiles=profiles,
         openai=openai_cfg,
@@ -626,6 +627,7 @@ def voice_capabilities(
     server_config: Mapping[str, Any] | None = None,
     *,
     can_manage_credentials: bool = False,
+    single_user: bool = False,
 ) -> dict[str, Any]:
     """Return a sanitized capability document safe to expose to clients.
 
@@ -644,13 +646,15 @@ def voice_capabilities(
         key, source = provider.credential()
         reason = provider.disabled_reason(voice_enabled=cfg.enabled, allow_cloud=cfg.allow_cloud)
         if not reason and not key:
-            reason = REASON_API_KEY_MISSING
+            reason = (
+                "credential_unavailable" if source == "unavailable" else REASON_API_KEY_MISSING
+            )
         stored = source == "keychain"
-        if source == "config":
-            if provider.api_key_ref == f"keychain:{provider.secret_name}":
-                stored = bool(key)
-            else:
+        if source == "config" and not provider.config_owns_stored_key and provider.secret_name:
+            try:
                 stored = bool(_load_stored_voice_secret(provider.secret_name))
+            except (OmnigentError, OSError, ValueError):
+                stored = False
         return reason is None, reason, source, stored
 
     openai_ok, openai_reason, openai_cred_source, openai_stored = credential_status(cfg.openai)
@@ -665,8 +669,8 @@ def voice_capabilities(
             "roles": ["transcription"],
             "available": cfg.enabled,
             "unavailable_reason": None if cfg.enabled else REASON_VOICE_DISABLED,
-            "external_data": False,
-            "data_destination": "Browser speech service",
+            "external_data": True,
+            "data_destination": "Browser speech service (may send audio off-device)",
             "streaming": True,
             "models": [],
             "default_model": None,
@@ -839,10 +843,30 @@ def voice_capabilities(
         },
     ]
 
+    custom_allowed = cfg.custom_cloud_allowed(single_user)
+    if not custom_allowed:
+        for role_name, providers in (
+            ("transcription", transcription_providers),
+            ("synthesis", synthesis_providers),
+        ):
+            allowed = {
+                role.provider
+                for profile in cfg.profiles.values()
+                if (role := getattr(profile, role_name)) is not None
+            }
+            for provider in providers:
+                if (
+                    cfg.cloud_provider(provider["id"])
+                    and provider["available"]
+                    and provider["id"] not in allowed
+                ):
+                    provider.update(available=False, unavailable_reason=REASON_CLOUD_DISABLED)
+
     default_dictation_available, _ = engine_availability()
     return {
         "enabled": cfg.enabled,
         "allow_cloud": cfg.allow_cloud,
+        "custom_cloud_allowed": custom_allowed,
         "default_profile": cfg.default_profile,
         "default_dictation_engine": selected_engine,
         "default_dictation_available": default_dictation_available,
@@ -890,18 +914,24 @@ def normalize_language(raw: Any) -> str | None:
     return cleaned
 
 
-def default_voice_settings() -> dict[str, Any]:
-    """Default non-secret user voice preferences (local/browser, cloud opt-in off)."""
+def default_voice_settings(config: VoiceServerConfig | None = None) -> dict[str, Any]:
+    """Initial user preferences from the operator-selected profile."""
+    profile = config.profiles.get(config.default_profile) if config else None
+    stt = profile.transcription if profile else None
+    tts = profile.synthesis if profile else None
+    profile_id = profile.id if profile else DEFAULT_VOICE_PROFILE
     return {
-        "profile": DEFAULT_VOICE_PROFILE,
-        "stt_provider": PROVIDER_AUTO,
-        "stt_model": None,
-        "stt_language": None,
-        "stt_keyterms": [],
-        "tts_provider": PROVIDER_BROWSER,
-        "tts_model": None,
-        "tts_voice": None,
-        "tts_speed": DEFAULT_TTS_SPEED,
+        "profile": profile_id,
+        "stt_profile": profile_id if stt or not profile else "custom",
+        "tts_profile": profile_id if tts or not profile else "custom",
+        "stt_provider": stt.provider if stt else PROVIDER_AUTO,
+        "stt_model": stt.model if stt else None,
+        "stt_language": stt.language if stt else None,
+        "stt_keyterms": list(stt.keyterms) if stt else [],
+        "tts_provider": tts.provider if tts else PROVIDER_BROWSER,
+        "tts_model": tts.model if tts else None,
+        "tts_voice": tts.voice if tts else None,
+        "tts_speed": tts.speed if tts and tts.speed is not None else DEFAULT_TTS_SPEED,
         "cloud_opt_in": False,
     }
 
@@ -912,14 +942,14 @@ def normalize_voice_settings(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, Mapping):
         return defaults
 
-    profile_raw = raw.get("profile")
-    profile = (
-        profile_raw.strip()
-        if isinstance(profile_raw, str)
-        and profile_raw.strip()
-        and _SAFE_ID_RE.match(profile_raw.strip())
-        else defaults["profile"]
-    )
+    def profile_id(key: str) -> str:
+        value = raw.get(key, raw.get("profile"))
+        if isinstance(value, str) and _SAFE_ID_RE.fullmatch(value.strip()):
+            return value.strip()
+        return defaults["profile"]
+
+    stt_profile = profile_id("stt_profile")
+    tts_profile = profile_id("tts_profile")
 
     valid_stt = {
         PROVIDER_AUTO,
@@ -981,14 +1011,16 @@ def normalize_voice_settings(raw: Any) -> dict[str, Any]:
 
     speed_raw = raw.get("tts_speed", DEFAULT_TTS_SPEED)
     if isinstance(speed_raw, (int, float)) and not isinstance(speed_raw, bool):
-        tts_speed = round(max(MIN_TTS_SPEED, min(MAX_TTS_SPEED, float(speed_raw))), 2)
+        tts_speed = effective_tts_speed(tts_provider, float(speed_raw))
     else:
         tts_speed = DEFAULT_TTS_SPEED
 
     cloud_opt_in = raw.get("cloud_opt_in") is True
 
     return {
-        "profile": profile,
+        "profile": stt_profile if stt_profile == tts_profile else "custom",
+        "stt_profile": stt_profile,
+        "tts_profile": tts_profile,
         "stt_provider": stt_provider,
         "stt_model": stt_model,
         "stt_language": stt_language,
@@ -1027,6 +1059,7 @@ def sanitize_text_for_speech(text: str) -> str:
     cleaned = _SECRET_TOKEN_RE.sub("redacted secret", cleaned)
     cleaned = redact_log_text(cleaned).replace("[REDACTED]", "redacted secret")
     cleaned = _FENCED_CODE_RE.sub(lambda m: f"{m.group(1)}Code block omitted.\n", cleaned)
+    cleaned = _INDENTED_CODE_RE.sub("Code block omitted.\n", cleaned)
     cleaned = _strip_markdown_tables(cleaned)
     cleaned = _MARKDOWN_LINK_RE.sub(r"\1", cleaned)
     cleaned = _BARE_URL_RE.sub("link", cleaned)

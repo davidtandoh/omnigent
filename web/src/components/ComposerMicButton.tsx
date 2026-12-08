@@ -6,10 +6,17 @@ import { showToast } from "@/components/ui/toast";
 import { useIsCoarsePointer } from "@/hooks/useIsCoarsePointer";
 import { useVoiceDictationHotkey, VOICE_DICTATION_KEYS } from "@/hooks/useVoiceDictationHotkey";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { DictationBusyError, DictationSession, type DictationStartOptions } from "@/lib/dictation";
+import {
+  DictationBusyError,
+  DictationProviderError,
+  DictationSession,
+  type DictationStartOptions,
+} from "@/lib/dictation";
 import {
   resolveEffectiveStt,
   useLiveVoiceCapabilities,
+  useVoiceScope,
+  voiceScopeKey,
   useVoicePreferences,
 } from "@/lib/voicePreferences";
 import {
@@ -154,7 +161,7 @@ function ComposerMicButtonImpl(
     onTranscript,
     className,
     onInterim,
-    disabled,
+    disabled: composerDisabled,
     lang = getDefaultDictationLang(),
     enableHotkey = false,
     onVoiceStart,
@@ -176,8 +183,10 @@ function ComposerMicButtonImpl(
   const electron = isElectronShell();
   const [systemDictationBridge] = useState(supportsSystemDictation);
   const serverInfo = useServerInfo();
+  const scope = useVoiceScope();
   const voicePrefs = useVoicePreferences();
   const voiceCaps = useLiveVoiceCapabilities();
+  const disabled = composerDisabled || voiceCaps?.enabled === false;
   const effectiveStt = resolveEffectiveStt(voicePrefs, voiceCaps);
   const explicitServerProvider =
     effectiveStt.provider !== "auto" && effectiveStt.provider !== "browser";
@@ -191,12 +200,15 @@ function ComposerMicButtonImpl(
     serverInfo !== "loading" &&
     !serverAvailable &&
     effectiveStt.provider === "auto";
+  const localPolicyBlock = !explicitServerProvider && effectiveStt.blockedReason !== null;
   const browserUnavailable = effectiveStt.provider === "browser" && (!Ctor || electron);
   const canDictate =
+    voiceCaps?.enabled !== false &&
+    !localPolicyBlock &&
     !browserUnavailable &&
     (serverAvailable || explicitServerProvider || (Ctor !== null && !electron) || systemDictation);
   const effectiveLang = effectiveStt.language ?? lang;
-  const selectedProfile = voicePrefs.profile !== "custom" ? voicePrefs.profile : undefined;
+  const selectedProfile = voicePrefs.stt_profile !== "custom" ? voicePrefs.stt_profile : undefined;
   const effectiveSttRef = useRef({ ...effectiveStt, profile: selectedProfile });
   effectiveSttRef.current = { ...effectiveStt, profile: selectedProfile };
   // Mirrored into a ref so the mount-time recognition handlers (closed
@@ -591,6 +603,10 @@ function ComposerMicButtonImpl(
       return;
     }
     try {
+      if (voiceScopeKey() !== scope) {
+        serverBusyRef.current = false;
+        return;
+      }
       const sttSelection = effectiveSttRef.current;
       if (sttSelection.provider !== "auto" && sttSelection.provider !== "browser") {
         if (sttSelection.blockedReason) {
@@ -685,7 +701,9 @@ function ComposerMicButtonImpl(
             ? "Voice input is busy. Please try again shortly."
             : isPermissionError(startError)
               ? "Microphone access denied. Allow access and try again."
-              : "Voice input isn't available on this device.",
+              : startError instanceof DictationProviderError
+                ? startError.message
+                : "Voice input isn't available on this device.",
         );
       }
       setIsListening(false);
@@ -696,7 +714,7 @@ function ComposerMicButtonImpl(
     setConnecting(false);
     serverBusyRef.current = false;
     endPendingRef.current = false;
-  }, [reportError]);
+  }, [reportError, scope]);
   toggleServerRef.current = toggleServer;
 
   // macOS owns this take: its own indicator shows listening, and its text
@@ -724,6 +742,7 @@ function ComposerMicButtonImpl(
         void toggleServer();
         return;
       }
+      if (voiceScopeKey() !== scope || voiceCaps?.enabled === false || localPolicyBlock) return;
       // Explicit server/cloud STT selection bypasses Web Speech and fails closed if blocked.
       if (explicitServerProvider) {
         void toggleServer();
@@ -782,6 +801,9 @@ function ComposerMicButtonImpl(
       toggleServer,
       explicitServerProvider,
       effectiveStt.provider,
+      scope,
+      voiceCaps?.enabled,
+      localPolicyBlock,
     ],
   );
 
@@ -888,16 +910,22 @@ function ComposerMicButtonImpl(
     return () => window.removeEventListener("keydown", handler, true);
   }, [isListening, toggle]);
 
-  if (!canDictate && !browserUnavailable) return null;
+  if (voiceCaps?.enabled === false || (!canDictate && !browserUnavailable)) return null;
 
   // Stable accessible name with aria-pressed signals toggle state to
   // screen readers. Error text takes over the tooltip when set.
   const a11yLabel = "Voice dictation";
+  const browserTake =
+    !electron &&
+    Ctor !== null &&
+    (effectiveStt.provider === "browser" || !(serverAvailable && prefersServer));
   const idleTooltip = explicitServerProvider
     ? effectiveStt.isCloud
       ? `${a11yLabel} (${effectiveStt.label} — sends audio to ${effectiveStt.dataDestination})`
       : `${a11yLabel} (${effectiveStt.label})`
-    : a11yLabel;
+    : browserTake
+      ? a11yLabel + " (your browser may send audio to its speech service)"
+      : a11yLabel;
   const tooltip = browserUnavailable
     ? "Browser dictation is unavailable on this device."
     : (error ??
@@ -958,5 +986,8 @@ function ComposerMicButtonImpl(
   );
 }
 
-export const ComposerMicButton = forwardRef(ComposerMicButtonImpl);
+const ScopedComposerMicButton = forwardRef(ComposerMicButtonImpl);
+export const ComposerMicButton = forwardRef<ComposerMicButtonHandle, ComposerMicButtonProps>(
+  (props, ref) => <ScopedComposerMicButton key={useVoiceScope()} {...props} ref={ref} />,
+);
 ComposerMicButton.displayName = "ComposerMicButton";

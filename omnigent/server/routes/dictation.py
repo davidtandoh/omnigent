@@ -79,7 +79,6 @@ from starlette import status
 from omnigent.debug_logging import debug_event
 from omnigent.server.auth import AuthProvider
 from omnigent.server.dictation import (
-    ENGINE_FAKE,
     ENGINE_REMOTE,
     ENGINE_SHERPA,
     SAMPLE_RATE,
@@ -92,6 +91,7 @@ from omnigent.server.dictation import (
     max_streams,
     preload_engine_in_background,
 )
+from omnigent.server.routes._voice_policy import authorized_cloud_settings, is_single_voice_user
 from omnigent.server.voice import (
     PROVIDER_AUTO,
     PROVIDER_ELEVENLABS,
@@ -186,6 +186,7 @@ def _resolve_stream_request(
     default_resolver: Callable[[], DictationEngine],
     user_settings_store: UserSettingsStore | None,
     user_id: str | None,
+    single_user: bool,
     worker: bool,
     server_config: Mapping[str, Any] | None,
     cloud_engine_resolver: Callable[[str], AsyncDictationEngine] | None,
@@ -223,37 +224,38 @@ def _resolve_stream_request(
         return default_resolver(), None, name
 
     if provider in {PROVIDER_OPENAI, PROVIDER_ELEVENLABS}:
-        if not cfg.allow_cloud:
-            raise VoiceProviderError(
-                "cloud_disabled", "Cloud dictation is unavailable on this server."
-            )
+        settings = authorized_cloud_settings(
+            cfg,
+            provider,
+            named_profile=role is not None,
+            single_user=single_user,
+            user_id=user_id,
+            store=user_settings_store,
+        )
         engine = (
             cloud_engine_resolver(provider)
             if cloud_engine_resolver
             else get_cloud_engine(provider, cfg)
         )
-        keyterms = role.keyterms if role else ()
-        if not role and user_settings_store is not None:
-            settings = user_settings_store.get_voice_settings(user_id=user_id)
-            keyterms = normalize_keyterms(settings.get("stt_keyterms"))
         return (
             engine,
             STTStreamOptions(
                 model=role.model if role else qp.get("model"),
                 language=role.language if role else normalize_language(qp.get("language")),
-                keyterms=keyterms,
+                keyterms=role.keyterms
+                if role
+                else normalize_keyterms(settings.get("stt_keyterms")),
+                enable_logging=role.enable_logging if role else None,
                 turn_detection=(role.turn_detection if role else qp.get("turn_detection"))
                 or "server_vad",
             ),
             provider,
         )
 
-    if provider in {ENGINE_SHERPA, ENGINE_REMOTE, ENGINE_FAKE}:
-        return (
-            (default_resolver() if provider == _selected_engine_name() else get_engine(provider)),
-            None,
-            provider,
-        )
+    if provider == _selected_engine_name():
+        return default_resolver(), None, provider
+    if provider in {ENGINE_SHERPA, ENGINE_REMOTE}:
+        return get_engine(provider), None, provider
 
     raise VoiceProviderError(
         "unsupported_provider", f"Unsupported dictation provider: {provider!r}"
@@ -327,6 +329,7 @@ def create_dictation_router(
                     default_resolver=resolve_engine,
                     worker=worker,
                     user_id=user_id,
+                    single_user=is_single_voice_user(auth_provider, user_id),
                     user_settings_store=user_settings_store,
                     server_config=server_config,
                     cloud_engine_resolver=cloud_engine_resolver,
@@ -499,9 +502,14 @@ async def _pump_async_dictation(
             if isinstance(control, dict) and control.get("type") == "stop":
                 started = time.monotonic()
                 timing.note_stop(started)
-                tail = await handle.finish()
-                timing.finish_s = time.monotonic() - started
+                try:
+                    tail = await handle.finish()
+                except Exception:
+                    await handle.close()
+                    await emitter
+                    raise
                 await emitter
+                timing.finish_s = time.monotonic() - started
                 if not fatal_error and not done_event.is_set():
                     await _send_json({"type": "stopped", "text": tail})
                     await websocket.close()

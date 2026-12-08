@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
     voice: {
       enabled: true,
       allow_cloud: true,
+      custom_cloud_allowed: true,
       default_profile: "local",
       default_dictation_engine: "sherpa",
       default_dictation_available: false,
@@ -34,7 +35,7 @@ const mocks = vi.hoisted(() => ({
           roles: ["transcription"],
           available: true,
           unavailable_reason: null,
-          external_data: false,
+          external_data: true,
           data_destination: "Browser speech service",
           streaming: true,
           models: [],
@@ -128,8 +129,8 @@ const mocks = vi.hoisted(() => ({
           external_data: true,
           data_destination: "OpenAI API",
           streaming: true,
-          models: ["gpt-4o-mini-tts"],
-          default_model: "gpt-4o-mini-tts",
+          models: ["gpt-realtime-2.1-mini"],
+          default_model: "gpt-realtime-2.1-mini",
           voices: [{ id: "coral", label: "Coral" }],
           default_voice: "coral",
           supports_language: false,
@@ -172,12 +173,14 @@ describe("SettingsVoiceSection", () => {
     window.localStorage?.clear?.();
     resetVoicePreferencesCache();
     mocks.hostFetch.mockReset();
+    let settings = { ...DEFAULT_VOICE_PREFERENCES };
     mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
       if (path === "/v1/voice/capabilities") {
         return { ok: true, json: async () => mocks.serverInfo.voice };
       }
       if (path === "/v1/settings/voice" && init?.method === "PUT") {
-        return { ok: true, json: async () => JSON.parse(String(init.body)) };
+        settings = { ...settings, ...JSON.parse(String(init.body)) };
+        return { ok: true, json: async () => settings };
       }
       if (path === "/v1/settings/voice") {
         return { ok: true, json: async () => DEFAULT_VOICE_PREFERENCES };
@@ -214,6 +217,13 @@ describe("SettingsVoiceSection", () => {
       expect(saved.cloud_opt_in).toBe(true);
       expect(saved.stt_keyterms).toEqual(["Omnigent", "Keel", "pytest"]);
     });
+    const updates = mocks.hostFetch.mock.calls.filter(
+      ([path, init]) => path === "/v1/settings/voice" && init?.method === "PUT",
+    );
+    expect(updates.map(([, init]) => JSON.parse(String(init.body)))).toEqual([
+      { cloud_opt_in: true },
+      { stt_profile: "custom", stt_keyterms: ["Omnigent", "Keel", "pytest"] },
+    ]);
   });
 
   it("lets the operator delete a stored key while a configured key takes precedence", async () => {

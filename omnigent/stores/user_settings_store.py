@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.compression import decode
 from omnigent.db.db_models import SqlPreference, current_workspace_id
-from omnigent.db.preference_rows import upsert_preference_row
+from omnigent.db.preference_rows import lock_preference_value, upsert_preference_row
 from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
@@ -31,7 +31,11 @@ from omnigent.server.server_config import (
     SESSION_TITLE_INSTRUCTIONS_MAX_CHARS,
     normalize_session_title_instructions,
 )
-from omnigent.server.voice import default_voice_settings, normalize_voice_settings
+from omnigent.server.voice import (
+    VoiceServerConfig,
+    default_voice_settings,
+    normalize_voice_settings,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -122,7 +126,9 @@ class UserSettingsStore:
         run_write_transaction(self._session_immediate, "save_session_title_instructions", write)
         return value or None
 
-    def get_voice_settings(self, *, user_id: str | None) -> dict[str, Any]:
+    def get_voice_settings(
+        self, *, user_id: str | None, config: VoiceServerConfig | None = None
+    ) -> dict[str, Any]:
         """Return the user's saved non-secret voice settings, or defaults when unset."""
         preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
         with self._session("read_voice_settings") as session:
@@ -133,37 +139,55 @@ class UserSettingsStore:
                     SqlPreference.key == VOICE_SETTINGS_PREFERENCE_KEY,
                 )
             )
-        if raw is None:
-            return default_voice_settings()
-        try:
-            decoded = decode(raw, max_decoded_bytes=_MAX_VOICE_SETTINGS_BYTES)
-            parsed = json.loads(decoded)
-        except (ValueError, zstandard.ZstdError):
-            _logger.warning("stored voice settings are unreadable — using defaults")
-            return default_voice_settings()
-        return normalize_voice_settings(parsed)
+        return _decode_voice_settings(raw, config)
 
     def save_voice_settings(
-        self, settings: dict[str, Any], *, user_id: str | None
+        self,
+        settings: dict[str, Any],
+        *,
+        user_id: str | None,
+        config: VoiceServerConfig | None = None,
     ) -> dict[str, Any]:
-        """Persist normalized non-secret voice settings for *user_id*."""
-        normalized = normalize_voice_settings(settings)
-        encoded = json.dumps(normalized, sort_keys=True)
-        if len(encoded.encode("utf-8")) > _MAX_VOICE_SETTINGS_BYTES:
-            raise ValueError("Voice settings payload exceeds size limit")
+        """Merge the edited fields into the caller's current settings."""
         preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+        initial = "{}"
+        patch = dict(settings)
+        if "profile" in patch:
+            for key in ("stt_profile", "tts_profile"):
+                patch.setdefault(key, patch["profile"])
 
-        def write(session: Session) -> None:
+        def write(session: Session) -> dict[str, Any]:
             require_active_account(session, user_id)
+            raw = lock_preference_value(
+                session,
+                user_id=preference_user_id,
+                key=VOICE_SETTINGS_PREFERENCE_KEY,
+                initial=initial,
+            )
+            normalized = normalize_voice_settings(_decode_voice_settings(raw, config) | patch)
+            encoded = json.dumps(normalized, sort_keys=True)
+            if len(encoded.encode("utf-8")) > _MAX_VOICE_SETTINGS_BYTES:
+                raise ValueError("Voice settings payload exceeds size limit")
             upsert_preference_row(
                 session,
                 user_id=preference_user_id,
                 key=VOICE_SETTINGS_PREFERENCE_KEY,
                 value=encoded,
             )
+            return normalized
 
-        run_write_transaction(self._session_immediate, "save_voice_settings", write)
-        return normalized
+        return run_write_transaction(self._session_immediate, "save_voice_settings", write)
+
+
+def _decode_voice_settings(raw: bytes | None, config: VoiceServerConfig | None) -> dict[str, Any]:
+    if raw is not None:
+        try:
+            parsed = json.loads(decode(raw, max_decoded_bytes=_MAX_VOICE_SETTINGS_BYTES))
+            if isinstance(parsed, dict) and parsed:
+                return normalize_voice_settings(parsed)
+        except (ValueError, zstandard.ZstdError):
+            _logger.warning("stored voice settings are unreadable")
+    return default_voice_settings(config)
 
 
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by database URL; queries scope rows

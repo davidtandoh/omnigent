@@ -25,12 +25,12 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.types import Receive, Scope, Send
 
-from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id
 from omnigent.debug_logging import debug_event
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.auth import AuthProvider, local_single_user_enabled
+from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._content_type import require_json_content_type
+from omnigent.server.routes._voice_policy import authorized_cloud_settings, is_single_voice_user
 from omnigent.server.voice import (
     DEFAULT_TTS_SPEED,
     MAX_KEYTERMS,
@@ -73,6 +73,7 @@ class VoiceTTSRequestBody(BaseModel):
     """Request payload for ``POST /v1/voice/tts``."""
 
     text: str = Field(min_length=1, max_length=MAX_TTS_INPUT_CHARS)
+    truncated: bool = False
     profile: str | None = Field(default=None, max_length=128)
     provider: str | None = Field(default=None, max_length=64)
     model: str | None = Field(default=None, max_length=128)
@@ -84,6 +85,8 @@ class VoiceSettingsPayload(BaseModel):
     """Per-user non-secret voice preferences."""
 
     profile: str = Field(default="local", max_length=128)
+    stt_profile: str = Field(default="local", max_length=128)
+    tts_profile: str = Field(default="local", max_length=128)
     stt_provider: str = Field(default="auto", max_length=64)
     stt_model: str | None = Field(default=None, max_length=128)
     stt_language: str | None = Field(default=None, max_length=24)
@@ -98,7 +101,9 @@ class VoiceSettingsPayload(BaseModel):
 def _http_status_for_voice_error(code: str) -> int:
     if code in {"empty_text", "invalid_voice", "unsupported_provider", "unknown_profile"}:
         return 400
-    if code in {"auth_failed", "api_key_missing"}:
+    if code == "identity_required":
+        return 401
+    if code in {"auth_failed", "api_key_missing", "settings_unavailable"}:
         return 503
     if code in {"voice_disabled", "cloud_disabled", "provider_disabled"}:
         return 403
@@ -156,20 +161,19 @@ def create_voice_router(
     router = APIRouter()
     tts_slots = asyncio.Semaphore(_max_tts_streams())
 
-    def can_manage_credentials(request: Request) -> bool:
-        require_user(request, auth_provider)
-        return (
-            local_single_user_enabled()
-            and current_workspace_id() == DEFAULT_WORKSPACE_ID
-            and (auth_provider is None or permission_store is not None)
-        )
+    def can_manage_credentials(single_user: bool) -> bool:
+        return single_user and (auth_provider is None or permission_store is not None)
 
     @router.get("/voice/capabilities")
     async def get_voice_capabilities(request: Request) -> dict[str, Any]:
         """Return sanitized voice capabilities and server-authorized profiles."""
-        can_manage = can_manage_credentials(request)
+        user_id = require_user(request, auth_provider)
+        single_user = is_single_voice_user(auth_provider, user_id)
         return await asyncio.to_thread(
-            voice_capabilities, server_config, can_manage_credentials=can_manage
+            voice_capabilities,
+            server_config,
+            single_user=single_user,
+            can_manage_credentials=can_manage_credentials(single_user),
         )
 
     @router.put(
@@ -189,8 +193,8 @@ def create_voice_router(
         provider: str,
     ) -> dict[str, Any]:
         """Store a cloud voice provider API key write-only on the server."""
-        can_manage = can_manage_credentials(request)
-        if not can_manage:
+        user_id = require_user(request, auth_provider)
+        if not can_manage_credentials(is_single_voice_user(auth_provider, user_id)):
             raise OmnigentError(
                 "Server voice credentials can only be configured in single-user mode.",
                 code=ErrorCode.FORBIDDEN,
@@ -226,7 +230,7 @@ def create_voice_router(
             extra=debug_event("voice_credential", phase="saved", provider=normalized_provider),
         )
         return await asyncio.to_thread(
-            voice_capabilities, server_config, can_manage_credentials=True
+            voice_capabilities, server_config, can_manage_credentials=True, single_user=True
         )
 
     @router.delete("/voice/providers/{provider}/credential")
@@ -235,8 +239,8 @@ def create_voice_router(
         provider: str,
     ) -> dict[str, Any]:
         """Delete a stored cloud voice provider API key from the server secret store."""
-        can_manage = can_manage_credentials(request)
-        if not can_manage:
+        user_id = require_user(request, auth_provider)
+        if not can_manage_credentials(is_single_voice_user(auth_provider, user_id)):
             raise OmnigentError(
                 "Server voice credentials can only be removed in single-user mode.",
                 code=ErrorCode.FORBIDDEN,
@@ -247,14 +251,20 @@ def create_voice_router(
                 status_code=400,
                 detail=f"Unsupported voice credential provider: {provider!r}",
             )
-        await asyncio.to_thread(delete_voice_credential, normalized_provider)
+        provider_cfg = load_voice_config(server_config).cloud_provider(normalized_provider)
+        if provider_cfg and provider_cfg.config_owns_stored_key:
+            raise HTTPException(409, "The server configuration owns this credential.")
+        try:
+            await asyncio.to_thread(delete_voice_credential, normalized_provider)
+        except (OmnigentError, OSError, ValueError):
+            raise HTTPException(503, "The server could not complete credential removal.") from None
         _logger.info(
             "voice provider credential removed: provider=%s",
             normalized_provider,
             extra=debug_event("voice_credential", phase="removed", provider=normalized_provider),
         )
         return await asyncio.to_thread(
-            voice_capabilities, server_config, can_manage_credentials=True
+            voice_capabilities, server_config, can_manage_credentials=True, single_user=True
         )
 
     @router.get("/settings/voice")
@@ -263,26 +273,53 @@ def create_voice_router(
         user_id = require_user(request, auth_provider)
         if user_settings_store is None:
             raise HTTPException(503, "Voice settings storage is unavailable.")
-        return await asyncio.to_thread(user_settings_store.get_voice_settings, user_id=user_id)
+        return await asyncio.to_thread(
+            user_settings_store.get_voice_settings,
+            user_id=user_id,
+            config=load_voice_config(server_config),
+        )
 
     @router.put("/settings/voice")
     async def save_voice_settings(request: Request, body: VoiceSettingsPayload) -> dict[str, Any]:
         """Save the caller's non-secret voice preferences."""
         user_id = require_user(request, auth_provider)
-        payload = body.model_dump()
+        payload = body.model_dump(exclude_unset=True)
         if user_settings_store is None:
             raise HTTPException(503, "Voice settings storage is unavailable.")
         try:
             return await asyncio.to_thread(
-                user_settings_store.save_voice_settings, payload, user_id=user_id
+                user_settings_store.save_voice_settings,
+                payload,
+                user_id=user_id,
+                config=load_voice_config(server_config),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @router.post("/voice/tts", dependencies=[Depends(require_json_content_type)])
+    @router.post(
+        "/voice/tts",
+        dependencies=[Depends(require_json_content_type)],
+        response_class=StreamingResponse,
+        responses={
+            200: {
+                "content": {
+                    mime: {"schema": {"type": "string", "format": "binary"}}
+                    for mime in ("audio/wav", "audio/mpeg")
+                },
+                "headers": {
+                    "X-Omnigent-TTS-Truncated": {
+                        "description": "Present when playback includes the truncation notice.",
+                        "schema": {"type": "boolean"},
+                    }
+                },
+            }
+        },
+    )
     async def synthesize_speech(request: Request, body: VoiceTTSRequestBody) -> StreamingResponse:
         """Stream synthesized audio for read-aloud without creating an agent turn."""
-        require_user(request, auth_provider)
+        user_id = require_user(request, auth_provider)
+        if not user_id:
+            raise HTTPException(401, "Sign in to use server speech synthesis.")
         cfg = load_voice_config(server_config)
         if not cfg.enabled:
             raise HTTPException(
@@ -311,6 +348,34 @@ def create_voice_router(
                 detail="Browser speech synthesis runs client-side; specify a server TTS provider.",
             )
 
+        if cfg.cloud_provider(provider_id):
+            try:
+                await asyncio.to_thread(
+                    authorized_cloud_settings,
+                    cfg,
+                    provider_id,
+                    named_profile=role_spec is not None,
+                    single_user=is_single_voice_user(auth_provider, user_id),
+                    user_id=user_id,
+                    store=user_settings_store,
+                )
+            except VoiceProviderError as exc:
+                raise HTTPException(
+                    _http_status_for_voice_error(exc.code), exc.safe_message
+                ) from exc
+
+        if role_spec and not cfg.custom_cloud_allowed(
+            is_single_voice_user(auth_provider, user_id)
+        ):
+            if any(
+                value is not None and value != allowed
+                for value, allowed in (
+                    (body.model, role_spec.model),
+                    (body.voice, role_spec.voice),
+                    (body.speed, role_spec.speed),
+                )
+            ):
+                raise HTTPException(403, "The server has not enabled custom cloud voice settings.")
         model = (body.model or "").strip() or (role_spec.model if role_spec else None)
         voice = (body.voice or "").strip() or (role_spec.voice if role_spec else None)
         speed = (
@@ -337,6 +402,8 @@ def create_voice_router(
             stream = await provider.synthesize(
                 SynthesisRequest(
                     text=body.text,
+                    truncated=body.truncated,
+                    enable_logging=role_spec.enable_logging if role_spec else None,
                     model=model,
                     voice=voice,
                     speed=speed,

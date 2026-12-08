@@ -27,8 +27,10 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import type { VoiceProfileCapability } from "@/lib/capabilities";
-import { startReadAloud, stopReadAloud, useReadAloudState } from "@/lib/readAloud";
+import { resumeReadAloud, startReadAloud, stopReadAloud, useReadAloudState } from "@/lib/readAloud";
 import {
+  effectiveSpeechSpeed,
+  useVoiceScope,
   fetchVoiceCapabilities,
   fetchVoiceSettings,
   findProvider,
@@ -57,10 +59,12 @@ import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import { cn } from "@/lib/utils";
 
 const SPEED_OPTIONS = [
+  { value: "0.7", label: "0.7×" },
   { value: "0.75", label: "0.75× (Slower)" },
   { value: "0.9", label: "0.9×" },
   { value: "1", label: "1.0× (Normal)" },
   { value: "1.15", label: "1.15×" },
+  { value: "1.2", label: "1.2×" },
   { value: "1.25", label: "1.25× (Brisk)" },
   { value: "1.5", label: "1.5× (Fast)" },
 ] as const;
@@ -88,6 +92,8 @@ function credentialSourceLabel(source: string | undefined): string | null {
       return "From server environment";
     case "config":
       return "From server config";
+    case "unavailable":
+      return "Credential unavailable";
     default:
       return null;
   }
@@ -101,6 +107,11 @@ function credentialSourceLabel(source: string | undefined): string | null {
  * opt-in and show clear server readiness and data-destination notices.
  */
 export function SettingsVoiceSection() {
+  const scope = useVoiceScope();
+  return <VoiceSettings key={scope} scope={scope} />;
+}
+
+function VoiceSettings({ scope }: { scope: string }) {
   const prefs = useVoicePreferences(true);
   const confirmedPrefs = useVoicePreferences();
   const readAloud = useReadAloudState();
@@ -124,16 +135,19 @@ export function SettingsVoiceSection() {
 
   useEffect(() => () => stopReadAloud(TEST_READ_ALOUD_ID), []);
 
-  const persistPrefs = useCallback(async (next: VoicePreferences) => {
-    setPendingSaves((count) => count + 1);
-    try {
-      await saveVoiceSettings(next);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not save voice settings.");
-    } finally {
-      setPendingSaves((count) => count - 1);
-    }
-  }, []);
+  const persistPrefs = useCallback(
+    async (patch: Partial<VoicePreferences>) => {
+      setPendingSaves((count) => count + 1);
+      try {
+        await saveVoiceSettings(patch, scope);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Could not save voice settings.");
+      } finally {
+        setPendingSaves((count) => count - 1);
+      }
+    },
+    [scope],
+  );
 
   const refreshCapabilities = useCallback(async () => {
     setRefreshing(true);
@@ -157,7 +171,7 @@ export function SettingsVoiceSection() {
       }
       setKeyBusyProvider(providerId);
       try {
-        await saveVoiceProviderCredential(providerId, trimmed);
+        await saveVoiceProviderCredential(providerId, trimmed, scope);
         setApiKeyDraft("");
         setEditingKeyProvider(null);
         toast.success(
@@ -169,22 +183,27 @@ export function SettingsVoiceSection() {
         setKeyBusyProvider(null);
       }
     },
-    [apiKeyDraft],
+    [apiKeyDraft, scope],
   );
 
-  const handleRemoveApiKey = useCallback(async (providerId: string) => {
-    setKeyBusyProvider(providerId);
-    try {
-      await removeVoiceProviderCredential(providerId);
-      setApiKeyDraft("");
-      setEditingKeyProvider(null);
-      toast.success(`Saved ${providerId === "openai" ? "OpenAI" : "ElevenLabs"} API key removed.`);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to remove API key.");
-    } finally {
-      setKeyBusyProvider(null);
-    }
-  }, []);
+  const handleRemoveApiKey = useCallback(
+    async (providerId: string) => {
+      setKeyBusyProvider(providerId);
+      try {
+        await removeVoiceProviderCredential(providerId, scope);
+        setApiKeyDraft("");
+        setEditingKeyProvider(null);
+        toast.success(
+          `Saved ${providerId === "openai" ? "OpenAI" : "ElevenLabs"} API key removed.`,
+        );
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Failed to remove API key.");
+      } finally {
+        setKeyBusyProvider(null);
+      }
+    },
+    [scope],
+  );
 
   const sttProviders = useMemo(() => caps?.transcription_providers ?? [], [caps]);
   const ttsProviders = useMemo(() => caps?.synthesis_providers ?? [], [caps]);
@@ -203,13 +222,20 @@ export function SettingsVoiceSection() {
   const sttUsesCloud = isCloudVoiceProvider(prefs.stt_provider);
   const ttsUsesCloud = isCloudVoiceProvider(prefs.tts_provider);
 
+  const canCustomizeStt = !sttUsesCloud || caps?.custom_cloud_allowed === true;
+  const canCustomizeTts = !ttsUsesCloud || caps?.custom_cloud_allowed === true;
+  const speed = effectiveSpeechSpeed(prefs.tts_provider, prefs.tts_speed);
+  const selectableSpeeds = SPEED_OPTIONS.filter(
+    (opt) => effectiveSpeechSpeed(prefs.tts_provider, Number(opt.value)) === Number(opt.value),
+  );
+  const selectedProfile = prefs.stt_profile === prefs.tts_profile ? prefs.stt_profile : "custom";
   const applyProfile = useCallback(
     (profile: VoiceProfileCapability) => {
       const nextStt = profile.transcription?.provider ?? "auto";
       const nextTts = profile.synthesis?.provider ?? "browser";
       void persistPrefs({
-        ...prefs,
-        profile: profile.id,
+        stt_profile: profile.transcription ? profile.id : "custom",
+        tts_profile: profile.synthesis ? profile.id : "custom",
         stt_provider: nextStt,
         stt_model: profile.transcription?.model ?? null,
         stt_language: profile.transcription?.language ?? null,
@@ -220,13 +246,13 @@ export function SettingsVoiceSection() {
         tts_speed: profile.synthesis?.speed ?? 1,
       });
     },
-    [persistPrefs, prefs],
+    [persistPrefs],
   );
 
   const commitLanguage = useCallback(() => {
     const cleaned = languageDraft.trim() || null;
     if (cleaned !== prefs.stt_language) {
-      void persistPrefs({ ...prefs, profile: "custom", stt_language: cleaned });
+      void persistPrefs({ stt_profile: "custom", stt_language: cleaned });
     }
   }, [languageDraft, persistPrefs, prefs]);
 
@@ -237,14 +263,19 @@ export function SettingsVoiceSection() {
       .filter((s) => s.length > 0 && s.length <= 64);
     const deduped = Array.from(new Set(parsed)).slice(0, 50);
     if (deduped.join(",") !== prefs.stt_keyterms.join(",")) {
-      void persistPrefs({ ...prefs, profile: "custom", stt_keyterms: deduped });
+      void persistPrefs({ stt_profile: "custom", stt_keyterms: deduped });
     }
   }, [keytermsDraft, persistPrefs, prefs]);
 
   const isTestingAudio = readAloud.activeId === TEST_READ_ALOUD_ID;
   const handleTestReadAloud = useCallback(async () => {
+    if (isTestingAudio && readAloud.phase === "ready") {
+      const result = await resumeReadAloud(TEST_READ_ALOUD_ID);
+      if (!result.ok && result.error) toast.error(result.error);
+      return;
+    }
     if (isTestingAudio) {
-      stopReadAloud();
+      stopReadAloud(TEST_READ_ALOUD_ID);
       return;
     }
     const result = await startReadAloud(
@@ -252,11 +283,12 @@ export function SettingsVoiceSection() {
       TEST_READ_ALOUD_SAMPLE,
       confirmedPrefs,
       caps,
+      scope,
     );
     if (!result.ok && result.error) {
       toast.error(result.error);
     }
-  }, [isTestingAudio, confirmedPrefs, caps]);
+  }, [isTestingAudio, readAloud.phase, confirmedPrefs, caps, scope]);
 
   return (
     <div className="py-8" data-testid="settings-voice-section">
@@ -265,7 +297,8 @@ export function SettingsVoiceSection() {
           <h1 className="text-xl font-semibold tracking-tight text-foreground">Voice</h1>
           <p className="mt-1 text-sm text-muted-foreground">
             Configure speech-to-text dictation and read-aloud synthesis. Credentials remain on the
-            server; local and browser providers stay the default unless you opt into cloud speech.
+            server. OpenAI and ElevenLabs require opt-in. Browser dictation may send audio to the
+            browser’s speech service.
           </p>
         </div>
         <Button
@@ -289,12 +322,18 @@ export function SettingsVoiceSection() {
           ).map((pid) => {
             const stt = findProvider(sttProviders, pid);
             const tts = findProvider(ttsProviders, pid);
-            const item = stt ?? tts;
+            const item = tts?.available && !stt?.available ? tts : (stt ?? tts);
             if (!item) return null;
             const ready = item.available;
             const roles: string[] = [];
-            if (stt) roles.push("Dictation");
-            if (tts) roles.push("Read aloud");
+            if (stt)
+              roles.push(
+                `Dictation · ${stt.data_destination}${ready && !stt.available ? " (Unavailable)" : ""}`,
+              );
+            if (tts)
+              roles.push(
+                `Read aloud · ${tts.data_destination}${ready && !tts.available ? " (Unavailable)" : ""}`,
+              );
             return (
               <div
                 key={pid}
@@ -322,9 +361,7 @@ export function SettingsVoiceSection() {
                     {ready ? "Ready" : "Unavailable"}
                   </span>
                 </div>
-                <p className="text-xs text-muted-foreground">
-                  {roles.join(" + ")} · {item.data_destination}
-                </p>
+                <p className="text-xs text-muted-foreground">{roles.join(" / ")}</p>
                 {credentialSourceLabel(item.credential_source) && (
                   <p className="text-xs text-muted-foreground">
                     {credentialSourceLabel(item.credential_source)}
@@ -436,11 +473,12 @@ export function SettingsVoiceSection() {
               description="Apply a server-defined preset combining dictation and read-aloud settings."
             />
             <Select
-              value={profiles.some((p) => p.id === prefs.profile) ? prefs.profile : "custom"}
+              value={profiles.some((p) => p.id === selectedProfile) ? selectedProfile : "custom"}
               onValueChange={(value) => {
                 const chosen = profiles.find((p) => p.id === value);
                 if (chosen) applyProfile(chosen);
-                else if (value === "custom") void persistPrefs({ ...prefs, profile: "custom" });
+                else if (value === "custom")
+                  void persistPrefs({ stt_profile: "custom", tts_profile: "custom" });
               }}
             >
               <SelectTrigger className="w-56" data-testid="voice-profile-select">
@@ -452,7 +490,9 @@ export function SettingsVoiceSection() {
                     {p.label}
                   </SelectItem>
                 ))}
-                <SelectItem value="custom">Custom</SelectItem>
+                <SelectItem value="custom" disabled={!canCustomizeStt || !canCustomizeTts}>
+                  Custom
+                </SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -470,9 +510,7 @@ export function SettingsVoiceSection() {
                 data-testid="voice-cloud-opt-in-switch"
                 disabled={!cloudPolicyAllows}
                 checked={cloudPolicyAllows && prefs.cloud_opt_in}
-                onCheckedChange={(checked) =>
-                  void persistPrefs({ ...prefs, cloud_opt_in: checked })
-                }
+                onCheckedChange={(checked) => void persistPrefs({ cloud_opt_in: checked })}
               />
             </div>
             {!cloudPolicyAllows && (
@@ -505,8 +543,7 @@ export function SettingsVoiceSection() {
                 onValueChange={(value) => {
                   const desc = findProvider(sttProviders, value);
                   void persistPrefs({
-                    ...prefs,
-                    profile: "custom",
+                    stt_profile: "custom",
                     stt_provider: value,
                     stt_model: desc?.default_model ?? null,
                   });
@@ -520,12 +557,15 @@ export function SettingsVoiceSection() {
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="auto">Auto (Local / Browser default)</SelectItem>
+                  <SelectItem value="auto">Auto (Browser speech service or server)</SelectItem>
                   {sttProviders.map((provider) => (
                     <SelectItem
                       key={provider.id}
                       value={provider.id}
-                      disabled={!provider.available}
+                      disabled={
+                        !provider.available ||
+                        (isCloudVoiceProvider(provider.id) && !caps?.custom_cloud_allowed)
+                      }
                     >
                       {provider.label}
                       {!provider.available ? " (Unavailable)" : ""}
@@ -534,11 +574,18 @@ export function SettingsVoiceSection() {
                 </SelectContent>
               </Select>
             </div>
-            {selectedSttDescriptor?.external_data && (
+            {prefs.stt_provider === "auto" || prefs.stt_provider === "browser" ? (
               <p className="mt-2 text-xs text-muted-foreground">
-                Audio is streamed transiently to {selectedSttDescriptor.data_destination} while
-                recording. Dictation inserts text into the composer and never sends automatically.
+                Your browser may send microphone audio to its speech service.
               </p>
+            ) : (
+              selectedSttDescriptor?.external_data && (
+                <p className="mt-2 text-xs text-muted-foreground">
+                  Audio streams to {selectedSttDescriptor.data_destination} while you record.
+                  {prefs.stt_provider === "elevenlabs" &&
+                    " ElevenLabs applies your account’s retention settings unless Zero Retention is enabled."}
+                </p>
+              )
             )}
           </SettingsItem>
 
@@ -548,9 +595,10 @@ export function SettingsVoiceSection() {
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <SettingsEntryLabel entry={VOICE_STT_MODEL_ENTRY} />
                   <Select
+                    disabled={!canCustomizeStt}
                     value={prefs.stt_model ?? selectedSttDescriptor.default_model ?? ""}
                     onValueChange={(value) =>
-                      void persistPrefs({ ...prefs, profile: "custom", stt_model: value })
+                      void persistPrefs({ stt_profile: "custom", stt_model: value })
                     }
                   >
                     <SelectTrigger
@@ -581,6 +629,7 @@ export function SettingsVoiceSection() {
                   {...settingsControlProps(VOICE_STT_LANGUAGE_ENTRY)}
                   className="w-60"
                   placeholder="Auto (e.g. en, en-GB)"
+                  disabled={!canCustomizeStt}
                   value={languageDraft}
                   onChange={(e) => setLanguageDraft(e.target.value)}
                   onBlur={commitLanguage}
@@ -600,6 +649,7 @@ export function SettingsVoiceSection() {
                 <Input
                   {...settingsControlProps(VOICE_STT_KEYTERMS_ENTRY)}
                   placeholder="e.g. Omnigent, Keel, pytest, FastAPI, WebRTC"
+                  disabled={!canCustomizeStt}
                   value={keytermsDraft}
                   onChange={(e) => setKeytermsDraft(e.target.value)}
                   onBlur={commitKeyterms}
@@ -625,8 +675,7 @@ export function SettingsVoiceSection() {
                 onValueChange={(value) => {
                   const desc = findProvider(ttsProviders, value);
                   void persistPrefs({
-                    ...prefs,
-                    profile: "custom",
+                    tts_profile: "custom",
                     tts_provider: value,
                     tts_model: desc?.default_model ?? null,
                     tts_voice: desc?.default_voice ?? null,
@@ -646,7 +695,10 @@ export function SettingsVoiceSection() {
                       <SelectItem
                         key={provider.id}
                         value={provider.id}
-                        disabled={!provider.available}
+                        disabled={
+                          !provider.available ||
+                          (isCloudVoiceProvider(provider.id) && !caps?.custom_cloud_allowed)
+                        }
                       >
                         {provider.label}
                         {!provider.available ? " (Unavailable)" : ""}
@@ -666,9 +718,10 @@ export function SettingsVoiceSection() {
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <SettingsEntryLabel entry={VOICE_TTS_MODEL_ENTRY} />
                   <Select
+                    disabled={!canCustomizeTts}
                     value={prefs.tts_model ?? selectedTtsDescriptor.default_model ?? ""}
                     onValueChange={(value) =>
-                      void persistPrefs({ ...prefs, profile: "custom", tts_model: value })
+                      void persistPrefs({ tts_profile: "custom", tts_model: value })
                     }
                   >
                     <SelectTrigger
@@ -697,9 +750,10 @@ export function SettingsVoiceSection() {
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <SettingsEntryLabel entry={VOICE_TTS_VOICE_ENTRY} />
                   <Select
+                    disabled={!canCustomizeTts}
                     value={prefs.tts_voice ?? selectedTtsDescriptor.default_voice ?? ""}
                     onValueChange={(value) =>
-                      void persistPrefs({ ...prefs, profile: "custom", tts_voice: value })
+                      void persistPrefs({ tts_profile: "custom", tts_voice: value })
                     }
                   >
                     <SelectTrigger
@@ -727,11 +781,12 @@ export function SettingsVoiceSection() {
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <SettingsEntryLabel entry={VOICE_TTS_SPEED_ENTRY} />
                 <Select
-                  value={String(prefs.tts_speed)}
+                  value={String(speed)}
+                  disabled={!canCustomizeTts}
                   onValueChange={(value) => {
                     const parsed = Number.parseFloat(value);
                     if (Number.isFinite(parsed)) {
-                      void persistPrefs({ ...prefs, profile: "custom", tts_speed: parsed });
+                      void persistPrefs({ tts_profile: "custom", tts_speed: parsed });
                     }
                   }}
                 >
@@ -743,7 +798,10 @@ export function SettingsVoiceSection() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    {SPEED_OPTIONS.map((opt) => (
+                    {!selectableSpeeds.some((opt) => Number(opt.value) === speed) && (
+                      <SelectItem value={String(speed)}>{speed}×</SelectItem>
+                    )}
+                    {selectableSpeeds.map((opt) => (
                       <SelectItem key={opt.value} value={opt.value}>
                         {opt.label}
                       </SelectItem>
@@ -770,12 +828,16 @@ export function SettingsVoiceSection() {
             >
               {isTestingAudio && readAloud.phase === "loading" ? (
                 <Loader2Icon className="mr-1.5 size-3.5 animate-spin" />
-              ) : isTestingAudio ? (
+              ) : isTestingAudio && readAloud.phase !== "ready" ? (
                 <SquareIcon className="mr-1.5 size-3 fill-current" />
               ) : (
                 <Volume2Icon className="mr-1.5 size-3.5" />
               )}
-              {isTestingAudio ? "Stop test" : "Test read aloud"}
+              {isTestingAudio
+                ? readAloud.phase === "ready"
+                  ? "Play prepared audio"
+                  : "Stop test"
+                : "Test read aloud"}
             </Button>
           </div>
         </SettingsGroup>

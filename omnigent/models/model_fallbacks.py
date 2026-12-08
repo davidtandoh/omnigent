@@ -30,9 +30,9 @@ OPENAI_VOICE_TRANSCRIPTION = StaticModelFallback(
 )
 
 OPENAI_VOICE_SYNTHESIS = StaticModelFallback(
-    model_ids=("gpt-4o-mini-tts", "tts-1", "tts-1-hd"),
+    model_ids=("gpt-realtime-2.1-mini",),
     owner="Omnigent voice synthesis",
-    provenance="OpenAI audio speech models",
+    provenance="OpenAI text-to-speech migration guide for Realtime audio models",
     discovery_gap="the model listing does not identify supported synthesis endpoints",
 )
 

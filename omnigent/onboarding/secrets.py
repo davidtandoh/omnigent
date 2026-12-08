@@ -175,11 +175,14 @@ def store_secret(name: str, value: str) -> None:
     if _use_keyring():
         try:
             keyring.set_password(_KEYRING_SERVICE, name, value)
-            return
         except _KEYRING_ERRORS:
             # Keyring is importable but the backend can't store right now
             # (locked, headless, no backend) — fall through to the file.
             pass
+        else:
+            if os.path.exists(_secrets_path()):
+                _update_file_secret(name, None)
+            return
     _update_file_secret(name, value)
 
 
@@ -199,7 +202,8 @@ def load_secret(name: str) -> str | None:
     if _use_keyring():
         try:
             stored: str | None = keyring.get_password(_KEYRING_SERVICE, name)
-            return stored
+            if stored is not None:
+                return stored
         except _KEYRING_ERRORS as exc:
             keyring_error_name = type(exc).__name__
     stored = _read_secrets_file().get(name)
@@ -216,19 +220,17 @@ def load_secret(name: str) -> str | None:
 
 
 def delete_secret(name: str) -> None:
-    """Delete the secret stored under *name*, if present.
-
-    Tries the OS keychain when enabled; on a :class:`keyring.errors.KeyringError`
-    (which includes ``PasswordDeleteError`` for an absent entry) it falls
-    back to the file backend. Deleting a name that does not exist is a
-    no-op in either backend.
-
-    :param name: The stable secret name to delete, e.g. ``"anthropic"``.
-    """
-    if _use_keyring():
-        try:
-            keyring.delete_password(_KEYRING_SERVICE, name)
-            return
-        except _KEYRING_ERRORS:
-            pass
-    _update_file_secret(name, None)
+    """Remove all configured copies and report any inaccessible backend."""
+    try:
+        if _use_keyring():
+            try:
+                keyring.delete_password(_KEYRING_SERVICE, name)
+            except keyring.errors.PasswordDeleteError:
+                if keyring.get_password(_KEYRING_SERVICE, name) is not None:
+                    raise
+    except _KEYRING_ERRORS:
+        raise OmnigentError(
+            "Could not confirm deletion from the OS keyring.", code=ErrorCode.INVALID_INPUT
+        ) from None
+    finally:
+        _update_file_secret(name, None)

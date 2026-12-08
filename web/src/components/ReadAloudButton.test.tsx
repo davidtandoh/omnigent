@@ -10,15 +10,24 @@ const mocks = vi.hoisted(() => ({
   toast: vi.fn(),
   fetch: vi.fn(),
   cloud: false,
+  ttsProfile: "custom",
   serverInfo: {
     dictation_available: false,
     voice: {
       enabled: true,
       allow_cloud: true,
+      custom_cloud_allowed: true,
       default_profile: "local",
       default_dictation_engine: "sherpa",
       default_dictation_available: false,
-      profiles: [],
+      profiles: [
+        {
+          id: "local",
+          label: "Local",
+          transcription: { provider: "auto" },
+          synthesis: { provider: "browser" },
+        },
+      ],
       transcription_providers: [],
       synthesis_providers: [
         {
@@ -47,8 +56,8 @@ const mocks = vi.hoisted(() => ({
           external_data: true,
           data_destination: "OpenAI API",
           streaming: true,
-          models: ["gpt-4o-mini-tts"],
-          default_model: "gpt-4o-mini-tts",
+          models: ["gpt-realtime-2.1-mini"],
+          default_model: "gpt-realtime-2.1-mini",
           voices: [{ id: "coral", label: "Coral" }],
           default_voice: "coral",
           supports_language: false,
@@ -64,10 +73,12 @@ vi.mock("@/lib/voicePreferences", async (importOriginal) => {
   const original = await importOriginal<typeof VoicePreferences>();
   return {
     ...original,
+    useVoiceScope: () => "test",
+    voiceScopeKey: () => "test",
     useLiveVoiceCapabilities: () => mocks.serverInfo.voice,
     useVoicePreferences: () => ({
       ...original.DEFAULT_VOICE_PREFERENCES,
-      profile: mocks.cloud ? "custom" : "local",
+      tts_profile: mocks.cloud ? mocks.ttsProfile : "local",
       tts_provider: mocks.cloud ? "openai" : "browser",
       cloud_opt_in: mocks.cloud,
     }),
@@ -92,6 +103,7 @@ describe("ReadAloudButton", () => {
 
   beforeEach(() => {
     mocks.cloud = false;
+    mocks.ttsProfile = "custom";
     getVoices.mockReturnValue([remoteVoice, localVoice]);
     stopReadAloud();
     mocks.toast.mockReset();
@@ -101,7 +113,7 @@ describe("ReadAloudButton", () => {
 
     Object.defineProperty(window, "speechSynthesis", {
       configurable: true,
-      value: { speak: speakSpy, cancel: cancelSpy, getVoices },
+      value: Object.assign(new EventTarget(), { speak: speakSpy, cancel: cancelSpy, getVoices }),
     });
     class MockUtterance {
       text: string;
@@ -161,6 +173,118 @@ describe("ReadAloudButton", () => {
     await waitFor(() => {
       expect(mocks.toast).toHaveBeenCalledWith(expect.stringContaining("unavailable"));
     });
+  });
+
+  it("waits for local voices to load before speaking", async () => {
+    getVoices.mockReturnValue([]);
+    render(
+      <TooltipProvider>
+        <ReadAloudButton messageId="late" text="Hello." />
+      </TooltipProvider>,
+    );
+    const button = screen.getByTestId("read-aloud-message");
+    fireEvent.click(button);
+    expect(button).toHaveAttribute("data-read-aloud-state", "loading");
+    expect(speakSpy).not.toHaveBeenCalled();
+    getVoices.mockReturnValue([remoteVoice, localVoice]);
+    window.speechSynthesis.dispatchEvent(new Event("voiceschanged"));
+    await waitFor(() => expect(speakSpy).toHaveBeenCalledOnce());
+    expect(speakSpy.mock.calls[0][0].voice).toBe(localVoice);
+  });
+
+  it("reuses the paid clip after a gesture rejection and preserves the requested profile", async () => {
+    mocks.cloud = true;
+    mocks.ttsProfile = "retired";
+    const play = vi
+      .fn()
+      .mockRejectedValueOnce(new DOMException("Tap required", "NotAllowedError"))
+      .mockResolvedValueOnce(undefined);
+    vi.stubGlobal(
+      "Audio",
+      class {
+        play = play;
+        pause = vi.fn();
+      },
+    );
+    vi.stubGlobal("MediaSource", undefined);
+    vi.stubGlobal("AudioContext", undefined);
+    vi.stubGlobal(
+      "URL",
+      class extends URL {
+        static override createObjectURL = () => "blob:voice-test";
+        static override revokeObjectURL = vi.fn();
+      },
+    );
+    mocks.fetch.mockResolvedValue(
+      new Response("ID3", { headers: { "Content-Type": "audio/mpeg" } }),
+    );
+    render(
+      <TooltipProvider>
+        <ReadAloudButton messageId="gesture" text={"a".repeat(4200)} />
+      </TooltipProvider>,
+    );
+    const button = screen.getByTestId("read-aloud-message");
+    fireEvent.click(button);
+    await waitFor(() => expect(button).toHaveAttribute("data-read-aloud-state", "ready"));
+    const request = JSON.parse(mocks.fetch.mock.calls[0][1].body);
+    expect(request.profile).toBe("retired");
+    expect(request.truncated).toBe(true);
+    fireEvent.click(button);
+    await waitFor(() => expect(button).toHaveAttribute("data-read-aloud-state", "playing"));
+    expect(play).toHaveBeenCalledTimes(2);
+    expect(mocks.fetch).toHaveBeenCalledOnce();
+  });
+
+  it("plays Realtime WAV samples before the download completes", async () => {
+    mocks.cloud = true;
+    const samples = new Float32Array(2);
+    const start = vi.fn();
+    const close = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal(
+      "AudioContext",
+      class {
+        currentTime = 1;
+        destination = {};
+        resume = vi.fn().mockResolvedValue(undefined);
+        close = close;
+        createBuffer = () => ({ duration: 2 / 24000, getChannelData: () => samples });
+        createBufferSource = () => Object.assign(new EventTarget(), { connect: vi.fn(), start });
+      },
+    );
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        stream = controller;
+      },
+    });
+    mocks.fetch.mockResolvedValue(new Response(body, { headers: { "Content-Type": "audio/wav" } }));
+    const wav = new Uint8Array(48);
+    const view = new DataView(wav.buffer);
+    wav.set(new TextEncoder().encode("RIFF"));
+    wav.set(new TextEncoder().encode("WAVEfmt "), 8);
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, 24000, true);
+    view.setUint16(34, 16, true);
+    wav.set(new TextEncoder().encode("data"), 36);
+    view.setInt16(44, -16384, true);
+    view.setInt16(46, 8192, true);
+
+    render(
+      <TooltipProvider>
+        <ReadAloudButton messageId="streamed" text="Hello" />
+      </TooltipProvider>,
+    );
+    const button = screen.getByTestId("read-aloud-message");
+    fireEvent.click(button);
+    stream.enqueue(wav.slice(0, 12));
+    stream.enqueue(wav.slice(12));
+    await waitFor(() => expect(button).toHaveAttribute("data-read-aloud-state", "playing"));
+    expect(start).toHaveBeenCalledOnce();
+    expect(Array.from(samples)).toEqual([-0.5, 0.25]);
+    fireEvent.click(button);
+    expect(close).toHaveBeenCalledOnce();
   });
 
   it("plays before download completes and aborts the request when its owner unmounts", async () => {

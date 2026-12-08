@@ -17,10 +17,11 @@ import { apiErrorFromResponse } from "./sessionsApi";
 import {
   resolveEffectiveTts,
   sanitizeTextForSpeech,
+  voiceScopeKey,
   type VoicePreferences,
 } from "./voicePreferences";
 
-export type ReadAloudPhase = "idle" | "loading" | "playing";
+export type ReadAloudPhase = "idle" | "loading" | "ready" | "playing";
 
 export interface ReadAloudState {
   activeId: string | null;
@@ -40,7 +41,11 @@ let state: ReadAloudState = IDLE_STATE;
 let activeAbort: AbortController | null = null;
 let activeAudio: HTMLAudioElement | null = null;
 let activeObjectUrl: string | null = null;
+let activeContext: AudioContext | null = null;
+let activeTruncated = false;
 let playbackSeq = 0;
+
+const VOICE_DISCOVERY_TIMEOUT_MS = 3000;
 
 const listeners = new Set<() => void>();
 
@@ -73,6 +78,11 @@ export function supportsBrowserSpeechSynthesis(): boolean {
 }
 
 function cleanupResources(): void {
+  activeTruncated = false;
+  if (activeContext !== null) {
+    void activeContext.close().catch(() => {});
+    activeContext = null;
+  }
   if (activeAbort !== null) {
     activeAbort.abort();
     activeAbort = null;
@@ -159,6 +169,102 @@ async function appendAudioStream(
   source.endOfStream();
 }
 
+async function playAudio(id: string): Promise<void> {
+  const audio = activeAudio;
+  if (!audio || state.activeId !== id) return;
+  try {
+    await audio.play();
+  } catch (error) {
+    if (audio !== activeAudio) return;
+    if (error && typeof error === "object" && "name" in error && error.name === "NotAllowedError") {
+      setState({ ...state, phase: "ready" });
+      showToast("Tap Play to hear the prepared audio.");
+      return;
+    }
+    throw error;
+  }
+  if (audio !== activeAudio) return;
+  setState({ ...state, phase: "playing" });
+  if (activeTruncated) showToast("Playing first 4,096 characters");
+}
+
+export async function resumeReadAloud(id: string): Promise<{ ok: boolean; error?: string }> {
+  if (state.activeId !== id || state.phase !== "ready") return { ok: false };
+  try {
+    await playAudio(id);
+    return { ok: true };
+  } catch {
+    stopReadAloud(id);
+    return { ok: false, error: "Audio playback failed." };
+  }
+}
+
+async function playStreamingWav(
+  body: ReadableStream<Uint8Array>,
+  context: AudioContext,
+  signal: AbortSignal,
+  onStart: () => void,
+): Promise<void> {
+  let pending = new Uint8Array(0);
+  let nextStart = 0;
+  let sampleRate = 0;
+  const queued: Promise<void>[] = [];
+  await body.pipeTo(
+    new WritableStream<Uint8Array>({
+      async write(chunk) {
+        const bytes = new Uint8Array(pending.length + chunk.length);
+        bytes.set(pending);
+        bytes.set(chunk, pending.length);
+        let offset = 0;
+        const view = new DataView(bytes.buffer);
+        if (!sampleRate) {
+          if (bytes.length < 44) {
+            pending = bytes;
+            return;
+          }
+          if (
+            view.getUint32(0) !== 0x52494646 ||
+            view.getUint32(8) !== 0x57415645 ||
+            view.getUint32(12) !== 0x666d7420 ||
+            view.getUint32(16, true) !== 16 ||
+            view.getUint16(20, true) !== 1 ||
+            view.getUint16(22, true) !== 1 ||
+            view.getUint16(34, true) !== 16 ||
+            view.getUint32(36) !== 0x64617461 ||
+            view.getUint32(24, true) !== 24000
+          ) {
+            throw new Error("Unsupported speech audio format.");
+          }
+          sampleRate = view.getUint32(24, true);
+          offset = 44;
+        }
+        while (offset + 1 < bytes.length) {
+          if (queued.length === 2) await queued.shift();
+          signal.throwIfAborted();
+          const count = Math.min(Math.floor((bytes.length - offset) / 2), sampleRate / 4);
+          const buffer = context.createBuffer(1, count, sampleRate);
+          const samples = buffer.getChannelData(0);
+          for (let i = 0; i < count; i++, offset += 2) {
+            samples[i] = view.getInt16(offset, true) / 32768;
+          }
+          const node = context.createBufferSource();
+          node.buffer = buffer;
+          node.connect(context.destination);
+          queued.push(nextMediaEvent(node, "ended", signal).catch(() => {}));
+          const start = Math.max(nextStart, context.currentTime);
+          node.start(start);
+          if (!nextStart) onStart();
+          nextStart = start + buffer.duration;
+        }
+        pending = bytes.slice(offset);
+      },
+    }),
+    { signal },
+  );
+  if (!nextStart || pending.length) throw new Error("Incomplete speech audio.");
+  await Promise.all(queued);
+}
+
 /**
  * Start reading *text* aloud under *id*, stopping any prior playback first.
  * Returns an error message when blocked or failed so callers can surface a toast.
@@ -168,7 +274,9 @@ export async function startReadAloud(
   text: string,
   prefs: VoicePreferences,
   caps: VoiceCapabilities | null | undefined,
+  scope: string,
 ): Promise<{ ok: boolean; error?: string }> {
+  if (scope !== voiceScopeKey()) return { ok: false };
   const selection = resolveEffectiveTts(prefs, caps);
   if (selection.blockedReason) {
     stopReadAloud();
@@ -193,8 +301,27 @@ export async function startReadAloud(
       setState({ activeId: null, phase: "idle", provider: null, error: msg });
       return { ok: false, error: msg };
     }
+    const synthesis = window.speechSynthesis;
+    let voices = synthesis.getVoices();
+    if (!voices.length) {
+      const controller = new AbortController();
+      activeAbort = controller;
+      setState({ activeId: id, phase: "loading", provider: "browser", error: null });
+      const timeout = setTimeout(() => controller.abort(), VOICE_DISCOVERY_TIMEOUT_MS);
+      try {
+        while (!voices.length) {
+          await nextMediaEvent(synthesis, "voiceschanged", controller.signal);
+          voices = synthesis.getVoices();
+        }
+      } catch {
+        if (playbackSeq !== seq) return { ok: false };
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+    if (scope !== voiceScopeKey() || playbackSeq !== seq) return { ok: false };
     const language = (prefs.stt_language ?? navigator.language).toLowerCase();
-    const localVoices = window.speechSynthesis.getVoices().filter((voice) => voice.localService);
+    const localVoices = voices.filter((voice) => voice.localService);
     const voice =
       localVoices.find((v) => v.lang.toLowerCase() === language) ??
       localVoices.find((v) => v.lang.toLowerCase().split("-")[0] === language.split("-")[0]);
@@ -232,26 +359,48 @@ export async function startReadAloud(
   setState({ activeId: id, phase: "loading", provider: selection.provider, error: null });
 
   try {
-    const namedProfile =
-      prefs.profile !== "custom" && caps?.profiles.some((p) => p.id === prefs.profile);
-    const options = namedProfile
-      ? { profile: prefs.profile, provider: selection.provider }
-      : {
-          provider: selection.provider,
-          model: selection.model,
-          voice: selection.voice,
-          speed: selection.speed,
-        };
+    const context =
+      selection.provider === "openai" && typeof AudioContext !== "undefined"
+        ? new AudioContext()
+        : null;
+    if (context) {
+      activeContext = context;
+      await context.resume();
+      if (playbackSeq !== seq) return { ok: false };
+      if (scope !== voiceScopeKey()) {
+        stopReadAloud(id);
+        return { ok: false };
+      }
+    }
+    const profile = prefs.tts_profile;
+    const options =
+      profile !== "custom"
+        ? { profile, provider: selection.provider }
+        : {
+            provider: selection.provider,
+            model: selection.model,
+            voice: selection.voice,
+            speed: selection.speed,
+          };
     const res = await authenticatedFetch("/v1/voice/tts", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: speech.requestText, ...options }),
+      body: JSON.stringify({ text: speech.requestText, truncated: speech.truncated, ...options }),
       signal: controller.signal,
     });
     if (playbackSeq !== seq) return { ok: false };
     if (!res.ok) throw await apiErrorFromResponse(res);
 
     const mime = res.headers.get("Content-Type")?.split(";")[0].trim() || "audio/mpeg";
+    activeTruncated = speech.truncated || res.headers.get("X-Omnigent-TTS-Truncated") === "true";
+    if (mime === "audio/wav" && context && res.body) {
+      await playStreamingWav(res.body, context, controller.signal, () => {
+        setState({ ...state, phase: "playing" });
+        if (activeTruncated) showToast("Playing first 4,096 characters");
+      });
+      if (playbackSeq === seq) stopReadAloud(id);
+      return { ok: true };
+    }
     const source =
       res.body && typeof MediaSource !== "undefined" && MediaSource.isTypeSupported(mime)
         ? new MediaSource()
@@ -274,15 +423,8 @@ export async function startReadAloud(
         showToast(error);
       }
     };
-    const playing = audio.play().then(() => {
-      if (playbackSeq !== seq) return;
-      setState({ activeId: id, phase: "playing", provider: selection.provider, error: null });
-      if (speech.truncated || res.headers.get("X-Omnigent-TTS-Truncated") === "true") {
-        showToast("Playing first 4,096 characters");
-      }
-    });
     await Promise.all([
-      playing,
+      playAudio(id),
       source && res.body && appendAudioStream(source, res.body, mime, controller.signal),
     ]);
     return { ok: true };

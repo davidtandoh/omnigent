@@ -111,11 +111,11 @@ def test_resampler_16k_to_24k_preserves_length_odd_bytes_and_tail() -> None:
     assert out_samples[-1] >= 15_800
 
 
-def test_validate_provider_url_enforces_tls_for_non_loopback() -> None:
-    """External voice endpoints must use HTTPS/WSS; loopback allows HTTP/WS for tests."""
+def test_validate_provider_url_requires_tls() -> None:
     assert validate_provider_url("https://api.openai.com") == "https://api.openai.com"
-    assert validate_provider_url("http://127.0.0.1:9999") == "http://127.0.0.1:9999"
-    assert validate_provider_url("ws://localhost:8100", allow_ws=True) == "ws://localhost:8100"
+    for url in ("http://127.0.0.1:9999", "ws://localhost:8100"):
+        with pytest.raises(ValueError, match="TLS"):
+            validate_provider_url(url, allow_ws=True)
     with pytest.raises(ValueError, match="TLS"):
         validate_provider_url("http://api.example.com")
     with pytest.raises(ValueError, match="TLS"):
@@ -143,6 +143,13 @@ def test_sanitize_text_for_speech_omits_code_tables_urls_and_secrets() -> None:
     assert "https://example.com" not in spoken
     assert "docs" in spoken
 
+    spoken = sanitize_text_for_speech(
+        "Summary\n\n    private_query()\n\n|Name|\n|---|\n|private_cell|\nAuthorization: Basic YTpi"
+    )
+    assert "private_query" not in spoken
+    assert "private_cell" not in spoken
+    assert "YTpi" not in spoken
+
     sensitive = "password='two words' sk_abcdefghijklmnop ----"
     assert "two words" not in sanitize_text_for_speech(sensitive)
     assert "abcdefghijklmnop" not in sanitize_text_for_speech(sensitive)
@@ -160,7 +167,7 @@ def test_local_only_mode_disables_cloud_providers(monkeypatch: pytest.MonkeyPatc
     caps = voice.voice_capabilities()
     assert caps["allow_cloud"] is False
     for provider in (*caps["transcription_providers"], *caps["synthesis_providers"]):
-        if provider["external_data"]:
+        if provider["id"] in {"openai", "elevenlabs"}:
             assert provider["available"] is False
             assert provider["unavailable_reason"] == voice.REASON_CLOUD_DISABLED
 
@@ -300,8 +307,16 @@ async def test_openai_stt_contract_flow_revisions_dedup_and_commit(
 
     # Feed trailing audio and verify commit returns the tail text cleanly.
     await stream.feed_pcm16(_pcm_chunk([500] * 80))
-    tail = await stream.finish()
-    assert tail == "final tail segment"
+    assert await stream.finish() == ""
+    assert [event.text async for event in events_iter if event.kind == "final"] == [
+        "final tail segment"
+    ]
+    pending_samples = sum(
+        len(base64.b64decode(msg["audio"])) // 2
+        for msg in ws.sent[2:]
+        if msg["type"] == "input_audio_buffer.append"
+    )
+    assert pending_samples >= 2400
     assert ws.closed is True
 
     # Late frames after finish/close are ignored.
@@ -315,8 +330,27 @@ async def test_openai_stt_contract_flow_revisions_dedup_and_commit(
     assert await stream.finish() == ""
 
 
+@pytest.mark.parametrize(
+    (
+        "turn_detection",
+        "logging_default",
+        "logging_override",
+        "expected_strategy",
+        "expected_logging",
+    ),
+    [
+        ("manual", None, None, "manual", None),
+        ("server_vad", True, None, "vad", "true"),
+        ("server_vad", True, False, "vad", "false"),
+    ],
+)
 async def test_elevenlabs_stt_contract_flow_revisions_and_delayed_commit(
     monkeypatch: pytest.MonkeyPatch,
+    turn_detection: str,
+    logging_default: bool | None,
+    logging_override: bool | None,
+    expected_strategy: str,
+    expected_logging: str | None,
 ) -> None:
     """ElevenLabs Scribe adapter sends xi-api-key, 16k PCM, replacement partials, commit."""
     secret = "el-test-secret-key-999"
@@ -325,20 +359,11 @@ async def test_elevenlabs_stt_contract_flow_revisions_and_delayed_commit(
 
     captured_connect: dict[str, Any] = {}
     ws_holder: list[_ScriptedFakeWs] = []
-    pending: list[dict[str, Any]] = []
 
     def on_send(ws: _ScriptedFakeWs, msg: dict[str, Any]) -> None:
         if msg.get("commit"):
-            pending.append(msg)
-            if len(pending) == 2:
-                final = {
-                    "message_type": "committed_transcript",
-                    "segment_id": "first",
-                    "text": "Earlier segment.",
-                }
-                ws.push(final)
-                ws.push(final)
-                ws.push({"message_type": "committed_transcript", "text": "committed tail"})
+            text = "delayed VAD segment" if expected_strategy == "vad" else "committed tail"
+            ws.push({"message_type": "committed_transcript", "text": text})
 
     async def fake_connect(url: str, headers: dict[str, str], timeout: float) -> _ScriptedFakeWs:
         captured_connect["url"] = url
@@ -348,11 +373,18 @@ async def test_elevenlabs_stt_contract_flow_revisions_and_delayed_commit(
         ws_holder.append(ws)
         return ws
 
-    cfg = load_voice_config()
+    provider = {} if logging_default is None else {"enable_logging": logging_default}
+    cfg = load_voice_config({"voice": {"providers": {"elevenlabs": provider}}})
     assert cfg.elevenlabs is not None
     engine = ElevenLabsScribeSTTEngine(cfg.elevenlabs, ws_connector=fake_connect)
     stream = engine.create_async_stream(
-        STTStreamOptions(model="scribe_v3_live", language="en-GB", keyterms=("Omnigent",))
+        STTStreamOptions(
+            model="scribe_v3_live",
+            language="en-GB",
+            keyterms=("Omnigent",),
+            turn_detection=turn_detection,
+            enable_logging=logging_override,
+        )
     )
     await stream.start()
     ws = ws_holder[0]
@@ -362,11 +394,16 @@ async def test_elevenlabs_stt_contract_flow_revisions_and_delayed_commit(
     assert "language_code=en" in captured_connect["url"]
     assert captured_connect["headers"] == {"xi-api-key": secret}
 
-    assert parse_qs(urlsplit(captured_connect["url"]).query)["keyterms"] == ["Omnigent"]
+    query = parse_qs(urlsplit(captured_connect["url"]).query)
+    assert query["keyterms"] == ["Omnigent"]
+    assert query["commit_strategy"] == [expected_strategy]
+    assert query.get("enable_logging") == (
+        [expected_logging] if expected_logging is not None else None
+    )
     await stream.feed_pcm16(bytes(20 * 16_000 * 2))
     await stream.feed_pcm16(_pcm_chunk([250] * 160))
     assert ws.sent[0]["message_type"] == "input_audio_chunk"
-    assert ws.sent[0]["commit"] is True
+    assert ws.sent[0]["commit"] is False
     assert "previous_text" not in ws.sent[0]
     assert ws.sent[1]["commit"] is False
 
@@ -378,7 +415,28 @@ async def test_elevenlabs_stt_contract_flow_revisions_and_delayed_commit(
         event = await asyncio.wait_for(anext(events_iter), timeout=2.0)
         assert (event.kind, event.text) == ("partial", expected)
 
-    assert await stream.finish() == "Earlier segment. committed tail"
+    earlier = {
+        "message_type": "committed_transcript",
+        "segment_id": "prior",
+        "text": "Earlier segment.",
+    }
+    ws.push(earlier)
+    ws.push(earlier)
+    assert await asyncio.wait_for(anext(events_iter), timeout=2.0) == DictationStreamEvent(
+        kind="final", text="Earlier segment.", segment_id="prior"
+    )
+    stream._stop_timeout_s = 0.2
+    finish = asyncio.create_task(stream.finish())
+    if expected_strategy == "vad":
+        assert (
+            await asyncio.wait_for(anext(events_iter), timeout=2.0)
+        ).text == "delayed VAD segment"
+        ws.push({"message_type": "partial_transcript", "text": "committed"})
+        ws.push({"message_type": "committed_transcript", "text": "committed tail"})
+    assert await finish == ""
+    assert [event.text async for event in events_iter if event.kind == "final"] == [
+        "committed tail"
+    ]
     assert ws.closed is True
 
 
@@ -458,7 +516,34 @@ async def test_openai_default_session_and_failed_finalization(
             }
             ws.push({"type": "session.updated"})
         if msg["type"] == "input_audio_buffer.commit":
-            ws.push({"type": "error", "error": {"code": "invalid_request_error"}})
+            ws.push(
+                {
+                    "type": "input_audio_buffer.committed",
+                    "item_id": "first",
+                    "previous_item_id": None,
+                }
+            )
+            ws.push(
+                {
+                    "type": "input_audio_buffer.committed",
+                    "item_id": "second",
+                    "previous_item_id": "first",
+                }
+            )
+            ws.push(
+                {
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "item_id": "first",
+                    "transcript": "Finished sentence.",
+                }
+            )
+            ws.push(
+                {
+                    "type": "conversation.item.input_audio_transcription.failed",
+                    "item_id": "second",
+                    "error": {"code": "invalid_request_error"},
+                }
+            )
 
     ws = _ScriptedFakeWs(on_send=on_send)
 
@@ -483,6 +568,7 @@ async def test_openai_default_session_and_failed_finalization(
     with pytest.raises(VoiceProviderError) as error:
         await stream.finish()
     assert error.value.code == "provider_error"
+    assert [event.text async for event in stream.events()] == ["Finished sentence."]
     assert ws.closed
 
 
@@ -503,3 +589,38 @@ async def test_elevenlabs_keyterms_limit_precedes_connection(
     with pytest.raises(VoiceProviderError) as error:
         await stream.start()
     assert error.value.code == "invalid_keyterms"
+
+
+@pytest.mark.parametrize("value", ["false", "invalid", False])
+def test_cloud_policy_fails_closed(value: object) -> None:
+    assert not load_voice_config({"voice": {"allow_cloud": value}}).allow_cloud
+    assert not load_voice_config({"voice": {"enabled": value}}).enabled
+    cfg = load_voice_config({"voice": {"providers": {"openai": {"enabled": value}}}})
+    assert cfg.openai and not cfg.openai.enabled
+
+
+async def test_elevenlabs_retention_warning_stops_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(ELEVENLABS_API_KEY_ENV, "test-credential")
+    ws = _ScriptedFakeWs()
+
+    async def connect(url: str, headers: dict[str, str], timeout: float) -> _ScriptedFakeWs:
+        ws.push({"message_type": "session_started", "config": {"enable_logging": False}})
+        return ws
+
+    cfg = load_voice_config()
+    assert cfg.elevenlabs is not None
+    engine = ElevenLabsScribeSTTEngine(cfg.elevenlabs, ws_connector=connect)
+    stream = engine.create_async_stream(STTStreamOptions(enable_logging=False))
+    await stream.start()
+    ws.push(
+        {
+            "message_type": "warning",
+            "warning": "Zero retention mode was requested (enable_logging=false) but was not applied. This session is still being logged.",
+        }
+    )
+    event = await asyncio.wait_for(anext(stream.events()), timeout=2.0)
+    assert event.error_code == "retention_unavailable"
+    with pytest.raises(VoiceProviderError, match="logging"):
+        await stream.feed_pcm16(bytes(3200))
+    assert not ws.sent
+    await stream.close()

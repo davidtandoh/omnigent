@@ -5,7 +5,7 @@ export const VOICE_CLOUD_OPT_IN_ENTRY = settingsEntry({
   section: "voice",
   label: "Allow cloud voice providers",
   description:
-    "Explicitly opt in to streaming audio or text to configured cloud providers (OpenAI, ElevenLabs). Local and browser paths remain the default.",
+    "Explicitly opt in to streaming audio or text to configured cloud providers (OpenAI, ElevenLabs). Browser dictation may use the browser’s speech service.",
   keywords: ["voice", "cloud", "privacy", "openai", "elevenlabs", "opt-in", "audio"],
 });
 
@@ -14,7 +14,7 @@ export const VOICE_STT_PROVIDER_ENTRY = settingsEntry({
   section: "voice",
   label: "Dictation provider",
   description:
-    "Choose which speech-to-text provider backs the composer microphone (local/browser default, OpenAI Realtime, or ElevenLabs Scribe).",
+    "Choose which speech-to-text provider backs the composer microphone (browser speech service or server, OpenAI Realtime, or ElevenLabs Scribe).",
   keywords: ["dictation", "stt", "microphone", "speech to text", "openai", "elevenlabs", "sherpa"],
 });
 
@@ -58,7 +58,7 @@ export const VOICE_TTS_MODEL_ENTRY = settingsEntry({
   section: "voice",
   label: "Read-aloud model",
   description: "Select the text-to-speech model advertised by the chosen server provider.",
-  keywords: ["read aloud", "tts", "model", "gpt-4o-mini-tts", "elevenlabs"],
+  keywords: ["read aloud", "tts", "model", "realtime", "elevenlabs"],
 });
 
 export const VOICE_TTS_VOICE_ENTRY = settingsEntry({
@@ -73,7 +73,7 @@ export const VOICE_TTS_SPEED_ENTRY = settingsEntry({
   id: "voice-tts-speed",
   section: "voice",
   label: "Speaking speed",
-  description: "Playback rate for read-aloud speech (0.75x to 1.5x).",
+  description: "Playback rate for the selected speech provider.",
   keywords: ["read aloud", "speed", "rate", "pace", "tts"],
 });
 

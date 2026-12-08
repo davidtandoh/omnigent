@@ -17115,6 +17115,12 @@
             ],
             "title": "Stt Model"
           },
+          "stt_profile": {
+            "default": "local",
+            "maxLength": 128,
+            "title": "Stt Profile",
+            "type": "string"
+          },
           "stt_provider": {
             "default": "auto",
             "maxLength": 64,
@@ -17132,6 +17138,12 @@
               }
             ],
             "title": "Tts Model"
+          },
+          "tts_profile": {
+            "default": "local",
+            "maxLength": 128,
+            "title": "Tts Profile",
+            "type": "string"
           },
           "tts_provider": {
             "default": "browser",
@@ -17225,6 +17237,11 @@
             "minLength": 1,
             "title": "Text",
             "type": "string"
+          },
+          "truncated": {
+            "default": false,
+            "title": "Truncated",
+            "type": "boolean"
           },
           "voice": {
             "anyOf": [
@@ -29586,11 +29603,28 @@
         "responses": {
           "200": {
             "content": {
-              "application/json": {
-                "schema": {}
+              "audio/mpeg": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "audio/wav": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "X-Omnigent-TTS-Truncated": {
+                "description": "Present when playback includes the truncation notice.",
+                "schema": {
+                  "type": "boolean"
+                }
+              }
+            }
           },
           "422": {
             "content": {

@@ -745,8 +745,8 @@ def _build_remote_engine() -> RemoteDictationEngine:
     if not url:
         raise RuntimeError(f"dictation unavailable: {REASON_REMOTE_URL_MISSING}")
     fallback = (
-        (lambda: SherpaDictationEngine(_asr_dir(), _punct_dir()))
-        if _sherpa_available()[0]
+        (lambda: get_engine(ENGINE_SHERPA))
+        if get_engine_availability_by_name(ENGINE_SHERPA)[0]
         else None
     )
     return RemoteDictationEngine(url, fallback_factory=fallback)

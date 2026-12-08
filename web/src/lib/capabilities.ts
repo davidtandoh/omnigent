@@ -107,7 +107,7 @@ export interface VoiceProviderCapability {
   supports_language: boolean;
   supports_keyterms: boolean;
   supports_speed: boolean;
-  credential_source?: "keychain" | "env" | "config" | "none";
+  credential_source?: "keychain" | "env" | "config" | "unavailable" | "none";
   has_stored_credential?: boolean;
   can_manage_credentials?: boolean;
 }
@@ -132,6 +132,7 @@ export interface VoiceProfileCapability {
 export interface VoiceCapabilities {
   enabled: boolean;
   allow_cloud: boolean;
+  custom_cloud_allowed: boolean;
   default_profile: string;
   default_dictation_engine: string;
   default_dictation_available: boolean;
@@ -733,6 +734,7 @@ function parseVoiceProvider(raw: unknown): VoiceProviderCapability | null {
       item.credential_source === "keychain" ||
       item.credential_source === "env" ||
       item.credential_source === "config" ||
+      item.credential_source === "unavailable" ||
       item.credential_source === "none"
         ? item.credential_source
         : undefined,
@@ -790,7 +792,8 @@ export function parseVoiceCapabilities(raw: unknown): VoiceCapabilities | null {
     : [];
   return {
     enabled: data.enabled !== false,
-    allow_cloud: data.allow_cloud !== false,
+    allow_cloud: data.allow_cloud === true,
+    custom_cloud_allowed: data.custom_cloud_allowed === true,
     default_profile: typeof data.default_profile === "string" ? data.default_profile : "local",
     default_dictation_engine:
       typeof data.default_dictation_engine === "string" ? data.default_dictation_engine : "sherpa",

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { VoiceCapabilities } from "./capabilities";
 import { buildDictationUrl } from "./dictation";
 import * as identity from "./identity";
+import * as host from "./host";
 import {
   DEFAULT_VOICE_PREFERENCES,
   resetVoicePreferencesCache,
@@ -17,6 +18,7 @@ import {
 const SAMPLE_CAPS: VoiceCapabilities = {
   enabled: true,
   allow_cloud: true,
+  custom_cloud_allowed: true,
   default_profile: "local",
   default_dictation_engine: "sherpa",
   default_dictation_available: false,
@@ -35,7 +37,7 @@ const SAMPLE_CAPS: VoiceCapabilities = {
       roles: ["transcription"],
       available: true,
       unavailable_reason: null,
-      external_data: false,
+      external_data: true,
       data_destination: "Browser speech service",
       streaming: true,
       models: [],
@@ -108,11 +110,11 @@ const SAMPLE_CAPS: VoiceCapabilities = {
       external_data: true,
       data_destination: "OpenAI API",
       streaming: true,
-      models: ["gpt-4o-mini-tts", "tts-1"],
-      default_model: "gpt-4o-mini-tts",
+      models: ["gpt-realtime-2.1-mini"],
+      default_model: "gpt-realtime-2.1-mini",
       voices: [
         { id: "coral", label: "Coral" },
-        { id: "nova", label: "Nova" },
+        { id: "cedar", label: "Cedar" },
       ],
       default_voice: "coral",
       supports_language: false,
@@ -150,6 +152,8 @@ describe("voicePreferences provider resolution", () => {
   it("blocks cloud STT and TTS until explicit cloud_opt_in is enabled", () => {
     const prefs = normalizeVoicePreferences({
       ...DEFAULT_VOICE_PREFERENCES,
+      stt_profile: "custom",
+      tts_profile: "custom",
       stt_provider: "openai",
       tts_provider: "openai",
       cloud_opt_in: false,
@@ -167,11 +171,13 @@ describe("voicePreferences provider resolution", () => {
   it("resolves OpenAI STT/TTS cleanly once opted in and fails closed for missing ElevenLabs key", () => {
     const openaiPrefs = normalizeVoicePreferences({
       ...DEFAULT_VOICE_PREFERENCES,
+      stt_profile: "custom",
+      tts_profile: "custom",
       stt_provider: "openai",
       stt_model: "gpt-live-transcribe",
       stt_keyterms: ["Omnigent", "Keel"],
       tts_provider: "openai",
-      tts_voice: "nova",
+      tts_voice: "cedar",
       cloud_opt_in: true,
     });
     const stt = resolveEffectiveStt(openaiPrefs, SAMPLE_CAPS);
@@ -181,8 +187,8 @@ describe("voicePreferences provider resolution", () => {
 
     const tts = resolveEffectiveTts(openaiPrefs, SAMPLE_CAPS);
     expect(tts.blockedReason).toBeNull();
-    expect(tts.voice).toBe("nova");
-    expect(tts.model).toBe("gpt-4o-mini-tts");
+    expect(tts.voice).toBe("cedar");
+    expect(tts.model).toBe("gpt-realtime-2.1-mini");
 
     const elPrefs = {
       ...openaiPrefs,
@@ -190,6 +196,56 @@ describe("voicePreferences provider resolution", () => {
     };
     const elStt = resolveEffectiveStt(elPrefs, SAMPLE_CAPS);
     expect(elStt.blockedReason).toContain("ELEVENLABS_API_KEY");
+  });
+});
+
+describe("voice policy and role bindings", () => {
+  it("honors a disabled voice capability for auto and browser selections", () => {
+    const caps = { ...SAMPLE_CAPS, enabled: false };
+    for (const provider of ["auto", "browser"]) {
+      expect(
+        resolveEffectiveStt({ ...DEFAULT_VOICE_PREFERENCES, stt_provider: provider }, caps)
+          .blockedReason,
+      ).toContain("disabled");
+    }
+    expect(resolveEffectiveTts(DEFAULT_VOICE_PREFERENCES, caps).blockedReason).toContain(
+      "disabled",
+    );
+    expect(resolveEffectiveTts(DEFAULT_VOICE_PREFERENCES, null).blockedReason).toBeNull();
+  });
+
+  it("keeps a legacy named dictation role when the read-aloud role becomes custom", () => {
+    const prefs = normalizeVoicePreferences({
+      profile: "manual",
+      tts_profile: "custom",
+      stt_provider: "openai",
+      tts_provider: "openai",
+      cloud_opt_in: true,
+    });
+    const caps = {
+      ...SAMPLE_CAPS,
+      custom_cloud_allowed: false,
+      profiles: [
+        {
+          id: "manual",
+          label: "Manual",
+          transcription: { provider: "openai", turn_detection: "manual" },
+          synthesis: null,
+        },
+      ],
+    };
+    expect(prefs.stt_profile).toBe("manual");
+    expect(resolveEffectiveStt(prefs, caps).blockedReason).toBeNull();
+    expect(resolveEffectiveTts(prefs, caps).blockedReason).toContain("server-authorized");
+  });
+
+  it.each([
+    [2, 1.2],
+    [0.5, 0.7],
+    [1.1, 1.1],
+  ])("reports the effective ElevenLabs speed for %s", (speed, expected) => {
+    const prefs = { ...DEFAULT_VOICE_PREFERENCES, tts_provider: "elevenlabs", tts_speed: speed };
+    expect(resolveEffectiveTts(prefs, SAMPLE_CAPS).speed).toBe(expected);
   });
 });
 
@@ -210,6 +266,41 @@ describe("authenticated voice settings", () => {
     await fetchVoiceSettings();
     expect(readVoicePreferences().stt_provider).toBe("auto");
   });
+
+  it.each(["server", "viewer", "mount"])(
+    "isolates loaded consent and queued saves on a %s change",
+    async (change) => {
+      const server = vi.spyOn(host, "getOmnigentServerIdentity").mockReturnValue("server-a");
+      const viewer = vi.spyOn(identity, "getCurrentUserId").mockReturnValue("viewer-a");
+      const generation = vi.spyOn(host, "getOmnigentHostGeneration").mockReturnValue(1);
+      const optedIn = { ...DEFAULT_VOICE_PREFERENCES, cloud_opt_in: true };
+      let finish!: (res: Response) => void;
+      const fetch = vi
+        .spyOn(identity, "authenticatedFetch")
+        .mockResolvedValueOnce(Response.json(optedIn))
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
+        );
+      await fetchVoiceSettings();
+      expect(readVoicePreferences().cloud_opt_in).toBe(true);
+      const first = saveVoiceSettings({ tts_speed: 1.15 });
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+      const queued = saveVoiceSettings({ stt_keyterms: ["private-repository"] });
+      if (change === "server") server.mockReturnValue("server-b");
+      else if (change === "viewer") viewer.mockReturnValue("viewer-b");
+      else generation.mockReturnValue(2);
+      finish(Response.json(optedIn));
+      await Promise.all([first, queued]);
+      expect(readVoicePreferences()).toEqual(DEFAULT_VOICE_PREFERENCES);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      fetch.mockResolvedValueOnce(Response.json(DEFAULT_VOICE_PREFERENCES));
+      await fetchVoiceSettings();
+      expect(readVoicePreferences().stt_keyterms).toEqual([]);
+    },
+  );
 
   it("preserves the latest opt-out across an initial read and overlapping writes", async () => {
     const optedIn = { ...DEFAULT_VOICE_PREFERENCES, cloud_opt_in: true };
@@ -263,6 +354,14 @@ describe("sanitizeTextForSpeech", () => {
     const input = [
       "### Build passed",
       "Key sk-proj-secretvalue1234567890",
+      "Authorization: Basic dTpw",
+      "Access token dapi1234567890abc",
+      "",
+      "    command contains sensitive-code",
+      "",
+      "| Name |",
+      "| --- |",
+      "| private-column |",
       "-----BEGIN PRIVATE KEY-----\nprivate-material\n-----END PRIVATE KEY-----",
       'password="hidden phrase" and sk_samplecredential123456',
       "```ts\nconsole.log('secret');\n```",
@@ -273,7 +372,9 @@ describe("sanitizeTextForSpeech", () => {
     ].join("\n");
 
     const { text: spoken } = sanitizeTextForSpeech(input);
-    expect(spoken).not.toMatch(/private-material|hidden phrase|sk_samplecredential/);
+    expect(spoken).not.toMatch(
+      /private-material|hidden phrase|sk_samplecredential|dTpw|dapi123|sensitive-code|private-column/,
+    );
     expect(spoken).not.toContain("sk-proj-secretvalue1234567890");
     expect(spoken).toContain("redacted secret");
     expect(spoken).toContain("Code block omitted.");

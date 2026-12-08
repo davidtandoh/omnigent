@@ -54,7 +54,9 @@ let sessionEvents: DictationSessionEvents | null;
 
 vi.mock("@/lib/dictation", () => {
   class DictationBusyError extends Error {}
+  class DictationProviderError extends Error {}
   return {
+    DictationProviderError,
     DictationBusyError,
     DictationSession: {
       start: (
@@ -895,7 +897,7 @@ describe("ComposerMicButton (server dictation)", () => {
     const prefs = vi.spyOn(voicePreferences, "useVoicePreferences").mockReturnValue({
       ...voicePreferences.DEFAULT_VOICE_PREFERENCES,
       stt_provider: "sherpa",
-      profile: "manual",
+      stt_profile: "manual",
     });
     try {
       renderServerMode();
@@ -1150,6 +1152,14 @@ describe("ComposerMicButton (server dictation)", () => {
     await clickMic(); // next take
     expect(startSpy).toHaveBeenCalledTimes(2);
     expect(sessionStartMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports the server's classified initialization failure before recording", async () => {
+    const { DictationProviderError } = await import("@/lib/dictation");
+    sessionStartMock.mockRejectedValue(new DictationProviderError("The voice API key is missing."));
+    renderServerMode();
+    await clickMic();
+    expect(showToastMock).toHaveBeenCalledWith("The voice API key is missing.");
   });
 
   it("reports a busy server distinctly from a broken one", async () => {

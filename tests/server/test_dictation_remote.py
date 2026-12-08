@@ -197,3 +197,21 @@ def test_remote_engine_selected_by_name(monkeypatch: pytest.MonkeyPatch) -> None
     assert dictation.engine_availability() == (True, None)
     engine = dictation.get_engine()
     assert isinstance(engine, dictation.RemoteDictationEngine)
+
+
+def test_remote_fallback_reuses_registered_local_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(dictation.REMOTE_URL_ENV, "ws://127.0.0.1:9/v1/dictation/stream")
+    monkeypatch.setattr(dictation._ENGINE_REGISTRY[dictation.ENGINE_REMOTE], "instance", None)
+    monkeypatch.setattr(dictation, "_ENGINE_REGISTRY", dict(dictation._ENGINE_REGISTRY))
+    factory = Mock(side_effect=dictation.FakeDictationEngine)
+    dictation.register_engine(dictation.ENGINE_SHERPA, factory)
+    local = dictation.get_engine(dictation.ENGINE_SHERPA)
+    relayed = dictation.get_engine(dictation.ENGINE_REMOTE)
+    handle = relayed.create_stream()
+    try:
+        handle.feed_pcm16(_WORD)
+        assert handle.finish() == _WORDS[0]
+        assert local is dictation.get_engine(dictation.ENGINE_SHERPA)
+        factory.assert_called_once_with()
+    finally:
+        handle.close()

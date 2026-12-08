@@ -159,3 +159,26 @@ def test_working_keyring_does_not_read_corrupt_fallback(
     (tmp_path / "secrets.json").write_text("invalid JSON")
 
     assert resolve_secret("keychain:openrouter") == "test-keyring-key"
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_delete_attempts_both_backends(monkeypatch: pytest.MonkeyPatch, locked: bool) -> None:
+    name = "example"
+    secrets.store_secret(name, "fallback")
+    monkeypatch.delenv("OMNIGENT_DISABLE_KEYRING")
+    keychain = {name: "replacement"}
+
+    def remove(service: str, key: str) -> None:
+        if locked:
+            raise keyring.errors.KeyringLocked("private details")
+        del keychain[key]
+
+    monkeypatch.setattr(keyring, "delete_password", remove)
+    if locked:
+        with pytest.raises(OmnigentError):
+            secrets.delete_secret(name)
+    else:
+        secrets.delete_secret(name)
+        assert name not in keychain
+    monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
+    assert secrets.load_secret(name) is None

@@ -112,7 +112,7 @@ _REDACTED = "[REDACTED]"
 _QUOTED_OR_NONSPACE_VALUE = r'(?:"[^"\r\n]*"|\'[^\'\r\n]*\'|\S+)'
 _AUTHORIZATION_VALUE = r'(?:(?:"[^"\r\n]*"|\'[^\'\r\n]*\')|(?:bearer\s+)?\S+)'
 _AUTHORIZATION_PATTERN = re.compile(
-    rf"(?i)(\bauthorization\b[\"']?\s*[:=]\s*)({_AUTHORIZATION_VALUE})"
+    r"""(?i)(\bauthorization\b["']?[ \t]*[:=][ \t]*)("[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]+)"""
 )
 _NAMED_SECRET_PATTERN = re.compile(
     # Start once per possible key, avoiding retries within long dotted/hyphenated values.

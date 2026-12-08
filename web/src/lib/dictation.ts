@@ -71,6 +71,8 @@ export interface DictationSessionEvents {
  */
 export class DictationBusyError extends Error {}
 
+export class DictationProviderError extends Error {}
+
 /**
  * Parse one text frame from the dictation socket into a typed event.
  * Returns null for frames that don't match the protocol (ignored for
@@ -256,6 +258,7 @@ export class DictationSession {
     options?: DictationStartOptions,
   ): Promise<DictationSession> {
     if (signal?.aborted) throw new DOMException("Dictation cancelled", "AbortError");
+    const socketUrl = buildDictationUrl(options);
     const mediaStream = await navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
     });
@@ -273,7 +276,7 @@ export class DictationSession {
     signal?.addEventListener("abort", release, { once: true });
     try {
       if (signal?.aborted) throw new DOMException("Dictation cancelled", "AbortError");
-      ws = new WebSocket(buildDictationUrl(options));
+      ws = new WebSocket(socketUrl);
       ws.binaryType = "arraybuffer";
       await waitForReady(ws, signal);
       if (signal?.aborted) throw new DOMException("Dictation cancelled", "AbortError");
@@ -422,7 +425,7 @@ function waitForReady(ws: WebSocket, signal?: AbortSignal): Promise<void> {
       if (event?.type === "ready") {
         finish();
       } else if (event?.type === "error") {
-        finish(new Error(event.message));
+        finish(new DictationProviderError(event.message));
       }
     };
     ws.onerror = () => finish(new Error("dictation connection failed"));
