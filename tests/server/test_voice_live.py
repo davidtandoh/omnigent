@@ -937,3 +937,99 @@ async def test_live_session_forwards_custom_instructions_to_realtime_negotiate()
     assert "Speak briskly and use UK English." in payload_text
     assert "Always call submit_user_turn" in payload_text
     await manager.close_session(session.voice_session_id, actor_user_id="alice")
+
+
+async def test_live_adapter_resilience_future_ids_pinning_and_tolerant_events() -> None:
+    """Adapter Resilience: future IDs pass through unpinned; pinning & syntax still gate."""
+    captured_sessions: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        text = req.content.decode("utf-8", errors="ignore")
+        # Extract the JSON part from multipart body.
+        marker = "application/json\r\n\r\n"
+        if marker in text:
+            body_part = text.split(marker, 1)[1].split("\r\n--", 1)[0]
+            captured_sessions.append(json.loads(body_part))
+        return httpx.Response(
+            201,
+            headers={"Location": "/v1/realtime/calls/rtc_future_1"},
+            text="v=0\r\ns=answer\r\n",
+        )
+
+    ws = _FakeSidebandWs()
+
+    async def fake_ws(*args: Any) -> _FakeSidebandWs:
+        return ws
+
+    # 1. Unpinned default config allows novel future model & voice IDs (plain and custom voice_*).
+    manager = VoiceLiveManager(
+        ws_connector=fake_ws,
+        http_client_factory=lambda *args: httpx.AsyncClient(
+            transport=httpx.MockTransport(handler)
+        ),
+    )
+    for voice_id, expected_wire in [
+        ("juniper", "juniper"),
+        ("voice_custom_42", {"id": "voice_custom_42"}),
+    ]:
+        session = await manager.create_session(
+            actor_user_id="alice",
+            target_session_id="sess_future",
+            model="gpt-realtime-2099",
+            voice=voice_id,
+        )
+        await manager.negotiate_webrtc(
+            session.voice_session_id,
+            actor_user_id="alice",
+            sdp_offer="v=0\r\ns=offer\r\n",
+        )
+        assert captured_sessions[-1]["model"] == "gpt-realtime-2099"
+        assert captured_sessions[-1]["audio"]["output"]["voice"] == expected_wire
+
+        # Tolerant reader: unknown upstream events and extra fields never crash sideband handling.
+        await manager.handle_sideband_event(
+            session,
+            {"type": "future.upstream.metric", "unknown_nested": {"v": 2}},
+        )
+        await manager.handle_sideband_event(session, {"type": "response.done"})
+        await manager.close_session(session.voice_session_id, actor_user_id="alice")
+
+    # Syntax-invalid IDs are still rejected even in unpinned mode.
+    with pytest.raises(VoiceProviderError) as bad_model:
+        await manager.create_session(
+            actor_user_id="alice", target_session_id="sess_future", model="../escape"
+        )
+    assert bad_model.value.code == "model_unavailable"
+
+    with pytest.raises(VoiceProviderError) as bad_voice:
+        await manager.create_session(
+            actor_user_id="alice", target_session_id="sess_future", voice="../escape"
+        )
+    assert bad_voice.value.code == "invalid_voice"
+
+    # 2. Explicit admin pinning enforces a strict allowlist.
+    pinned = VoiceLiveManager(
+        server_config={
+            "voice": {
+                "providers": {
+                    "openai": {"live_models": ["gpt-realtime"], "voices": ["coral"]},
+                }
+            }
+        }
+    )
+    with pytest.raises(VoiceProviderError) as pinned_model:
+        await pinned.create_session(
+            actor_user_id="alice",
+            target_session_id="sess_future",
+            model="gpt-realtime-2099",
+        )
+    assert pinned_model.value.code == "model_unavailable"
+
+    with pytest.raises(VoiceProviderError) as pinned_voice:
+        await pinned.create_session(
+            actor_user_id="alice",
+            target_session_id="sess_future",
+            model="gpt-realtime",
+            voice="juniper",
+        )
+    assert pinned_voice.value.code == "invalid_voice"

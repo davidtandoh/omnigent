@@ -575,7 +575,10 @@ export function resolveEffectiveStt(
     provider,
     model:
       settings.stt_model &&
-      (role || !descriptor?.models.length || descriptor.models.includes(settings.stt_model))
+      (role ||
+        descriptor?.allows_custom_models ||
+        !descriptor?.models.length ||
+        descriptor.models.includes(settings.stt_model))
         ? settings.stt_model
         : (descriptor?.default_model ?? null),
     language: settings.stt_language,
@@ -604,9 +607,13 @@ export interface EffectiveTtsSelection {
   label: string;
 }
 
-export function effectiveSpeechSpeed(provider: string, speed: number): number {
-  const min = provider === "elevenlabs" ? 0.7 : 0.5;
-  const max = provider === "elevenlabs" ? 1.2 : provider === "openai" ? 1.5 : 2;
+export function effectiveSpeechSpeed(
+  provider: string,
+  speed: number,
+  bounds?: { min?: number; max?: number },
+): number {
+  const min = bounds?.min ?? (provider === "elevenlabs" ? 0.7 : 0.5);
+  const max = bounds?.max ?? (provider === "elevenlabs" ? 1.2 : provider === "openai" ? 1.5 : 2);
   return Math.min(max, Math.max(min, speed));
 }
 
@@ -620,19 +627,27 @@ export function resolveEffectiveTts(
   const provider = settings.tts_provider;
   const descriptor = findProvider(caps?.synthesis_providers, provider);
   const supportedVoice =
-    !descriptor?.voices.length || descriptor.voices.some((v) => v.id === settings.tts_voice);
+    descriptor?.allows_custom_voices ||
+    !descriptor?.voices.length ||
+    descriptor.voices.some((v) => v.id === settings.tts_voice);
   return {
     provider,
     model:
       settings.tts_model &&
-      (role || !descriptor?.models.length || descriptor.models.includes(settings.tts_model))
+      (role ||
+        descriptor?.allows_custom_models ||
+        !descriptor?.models.length ||
+        descriptor.models.includes(settings.tts_model))
         ? settings.tts_model
         : (descriptor?.default_model ?? null),
     voice:
       settings.tts_voice && (role || supportedVoice)
         ? settings.tts_voice
         : (descriptor?.default_voice ?? null),
-    speed: effectiveSpeechSpeed(provider, settings.tts_speed),
+    speed: effectiveSpeechSpeed(provider, settings.tts_speed, {
+      min: descriptor?.min_speed,
+      max: descriptor?.max_speed,
+    }),
     isCloud: isCloudVoiceProvider(provider),
     blockedReason: selectionBlockedReason(
       provider,
@@ -711,11 +726,14 @@ export function resolveEffectiveConversation(
     provider: "openai-live",
     profile: profile === "custom" ? null : profile,
     model:
-      model && (role || descriptor?.models.includes(model))
+      model && (role || descriptor?.allows_custom_models || descriptor?.models.includes(model))
         ? model
         : (descriptor?.default_model ?? null),
     voice:
-      voice && (role || descriptor?.voices.some((entry) => entry.id === voice))
+      voice &&
+      (role ||
+        descriptor?.allows_custom_voices ||
+        descriptor?.voices.some((entry) => entry.id === voice))
         ? voice
         : (descriptor?.default_voice ?? null),
     instructions,

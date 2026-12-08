@@ -102,11 +102,15 @@ export interface VoiceProviderCapability {
   streaming: boolean;
   models: string[];
   default_model: string | null;
+  allows_custom_models?: boolean;
   voices: VoiceVoiceOption[];
   default_voice: string | null;
+  allows_custom_voices?: boolean;
   supports_language: boolean;
   supports_keyterms: boolean;
   supports_speed: boolean;
+  min_speed?: number;
+  max_speed?: number;
   transport?: string;
   turn_modes?: string[];
   supports_barge_in?: boolean;
@@ -727,11 +731,21 @@ function parseVoiceProvider(raw: unknown): VoiceProviderCapability | null {
       ? item.models.filter((m): m is string => typeof m === "string")
       : [],
     default_model: typeof item.default_model === "string" ? item.default_model : null,
+    allows_custom_models: item.allows_custom_models === true,
     voices,
     default_voice: typeof item.default_voice === "string" ? item.default_voice : null,
+    allows_custom_voices: item.allows_custom_voices === true,
     supports_language: item.supports_language === true,
     supports_keyterms: item.supports_keyterms === true,
     supports_speed: item.supports_speed === true,
+    min_speed:
+      typeof item.min_speed === "number" && Number.isFinite(item.min_speed)
+        ? item.min_speed
+        : undefined,
+    max_speed:
+      typeof item.max_speed === "number" && Number.isFinite(item.max_speed)
+        ? item.max_speed
+        : undefined,
     transport: typeof item.transport === "string" ? item.transport : undefined,
     turn_modes: Array.isArray(item.turn_modes)
       ? item.turn_modes.filter((m): m is string => typeof m === "string")

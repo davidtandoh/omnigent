@@ -23,9 +23,14 @@ import certifi
 
 from omnigent.errors import OmnigentError
 from omnigent.models.model_fallbacks import (
+    ELEVENLABS_VOICE_CATALOG,
+    ELEVENLABS_VOICE_SYNTHESIS,
+    ELEVENLABS_VOICE_TRANSCRIPTION,
+    OPENAI_VOICE_CATALOG,
     OPENAI_VOICE_LIVE,
     OPENAI_VOICE_SYNTHESIS,
     OPENAI_VOICE_TRANSCRIPTION,
+    OPENAI_VOICE_TRANSCRIPTION_MANUAL_ONLY,
 )
 from omnigent.process_logging import redact_log_text
 from omnigent.server.dictation import (
@@ -80,40 +85,15 @@ DEFAULT_OPENAI_BASE_URL = "https://api.openai.com"
 DEFAULT_ELEVENLABS_BASE_URL = "https://api.elevenlabs.io"
 
 DEFAULT_OPENAI_STT_MODELS = OPENAI_VOICE_TRANSCRIPTION.model_ids
-OPENAI_LIVE_TRANSCRIPTION_MODEL = "gpt-live-transcribe"
+OPENAI_MANUAL_ONLY_STT_MODELS = frozenset(OPENAI_VOICE_TRANSCRIPTION_MANUAL_ONLY.model_ids)
+OPENAI_LIVE_TRANSCRIPTION_MODEL = OPENAI_VOICE_TRANSCRIPTION_MANUAL_ONLY.model_ids[0]
 DEFAULT_OPENAI_TTS_MODELS = OPENAI_VOICE_SYNTHESIS.model_ids
 DEFAULT_OPENAI_LIVE_MODELS = OPENAI_VOICE_LIVE.model_ids
-DEFAULT_OPENAI_VOICES: tuple[tuple[str, str], ...] = (
-    ("coral", "Coral"),
-    ("alloy", "Alloy"),
-    ("ash", "Ash"),
-    ("ballad", "Ballad"),
-    ("echo", "Echo"),
-    ("sage", "Sage"),
-    ("shimmer", "Shimmer"),
-    ("verse", "Verse"),
-    ("marin", "Marin"),
-    ("cedar", "Cedar"),
-)
+DEFAULT_OPENAI_VOICES = OPENAI_VOICE_CATALOG.voices
 
-DEFAULT_ELEVENLABS_STT_MODELS: tuple[str, ...] = (
-    "scribe_v3_live",
-    "scribe_v2_realtime",
-)
-DEFAULT_ELEVENLABS_TTS_MODELS: tuple[str, ...] = (
-    "eleven_flash_v2_5",
-    "eleven_v4_turbo",
-    "eleven_turbo_v2_5",
-    "eleven_multilingual_v2",
-)
-# Curated ElevenLabs built-in voice IDs paired with human labels.
-DEFAULT_ELEVENLABS_VOICES: tuple[tuple[str, str], ...] = (
-    ("EXAVITQu4vr4xnSDxMaL", "Sarah"),
-    ("JBFqnCBsd6RMkjVDRZzb", "George"),
-    ("N2lVS1w4EtoT3dr4eOWO", "Callum"),
-    ("pNInz6obpgDQGcFmaJgB", "Adam"),
-    ("Xb7hH8MSUJpSbSDYk0k2", "Alice"),
-)
+DEFAULT_ELEVENLABS_STT_MODELS = ELEVENLABS_VOICE_TRANSCRIPTION.model_ids
+DEFAULT_ELEVENLABS_TTS_MODELS = ELEVENLABS_VOICE_SYNTHESIS.model_ids
+DEFAULT_ELEVENLABS_VOICES = ELEVENLABS_VOICE_CATALOG.voices
 
 DEFAULT_VOICE_PROFILE = "local"
 
@@ -278,7 +258,13 @@ class VoiceOption:
 
 @dataclass(frozen=True)
 class CloudProviderConfig:
-    """Server-side configuration for one cloud voice provider."""
+    """Server-side configuration for one cloud voice provider.
+
+    ``*_models`` and ``voices`` act as suggested UI presets unless the server admin
+    explicitly pins them in server config (``*_pinned=True``). Unpinned providers
+    validate identifier syntax and pass novel upstream model/voice IDs through so
+    new upstream releases work without a code change.
+    """
 
     provider_id: str
     enabled: bool
@@ -293,8 +279,34 @@ class CloudProviderConfig:
     default_voice: str
     live_models: tuple[str, ...] = ()
     default_live_model: str | None = None
+    stt_models_pinned: bool = False
+    tts_models_pinned: bool = False
+    live_models_pinned: bool = False
+    voices_pinned: bool = False
     enable_logging: bool | None = None
     timeout_s: float = 15.0
+
+    def allows_stt_model(self, model: str) -> bool:
+        if not is_valid_model_id(model):
+            return False
+        return not self.stt_models_pinned or model in self.stt_models
+
+    def allows_tts_model(self, model: str) -> bool:
+        if not is_valid_model_id(model):
+            return False
+        return not self.tts_models_pinned or model in self.tts_models
+
+    def allows_live_model(self, model: str) -> bool:
+        if not is_valid_model_id(model):
+            return False
+        return not self.live_models_pinned or model in self.live_models
+
+    def allows_voice(self, voice: str) -> bool:
+        if not is_valid_voice_id(voice):
+            return False
+        if not self.voices_pinned:
+            return True
+        return voice in {v.id for v in self.voices}
 
     @property
     def secret_name(self) -> str | None:
@@ -421,15 +433,42 @@ def _coerce_voices(raw: Any, fallback: tuple[tuple[str, str], ...]) -> tuple[Voi
     return tuple(VoiceOption(id=vid, label=label) for vid, label in fallback)
 
 
-def effective_tts_speed(provider: str, speed: float) -> float:
+def is_valid_model_id(model: str) -> bool:
+    """Validate upstream model identifier syntax without pinning a closed catalog."""
+    cleaned = model.strip()
+    return bool(cleaned and ".." not in cleaned and _SAFE_ID_RE.match(cleaned))
+
+
+def is_valid_voice_id(voice: str) -> bool:
+    """Validate upstream voice identifier syntax (safe for URL path & JSON payloads)."""
+    cleaned = voice.strip()
+    return bool(cleaned and _SAFE_VOICE_ID_RE.match(cleaned))
+
+
+def openai_wire_voice(voice: str) -> str | dict[str, str]:
+    """Serialize an OpenAI Realtime voice without branching on a hardcoded built-in list.
+
+    OpenAI custom voice IDs use the ``voice_`` prefix and require ``{"id": ...}``;
+    built-in voices (including future names added upstream) pass as plain strings.
+    """
+    return {"id": voice} if voice.startswith("voice_") else voice
+
+
+def tts_speed_bounds(provider: str) -> tuple[float, float]:
+    """Return ``(min_speed, max_speed)`` for a synthesis provider."""
     minimum = 0.7 if provider == PROVIDER_ELEVENLABS else MIN_TTS_SPEED
     maximum = {PROVIDER_ELEVENLABS: 1.2, PROVIDER_OPENAI: 1.5}.get(provider, MAX_TTS_SPEED)
+    return minimum, maximum
+
+
+def effective_tts_speed(provider: str, speed: float) -> float:
+    minimum, maximum = tts_speed_bounds(provider)
     return round(max(minimum, min(maximum, speed)), 2)
 
 
 def resolve_turn_detection(provider: str, model: str, requested: str | None) -> str:
     if provider == PROVIDER_ELEVENLABS or (
-        provider == PROVIDER_OPENAI and model == OPENAI_LIVE_TRANSCRIPTION_MODEL
+        provider == PROVIDER_OPENAI and model in OPENAI_MANUAL_ONLY_STT_MODELS
     ):
         if requested is not None and requested != "manual":
             raise ValueError(
@@ -519,7 +558,9 @@ def _parse_cloud_provider(
         if isinstance(api_key_ref_raw, str) and api_key_ref_raw.strip()
         else None
     )
-    stt_models = _coerce_str_tuple(cfg.get("stt_models"), default_stt_models)
+    stt_models_explicit = _coerce_str_tuple(cfg.get("stt_models"), ())
+    stt_models_pinned = bool(stt_models_explicit)
+    stt_models = stt_models_explicit or default_stt_models
     default_stt_model = (
         os.environ.get(stt_model_env, "").strip()
         or (
@@ -532,7 +573,9 @@ def _parse_cloud_provider(
     if default_stt_model not in stt_models:
         stt_models = (default_stt_model, *stt_models)
 
-    tts_models = _coerce_str_tuple(cfg.get("tts_models"), default_tts_models)
+    tts_models_explicit = _coerce_str_tuple(cfg.get("tts_models"), ())
+    tts_models_pinned = bool(tts_models_explicit)
+    tts_models = tts_models_explicit or default_tts_models
     default_tts_model = (
         os.environ.get(tts_model_env, "").strip()
         or (
@@ -545,7 +588,9 @@ def _parse_cloud_provider(
     if default_tts_model not in tts_models:
         tts_models = (default_tts_model, *tts_models)
 
-    voices = _coerce_voices(cfg.get("voices"), default_voices)
+    voices_explicit = _coerce_voices(cfg.get("voices"), ())
+    voices_pinned = bool(voices_explicit)
+    voices = voices_explicit or _coerce_voices(None, default_voices)
     default_voice = (
         os.environ.get(tts_voice_env, "").strip()
         or (
@@ -558,7 +603,9 @@ def _parse_cloud_provider(
     if default_voice not in {v.id for v in voices} and _SAFE_VOICE_ID_RE.match(default_voice):
         voices = (VoiceOption(id=default_voice, label=default_voice), *voices)
 
-    live_models = _coerce_str_tuple(cfg.get("live_models"), default_live_models)
+    live_models_explicit = _coerce_str_tuple(cfg.get("live_models"), ())
+    live_models_pinned = bool(live_models_explicit)
+    live_models = live_models_explicit or default_live_models
     default_live_model: str | None = None
     if live_models or live_model_env:
         env_live = os.environ.get(live_model_env, "").strip() if live_model_env else ""
@@ -595,6 +642,10 @@ def _parse_cloud_provider(
         default_voice=default_voice,
         live_models=live_models,
         default_live_model=default_live_model,
+        stt_models_pinned=stt_models_pinned,
+        tts_models_pinned=tts_models_pinned,
+        live_models_pinned=live_models_pinned,
+        voices_pinned=voices_pinned,
         timeout_s=min(timeout_s, 60.0),
         enable_logging=logging_policy if provider_id == PROVIDER_ELEVENLABS else None,
     )
@@ -797,8 +848,10 @@ def voice_capabilities(
             "streaming": True,
             "models": list(cfg.openai.stt_models) if cfg.openai else [],
             "default_model": cfg.openai.default_stt_model if cfg.openai else None,
+            "allows_custom_models": bool(cfg.openai and not cfg.openai.stt_models_pinned),
             "voices": [],
             "default_voice": None,
+            "allows_custom_voices": False,
             "supports_language": True,
             "supports_keyterms": True,
             "supports_speed": False,
@@ -817,8 +870,10 @@ def voice_capabilities(
             "streaming": True,
             "models": list(cfg.elevenlabs.stt_models) if cfg.elevenlabs else [],
             "default_model": cfg.elevenlabs.default_stt_model if cfg.elevenlabs else None,
+            "allows_custom_models": bool(cfg.elevenlabs and not cfg.elevenlabs.stt_models_pinned),
             "voices": [],
             "default_voice": None,
+            "allows_custom_voices": False,
             "supports_language": True,
             "supports_keyterms": True,
             "supports_speed": False,
@@ -872,6 +927,9 @@ def voice_capabilities(
             }
         )
 
+    browser_min_speed, browser_max_speed = tts_speed_bounds(PROVIDER_BROWSER)
+    openai_min_speed, openai_max_speed = tts_speed_bounds(PROVIDER_OPENAI)
+    elevenlabs_min_speed, elevenlabs_max_speed = tts_speed_bounds(PROVIDER_ELEVENLABS)
     synthesis_providers: list[dict[str, Any]] = [
         {
             "id": PROVIDER_BROWSER,
@@ -884,11 +942,15 @@ def voice_capabilities(
             "streaming": False,
             "models": [],
             "default_model": None,
+            "allows_custom_models": False,
             "voices": [],
             "default_voice": None,
+            "allows_custom_voices": False,
             "supports_language": True,
             "supports_keyterms": False,
             "supports_speed": True,
+            "min_speed": browser_min_speed,
+            "max_speed": browser_max_speed,
         },
         {
             "id": PROVIDER_OPENAI,
@@ -901,11 +963,15 @@ def voice_capabilities(
             "streaming": True,
             "models": list(cfg.openai.tts_models) if cfg.openai else [],
             "default_model": cfg.openai.default_tts_model if cfg.openai else None,
+            "allows_custom_models": bool(cfg.openai and not cfg.openai.tts_models_pinned),
             "voices": [v.to_dict() for v in cfg.openai.voices] if cfg.openai else [],
             "default_voice": cfg.openai.default_voice if cfg.openai else None,
+            "allows_custom_voices": bool(cfg.openai and not cfg.openai.voices_pinned),
             "supports_language": False,
             "supports_keyterms": False,
             "supports_speed": True,
+            "min_speed": openai_min_speed,
+            "max_speed": openai_max_speed,
             "credential_source": openai_cred_source,
             "has_stored_credential": openai_stored,
             "can_manage_credentials": can_manage_credentials,
@@ -921,11 +987,15 @@ def voice_capabilities(
             "streaming": True,
             "models": list(cfg.elevenlabs.tts_models) if cfg.elevenlabs else [],
             "default_model": cfg.elevenlabs.default_tts_model if cfg.elevenlabs else None,
+            "allows_custom_models": bool(cfg.elevenlabs and not cfg.elevenlabs.tts_models_pinned),
             "voices": [v.to_dict() for v in cfg.elevenlabs.voices] if cfg.elevenlabs else [],
             "default_voice": cfg.elevenlabs.default_voice if cfg.elevenlabs else None,
+            "allows_custom_voices": bool(cfg.elevenlabs and not cfg.elevenlabs.voices_pinned),
             "supports_language": False,
             "supports_keyterms": False,
             "supports_speed": True,
+            "min_speed": elevenlabs_min_speed,
+            "max_speed": elevenlabs_max_speed,
             "credential_source": elevenlabs_cred_source,
             "has_stored_credential": elevenlabs_stored,
             "can_manage_credentials": can_manage_credentials,
@@ -944,8 +1014,10 @@ def voice_capabilities(
             "streaming": True,
             "models": [],
             "default_model": None,
+            "allows_custom_models": False,
             "voices": [],
             "default_voice": None,
+            "allows_custom_voices": False,
             "supports_language": True,
             "supports_keyterms": True,
             "supports_speed": True,
@@ -965,8 +1037,10 @@ def voice_capabilities(
             "streaming": True,
             "models": list(cfg.openai.live_models) if cfg.openai else [],
             "default_model": cfg.openai.default_live_model if cfg.openai else None,
+            "allows_custom_models": bool(cfg.openai and not cfg.openai.live_models_pinned),
             "voices": [v.to_dict() for v in cfg.openai.voices] if cfg.openai else [],
             "default_voice": cfg.openai.default_voice if cfg.openai else None,
+            "allows_custom_voices": bool(cfg.openai and not cfg.openai.voices_pinned),
             "supports_language": False,
             "supports_keyterms": False,
             "supports_speed": False,
@@ -996,6 +1070,9 @@ def voice_capabilities(
                 is_cloud = bool(
                     cfg.cloud_provider(provider["id"]) or provider["id"] == PROVIDER_OPENAI_LIVE
                 )
+                if is_cloud:
+                    provider["allows_custom_models"] = False
+                    provider["allows_custom_voices"] = False
                 if is_cloud and provider["available"] and provider["id"] not in allowed:
                     provider.update(available=False, unavailable_reason=REASON_CLOUD_DISABLED)
     return {

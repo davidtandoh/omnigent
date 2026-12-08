@@ -446,4 +446,68 @@ describe("SettingsVoiceSection", () => {
       });
     });
   });
+
+  it("displays and saves a custom live model ID when provider allows custom models", async () => {
+    const savedPatches: Record<string, unknown>[] = [];
+    const capsWithCustomLive = {
+      ...mocks.serverInfo.voice,
+      custom_cloud_allowed: true,
+      conversation_providers: [
+        {
+          id: "openai-live",
+          label: "OpenAI Realtime (WebRTC + Sideband)",
+          roles: ["conversation"],
+          available: true,
+          unavailable_reason: null,
+          external_data: true,
+          data_destination: "OpenAI Realtime WebRTC + server sideband",
+          streaming: true,
+          models: ["gpt-realtime"],
+          default_model: "gpt-realtime",
+          allows_custom_models: true,
+          voices: [{ id: "coral", label: "Coral" }],
+          default_voice: "coral",
+          allows_custom_voices: true,
+          supports_language: false,
+          supports_keyterms: false,
+          supports_speed: false,
+        },
+      ],
+    };
+
+    mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/v1/voice/capabilities") {
+        return { ok: true, json: async () => capsWithCustomLive };
+      }
+      if (path === "/v1/settings/voice" && init?.method === "PUT") {
+        const patch = JSON.parse(String(init.body)) as Record<string, unknown>;
+        savedPatches.push(patch);
+        return { ok: true, json: async () => ({ ...DEFAULT_VOICE_PREFERENCES, ...patch }) };
+      }
+      if (path === "/v1/settings/voice") {
+        return {
+          ok: true,
+          json: async () => ({
+            ...DEFAULT_VOICE_PREFERENCES,
+            conversation_model: "gpt-realtime-2099",
+          }),
+        };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/settings/voice"]}>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+
+    const customInput = await screen.findByTestId("voice-conversation-model-custom-input");
+    fireEvent.change(customInput, { target: { value: "gpt-realtime-next" } });
+    fireEvent.blur(customInput);
+
+    await waitFor(() => {
+      expect(savedPatches).toContainEqual({ conversation_model: "gpt-realtime-next" });
+    });
+  });
 });

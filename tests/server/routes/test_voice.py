@@ -985,3 +985,102 @@ def test_voice_settings_round_trip_conversation_instructions(
         cleared = tc.put("/v1/settings/voice", json={"conversation_instructions": "   "})
         assert cleared.status_code == 200
         assert cleared.json()["conversation_instructions"] is None
+
+
+async def test_tts_adapter_resilience_future_ids_pinning_and_tolerant_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TTS adapters pass novel upstream IDs through unless admin-pinned, and parse tolerantly."""
+    from omnigent.server.voice import voice_capabilities
+    from tests.server.test_voice_stt import _ScriptedFakeWs
+
+    monkeypatch.setenv(OPENAI_API_KEY_ENV, "test-tts-key")
+    monkeypatch.setenv(ELEVENLABS_API_KEY_ENV, "test-el-key")
+
+    unpinned_cfg = load_voice_config()
+    assert unpinned_cfg.openai is not None and unpinned_cfg.elevenlabs is not None
+
+    # OpenAI TTS: novel built-in voice ("juniper") serializes as a string, NOT {"id": ...}.
+    socket = _ScriptedFakeWs()
+    socket.push({"type": "session.created", "future_field": True})
+    socket.push({"type": "future.upstream.notice"})
+    socket.push({"type": "session.updated"})
+    socket.push({"type": "response.output_audio.delta", "delta": "AQACAA=="})
+    socket.push({"type": "response.done", "response": {"status": "completed", "extra": 1}})
+
+    seen_urls: list[str] = []
+
+    async def connect(url: str, headers: dict[str, str], timeout: float) -> _ScriptedFakeWs:
+        seen_urls.append(url)
+        return socket
+
+    stream = await OpenAITTSEngine(unpinned_cfg.openai, ws_connector=connect).synthesize(
+        SynthesisRequest(text="Hello.", model="gpt-realtime-2099", voice="juniper")
+    )
+    assert "model=gpt-realtime-2099" in seen_urls[0]
+    assert socket.sent[0]["session"]["audio"]["output"]["voice"] == "juniper"
+    _ = b"".join([chunk async for chunk in stream.chunks])
+
+    # Malformed response.done (missing response object) raises VoiceProviderError, not KeyError.
+    bad_socket = _ScriptedFakeWs()
+    bad_socket.push({"type": "session.updated"})
+    bad_socket.push({"type": "response.done"})
+
+    async def connect_bad(*args: Any) -> _ScriptedFakeWs:
+        return bad_socket
+
+    with pytest.raises(VoiceProviderError) as malformed:
+        await OpenAITTSEngine(unpinned_cfg.openai, ws_connector=connect_bad).synthesize(
+            SynthesisRequest(text="Hello.")
+        )
+    assert malformed.value.code == "provider_error"
+
+    # ElevenLabs TTS: novel model + voice ID pass through unpinned.
+    seen_el: list[tuple[str, dict[str, Any]]] = []
+
+    def el_handler(req: httpx.Request) -> httpx.Response:
+        seen_el.append((str(req.url), json.loads(req.content)))
+        return httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=b"ID3")
+
+    el_engine = ElevenLabsTTSEngine(
+        unpinned_cfg.elevenlabs,
+        http_client_factory=lambda timeout, verify: httpx.AsyncClient(
+            transport=httpx.MockTransport(el_handler), timeout=timeout
+        ),
+    )
+    el_stream = await el_engine.synthesize(
+        SynthesisRequest(text="Hello.", model="eleven_future_v9", voice="futureVoiceId99")
+    )
+    _ = b"".join([chunk async for chunk in el_stream.chunks])
+    assert "/v1/text-to-speech/futureVoiceId99/stream" in seen_el[0][0]
+    assert seen_el[0][1]["model_id"] == "eleven_future_v9"
+
+    # Explicit admin pinning rejects non-pinned models/voices and sets allows_custom_* = False.
+    pinned_config = {
+        "voice": {
+            "allow_cloud": True,
+            "providers": {
+                "openai": {"tts_models": ["gpt-realtime-2.1-mini"], "voices": ["coral"]},
+            },
+        }
+    }
+    caps = voice_capabilities(pinned_config, single_user=True)
+    openai_tts_cap = next(p for p in caps["synthesis_providers"] if p["id"] == "openai")
+    assert openai_tts_cap["allows_custom_models"] is False
+    assert openai_tts_cap["allows_custom_voices"] is False
+    assert openai_tts_cap["min_speed"] == 0.5
+    assert openai_tts_cap["max_speed"] == 1.5
+
+    el_tts_cap = next(p for p in caps["synthesis_providers"] if p["id"] == "elevenlabs")
+    assert el_tts_cap["allows_custom_models"] is True
+    assert el_tts_cap["allows_custom_voices"] is True
+    assert el_tts_cap["min_speed"] == 0.7
+    assert el_tts_cap["max_speed"] == 1.2
+
+    pinned_cfg = load_voice_config(pinned_config)
+    assert pinned_cfg.openai is not None
+    with pytest.raises(VoiceProviderError) as pinned_err:
+        await OpenAITTSEngine(pinned_cfg.openai, ws_connector=connect).synthesize(
+            SynthesisRequest(text="Hello.", model="gpt-realtime-2099", voice="coral")
+        )
+    assert pinned_err.value.code == "model_unavailable"
