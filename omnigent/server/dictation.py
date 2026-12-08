@@ -85,13 +85,9 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 
 from omnigent.debug_logging import debug_event
-
-if TYPE_CHECKING:
-    from omnigent.server.voice import CloudProviderConfig, VoiceServerConfig
-    from omnigent.server.voice_stt import AsyncDictationEngine
 
 _logger = logging.getLogger(__name__)
 
@@ -206,13 +202,8 @@ class _EngineEntry:
     instance: DictationEngine | None = None
 
 
-@dataclass(frozen=True)
-class _CloudEngineEntry:
-    factory: Callable[[CloudProviderConfig], AsyncDictationEngine]
-
-
 # custom-lint: disable-next=workspace-scoped-cache -- static engine-name registry
-_ENGINE_REGISTRY: dict[str, _EngineEntry | _CloudEngineEntry] = {}
+_ENGINE_REGISTRY: dict[str, _EngineEntry] = {}
 
 
 def register_engine(
@@ -327,8 +318,6 @@ def get_engine_availability_by_name(name: str) -> tuple[bool, str | None]:
     entry = _ENGINE_REGISTRY.get(name)
     if entry is None:
         return False, REASON_UNKNOWN_ENGINE
-    if isinstance(entry, _CloudEngineEntry):
-        return False, "explicit_cloud_selection_required"
     return entry.available()
 
 
@@ -344,19 +333,6 @@ def engine_availability() -> tuple[bool, str | None]:
     return get_engine_availability_by_name(_selected_engine_name())
 
 
-def get_cloud_engine(name: str, config: VoiceServerConfig) -> AsyncDictationEngine:
-    from omnigent.server.voice_stt import VoiceProviderError
-
-    entry = _ENGINE_REGISTRY.get(name)
-    provider = config.cloud_provider(name)
-    if not isinstance(entry, _CloudEngineEntry) or provider is None:
-        raise VoiceProviderError("unsupported_provider", "Unknown cloud dictation provider.")
-    reason = provider.disabled_reason(voice_enabled=config.enabled, allow_cloud=config.allow_cloud)
-    if reason:
-        raise VoiceProviderError(reason, f"Cloud transcription unavailable: {reason}")
-    return entry.factory(provider)
-
-
 _engine_lock = threading.Lock()
 
 
@@ -365,8 +341,8 @@ def get_engine(name: str | None = None) -> DictationEngine:
     name = name or _selected_engine_name()
     with _engine_lock:
         entry = _ENGINE_REGISTRY.get(name)
-        if not isinstance(entry, _EngineEntry):
-            raise RuntimeError(f"Not a configured local dictation engine: {name!r}")
+        if entry is None:
+            raise RuntimeError(f"unknown dictation engine: {name!r}")
         if entry.instance is None:
             available, reason = entry.available()
             if not available:
@@ -806,18 +782,6 @@ class _FakeStream:
         self.closed = True
 
 
-def _build_openai_engine(config: CloudProviderConfig) -> AsyncDictationEngine:
-    from omnigent.server.voice_stt import OpenAIRealtimeSTTEngine
-
-    return OpenAIRealtimeSTTEngine(config)
-
-
-def _build_elevenlabs_engine(config: CloudProviderConfig) -> AsyncDictationEngine:
-    from omnigent.server.voice_stt import ElevenLabsScribeSTTEngine
-
-    return ElevenLabsScribeSTTEngine(config)
-
-
 # Built-in engines register themselves at import. The sherpa factory is
 # lazy (weights load on first use or preload), so importing this module
 # costs no model RAM.
@@ -828,5 +792,3 @@ register_engine(
 )
 register_engine(ENGINE_REMOTE, _build_remote_engine, available=_remote_available)
 register_engine(ENGINE_FAKE, FakeDictationEngine)
-_ENGINE_REGISTRY["openai"] = _CloudEngineEntry(_build_openai_engine)
-_ENGINE_REGISTRY["elevenlabs"] = _CloudEngineEntry(_build_elevenlabs_engine)

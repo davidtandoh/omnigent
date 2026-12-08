@@ -60,6 +60,13 @@ OPENAI_VOICE_LIVE = StaticModelFallback(
     discovery_gap="the model listing does not identify WebRTC realtime conversation sessions",
 )
 
+OPENAI_VOICE_LIVE_TRANSCRIPTION = StaticModelFallback(
+    model_ids=("gpt-4o-mini-transcribe", "gpt-4o-transcribe"),
+    owner="Omnigent voice conversation",
+    provenance="OpenAI Realtime input transcription models compatible with server_vad",
+    discovery_gap="the model listing does not advertise server_vad transcription compatibility",
+)
+
 OPENAI_VOICE_CATALOG = StaticVoiceCatalogFallback(
     voices=(
         ("coral", "Coral"),

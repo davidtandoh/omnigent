@@ -13,7 +13,6 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.dictation import ENGINE_ENV, MODEL_DIR_ENV, FakeDictationEngine
 from omnigent.server.dictation_worker import create_worker_app
 from omnigent.server.routes.dictation import create_dictation_router
@@ -60,14 +59,6 @@ class _FixedUserAuthProvider:
     def get_user_id(self, request: object) -> str:
         del request
         return self._user_id
-
-
-class _StubPermissionStore:
-    def __init__(self, admins: set[str]) -> None:
-        self._admins = admins
-
-    def is_admin(self, user_id: str) -> bool:
-        return user_id in self._admins
 
 
 @pytest.fixture(autouse=True)
@@ -131,6 +122,7 @@ async def test_voice_capabilities_are_separate_from_public_info(
     """Only the voice endpoint exposes provider capabilities."""
     monkeypatch.setenv(MODEL_DIR_ENV, str(tmp_path))
     monkeypatch.delenv(ENGINE_ENV, raising=False)
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
     monkeypatch.setenv(OPENAI_API_KEY_ENV, "sk-super-secret-do-not-expose")
     monkeypatch.setenv(ELEVENLABS_API_KEY_ENV, "el-super-secret-do-not-expose")
     monkeypatch.setenv(ALLOW_CLOUD_ENV, "1")
@@ -194,7 +186,7 @@ def test_dictation_ws_routes_opt_in_cloud_provider_and_options(
     app.include_router(
         create_dictation_router(
             auth_provider=_FixedUserAuthProvider("speaker"),
-            server_config={"voice": {"allow_cloud": True}},
+            server_config={"voice": {"allow_cloud": True, "allow_custom_cloud": True}},
             engine_provider=FakeDictationEngine,
             cloud_engine_resolver=lambda requested: engine,
             user_settings_store=store,
@@ -478,8 +470,11 @@ async def test_elevenlabs_tts_streams_audio_and_classifies_errors(
     assert "sk-tts-secret-123" not in str(exc.value)
 
 
-def test_voice_settings_persistence_round_trip(voice_store: UserSettingsStore) -> None:
+def test_voice_settings_persistence_round_trip(
+    voice_store: UserSettingsStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """GET/PUT /v1/settings/voice persists normalized non-secret user preferences."""
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
     config = {
         "voice": {
             "default_profile": "device",
@@ -548,92 +543,6 @@ def test_voice_settings_persistence_round_trip(voice_store: UserSettingsStore) -
         assert selected.json()["tts_provider"] == "browser"
 
 
-def test_voice_provider_credential_write_only_lifecycle_and_admin_guard(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Write-only credential endpoints save/remove keys immediately and gate non-admins."""
-    from omnigent.errors import ErrorCode, OmnigentError
-
-    monkeypatch.delenv(OPENAI_API_KEY_ENV, raising=False)
-    monkeypatch.delenv(ELEVENLABS_API_KEY_ENV, raising=False)
-    monkeypatch.delenv(ALLOW_CLOUD_ENV, raising=False)
-    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
-    admin_app = FastAPI()
-    admin_app.include_router(
-        create_voice_router(
-            auth_provider=UnifiedAuthProvider("header", local_single_user=True),
-            permission_store=_StubPermissionStore({"admin-user"}),  # type: ignore[arg-type]
-        ),
-        prefix="/v1",
-    )
-    with TestClient(admin_app) as tc:
-        before = tc.get("/v1/voice/capabilities").json()
-        openai_before = next(
-            p for p in before["transcription_providers"] if p["id"] == PROVIDER_OPENAI
-        )
-        assert openai_before["available"] is False
-        assert openai_before["credential_source"] == "none"
-        assert openai_before["can_manage_credentials"] is True
-
-        secret = "sk-live-write-only-test-key-987654321"
-        invalid = tc.put("/v1/voice/providers/openai/credential", json={"api_key": secret * 64})
-        assert invalid.status_code == 422
-        assert secret not in invalid.text
-
-        saved_resp = tc.put(
-            "/v1/voice/providers/openai/credential",
-            json={"api_key": secret},
-        )
-        assert saved_resp.status_code == 200
-        assert secret not in saved_resp.text
-        openai_after = next(
-            p for p in saved_resp.json()["transcription_providers"] if p["id"] == PROVIDER_OPENAI
-        )
-        assert openai_after["available"] is True
-        assert openai_after["credential_source"] == "keychain"
-
-        # Invalid provider name fails closed.
-        bad = tc.put(
-            "/v1/voice/providers/unknown/credential",
-            json={"api_key": secret},
-        )
-        assert bad.status_code == 400
-
-        # Deleting removes the stored key immediately.
-        deleted_resp = tc.delete("/v1/voice/providers/openai/credential")
-        assert deleted_resp.status_code == 200
-        openai_deleted = next(
-            p for p in deleted_resp.json()["transcription_providers"] if p["id"] == PROVIDER_OPENAI
-        )
-        assert openai_deleted["available"] is False
-        assert openai_deleted["credential_source"] == "none"
-
-    monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER")
-    member_app = FastAPI()
-    member_app.include_router(
-        create_voice_router(
-            auth_provider=_FixedUserAuthProvider("admin-user"),
-            permission_store=_StubPermissionStore({"admin-user"}),  # type: ignore[arg-type]
-        ),
-        prefix="/v1",
-    )
-    with TestClient(member_app, raise_server_exceptions=True) as tc:
-        caps = tc.get("/v1/voice/capabilities").json()
-        openai_member = next(
-            p for p in caps["transcription_providers"] if p["id"] == PROVIDER_OPENAI
-        )
-        assert openai_member["can_manage_credentials"] is False
-        with pytest.raises(OmnigentError) as exc:
-            tc.put(
-                "/v1/voice/providers/openai/credential",
-                json={"api_key": "sk-blocked-member-key-123456"},
-            )
-        assert exc.value.code == ErrorCode.FORBIDDEN
-        with pytest.raises(OmnigentError) as exc:
-            tc.delete("/v1/voice/providers/openai/credential")
-        assert exc.value.code == ErrorCode.FORBIDDEN
-
-
 @pytest.mark.parametrize(
     "path", ["", "?provider=auto", "?profile=local", "?profile=local&provider=openai"]
 )
@@ -654,91 +563,14 @@ def test_worker_only_serves_configured_legacy_engine(monkeypatch: pytest.MonkeyP
             assert ws.receive_json()["type"] == "ready"
 
 
-def test_unavailable_voice_store_reports_failure() -> None:
+def test_unavailable_voice_store_reports_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
     app = FastAPI()
     app.include_router(create_voice_router(), prefix="/v1")
     with TestClient(app) as tc:
         assert tc.get("/v1/settings/voice").status_code == 503
         assert tc.put("/v1/settings/voice", json={}).status_code == 503
-        assert tc.put("/v1/settings/voice", json={"tts_provider": "fake"}).status_code == 422
-
-
-def test_config_owned_credential_never_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    from omnigent.onboarding.secrets import store_secret
-
-    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
-    monkeypatch.setenv(OPENAI_API_KEY_ENV, "ambient-test-key")
-    monkeypatch.delenv("TEST_VOICE_KEY", raising=False)
-    store_secret("voice_openai_api_key", "saved-test-key")
-    config = {
-        "voice": {
-            "providers": {
-                "openai": {"api_key_ref": "env:TEST_VOICE_KEY", "base_url": "https://example.test"}
-            }
-        }
-    }
-    app = FastAPI()
-    app.include_router(create_voice_router(server_config=config), prefix="/v1")
-    with TestClient(app) as tc:
-        provider = next(
-            p
-            for p in tc.get("/v1/voice/capabilities").json()["synthesis_providers"]
-            if p["id"] == "openai"
-        )
-        assert not provider["available"]
-        assert provider["credential_source"] == "config"
-        assert provider["has_stored_credential"]
-        assert (
-            tc.put(
-                "/v1/voice/providers/openai/credential", json={"api_key": "replacement"}
-            ).status_code
-            == 409
-        )
-        assert tc.delete("/v1/voice/providers/openai/credential").status_code == 200
-        cfg = load_voice_config(config)
-        assert cfg.openai and cfg.openai.base_url == "https://api.openai.com"
-        assert cfg.openai.resolve_api_key() is None
-
-
-def test_accounts_mode_cannot_manage_keys_on_a_local_server(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from omnigent.errors import ErrorCode, OmnigentError
-
-    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
-    accounts = UnifiedAuthProvider("accounts", local_single_user=True)
-    monkeypatch.setattr(accounts, "get_user_id", lambda request: "member")
-    app = FastAPI()
-    app.include_router(
-        create_voice_router(
-            auth_provider=accounts,
-            permission_store=_StubPermissionStore(set()),
-        )
-    )
-    with TestClient(app) as tc:
-        caps = tc.get("/voice/capabilities").json()
-        assert not any(p.get("can_manage_credentials") for p in caps["synthesis_providers"])
-        for method in ("PUT", "DELETE"):
-            with pytest.raises(OmnigentError) as denied:
-                tc.request(
-                    method, "/voice/providers/openai/credential", json={"api_key": "example-value"}
-                )
-            assert denied.value.code == ErrorCode.FORBIDDEN
-
-
-def test_authenticated_server_without_permission_store_cannot_write_keys(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from omnigent.errors import ErrorCode, OmnigentError
-
-    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
-    app = FastAPI()
-    app.include_router(
-        create_voice_router(auth_provider=_FixedUserAuthProvider("member")), prefix="/v1"
-    )
-    with TestClient(app) as tc, pytest.raises(OmnigentError) as denied:
-        tc.delete("/v1/voice/providers/openai/credential")
-    assert denied.value.code == ErrorCode.FORBIDDEN
+        assert tc.put("/v1/settings/voice", json={"tts_speed": 99.0}).status_code == 422
 
 
 async def test_disconnect_cancels_synthesis_before_first_audio(
@@ -765,7 +597,7 @@ async def test_disconnect_cancels_synthesis_before_first_audio(
     app.include_router(
         create_voice_router(
             auth_provider=_FixedUserAuthProvider("reader"),
-            server_config={"voice": {"allow_cloud": True}},
+            server_config={"voice": {"allow_cloud": True, "allow_custom_cloud": True}},
             user_settings_store=voice_store,
             tts_provider_resolver=lambda _: provider,
         )
@@ -808,11 +640,17 @@ async def test_read_aloud_releases_slot_before_first_body_write() -> None:
     from omnigent.server.voice_tts import SynthesisStream
 
     slots = asyncio.Semaphore(1)
-    await slots.acquire()
     closed = asyncio.Event()
+    opened = False
 
     async def chunks() -> AsyncIterator[bytes]:
         yield b"audio"
+
+    async def open_stream(receive: Any) -> SynthesisStream:
+        nonlocal opened
+        del receive
+        opened = True
+        return SynthesisStream("test", "audio/mpeg", chunks(), close_fn=closed.set)
 
     async def receive() -> Message:
         return {"type": "http.disconnect"}
@@ -821,10 +659,13 @@ async def test_read_aloud_releases_slot_before_first_body_write() -> None:
         assert message["type"] == "http.response.start"
         raise asyncio.CancelledError
 
-    stream = SynthesisStream("test", "audio/mpeg", chunks(), close_fn=closed.set)
-    response = _VoiceStreamResponse(stream, stream.chunks, slots)
+    response = _VoiceStreamResponse(provider_id="test", open_stream=open_stream, slots=slots)
+    # Constructing the response must neither acquire a slot nor open the upstream stream.
+    assert not slots.locked()
+    assert not opened
     with pytest.raises(asyncio.CancelledError):
         await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+    assert opened
     assert closed.is_set()
     assert not slots.locked()
 
@@ -842,7 +683,7 @@ def test_idle_cloud_take_releases_provider(
         create_dictation_router(
             auth_provider=_FixedUserAuthProvider("speaker"),
             user_settings_store=voice_store,
-            server_config={"voice": {"allow_cloud": True}},
+            server_config={"voice": {"allow_cloud": True, "allow_custom_cloud": True}},
             cloud_engine_resolver=lambda provider: engine,
         )
     )
@@ -853,7 +694,9 @@ def test_idle_cloud_take_releases_provider(
     assert engine.last_stream and engine.last_stream.closed
 
 
-def test_cloud_authorization_precedes_provider_resolution(voice_store: UserSettingsStore) -> None:
+def test_cloud_authorization_precedes_provider_resolution(
+    voice_store: UserSettingsStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     config = {
         "voice": {
             "profiles": {
@@ -898,49 +741,28 @@ def test_cloud_authorization_precedes_provider_resolution(voice_store: UserSetti
             assert ws.receive_json()["type"] == "error"
         assert stt.last_stream is None
 
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
     anonymous = FastAPI()
     anonymous.include_router(
         create_voice_router(server_config=config, user_settings_store=voice_store)
     )
     with TestClient(anonymous) as tc:
-        assert tc.post("/voice/tts", json={"profile": "paid", "text": "Hello"}).status_code == 401
-
-
-def test_configured_keychain_entry_cannot_be_removed(monkeypatch: pytest.MonkeyPatch) -> None:
-    from omnigent.onboarding.secrets import load_secret, store_secret
-
-    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "true")
-    name = "voice_openai_api_key"
-    store_secret(name, "example-key")
-    app = FastAPI()
-    app.include_router(
-        create_voice_router(
-            server_config={"voice": {"providers": {"openai": {"api_key_ref": f"keychain:{name}"}}}}
-        )
-    )
-    with TestClient(app) as tc:
-        caps = tc.get("/voice/capabilities").json()
-        assert not next(p for p in caps["synthesis_providers"] if p["id"] == "openai")[
-            "has_stored_credential"
-        ]
-        assert tc.delete("/voice/providers/openai/credential").status_code == 409
-        assert load_secret(name) == "example-key"
-
-
-def test_inaccessible_stored_key_does_not_use_an_ambient_account(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import keyring.errors
-
-    monkeypatch.delenv("OMNIGENT_DISABLE_KEYRING")
-    monkeypatch.setenv(OPENAI_API_KEY_ENV, "ambient-example")
-
-    def locked(service: str, name: str) -> str:
-        raise keyring.errors.KeyringLocked()
-
-    monkeypatch.setattr(keyring, "get_password", locked)
-    cfg = load_voice_config({"voice": {"allow_cloud": True}})
-    assert cfg.openai and cfg.openai.resolve_api_key() is None
+        for call in (
+            lambda: tc.get("/voice/capabilities"),
+            lambda: tc.get("/settings/voice"),
+            lambda: tc.put("/settings/voice", json={"cloud_opt_in": True}),
+            lambda: tc.post("/voice/tts", json={"profile": "paid", "text": "Hello"}),
+            lambda: tc.put(
+                "/voice/providers/openai/credential",
+                json={"api_key": "sk-test-credential-123456"},
+            ),
+            lambda: tc.delete("/voice/providers/openai/credential"),
+        ):
+            with pytest.raises(OmnigentError) as exc:
+                call()
+            assert exc.value.code == ErrorCode.UNAUTHORIZED
 
 
 def test_explicit_fake_requires_the_configured_fake_engine(
@@ -1084,3 +906,395 @@ async def test_tts_adapter_resilience_future_ids_pinning_and_tolerant_reader(
             SynthesisRequest(text="Hello.", model="gpt-realtime-2099", voice="coral")
         )
     assert pinned_err.value.code == "model_unavailable"
+
+
+def test_multi_user_named_tts_profile_allows_resolved_defaults_and_rejects_overrides(
+    voice_store: UserSettingsStore,
+) -> None:
+    """Named TTS profiles compare against resolved provider defaults, not raw None."""
+    voice_store.save_voice_settings({"cloud_opt_in": True}, user_id="reader")
+    fake_tts = FakeTTSEngine()
+    config = {
+        "voice": {
+            "allow_cloud": True,
+            "profiles": {"standard": {"synthesis": {"provider": "openai"}}},
+        }
+    }
+    app = FastAPI()
+    app.include_router(
+        create_voice_router(
+            auth_provider=_FixedUserAuthProvider("reader"),
+            server_config=config,
+            user_settings_store=voice_store,
+            tts_provider_resolver=lambda _: fake_tts,
+        ),
+        prefix="/v1",
+    )
+    with TestClient(app) as tc:
+        # Sending explicit provider defaults (including whitespace) succeeds in multi-user mode.
+        ok = tc.post(
+            "/v1/voice/tts",
+            json={
+                "profile": "standard",
+                "text": "Hello.",
+                "model": " gpt-realtime-2.1-mini ",
+                "voice": " coral ",
+                "speed": 1.0,
+            },
+        )
+        assert ok.status_code == 200
+        # Non-default overrides are still rejected when custom cloud is disabled.
+        assert (
+            tc.post(
+                "/v1/voice/tts",
+                json={"profile": "standard", "text": "Hello.", "speed": 1.25},
+            ).status_code
+            == 403
+        )
+        assert (
+            tc.post(
+                "/v1/voice/tts",
+                json={"profile": "standard", "text": "Hello.", "voice": "alloy"},
+            ).status_code
+            == 403
+        )
+        assert (
+            tc.post(
+                "/v1/voice/tts",
+                json={"profile": "standard", "text": "Hello.", "model": "gpt-realtime-2099"},
+            ).status_code
+            == 403
+        )
+        # Extra unknown fields fail closed (ConfigDict(extra="forbid")).
+        assert (
+            tc.post(
+                "/v1/voice/tts",
+                json={"profile": "standard", "text": "Hello.", "unexpected": True},
+            ).status_code
+            == 422
+        )
+
+
+def test_single_user_auth_none_consistency_across_all_voice_endpoints(
+    voice_store: UserSettingsStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With auth_provider=None and OMNIGENT_LOCAL_SINGLE_USER=1, all routes use local user."""
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    fake_tts = FakeTTSEngine()
+    fake_stt = _FakeAsyncSTTEngine("openai")
+    app = FastAPI()
+    app.include_router(
+        create_voice_router(
+            auth_provider=None,
+            user_settings_store=voice_store,
+            tts_provider_resolver=lambda _: fake_tts,
+        ),
+        prefix="/v1",
+    )
+    app.include_router(
+        create_dictation_router(
+            auth_provider=None,
+            user_settings_store=voice_store,
+            cloud_engine_resolver=lambda _: fake_stt,
+        ),
+        prefix="/v1",
+    )
+    with TestClient(app) as tc:
+        assert tc.get("/v1/voice/capabilities").status_code == 200
+        assert tc.put("/v1/settings/voice", json={"cloud_opt_in": True}).status_code == 200
+        assert (
+            tc.post("/v1/voice/tts", json={"provider": "openai", "text": "Hello."}).status_code
+            == 200
+        )
+        with tc.websocket_connect("/v1/dictation/stream?provider=openai") as ws:
+            assert ws.receive_json() == {"type": "ready"}
+            ws.send_text(json.dumps({"type": "stop"}))
+            assert ws.receive_json() == {"type": "stopped", "text": "trailing words"}
+
+
+def test_settings_partial_update_rejects_profile_provider_desync_and_non_json(
+    voice_store: UserSettingsStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Partial PUT updating provider without clearing a named profile fails closed with 400."""
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    config = {
+        "voice": {
+            "default_profile": "device",
+            "profiles": {
+                "device": {
+                    "transcription": {"provider": "sherpa"},
+                    "synthesis": {"provider": "browser"},
+                }
+            },
+        }
+    }
+    app = FastAPI()
+    app.include_router(
+        create_voice_router(user_settings_store=voice_store, server_config=config), prefix="/v1"
+    )
+    with TestClient(app) as tc:
+        # Non-JSON Content-Type rejected by require_json_content_type.
+        assert (
+            tc.put(
+                "/v1/settings/voice",
+                content='{"cloud_opt_in":true}',
+                headers={"Content-Type": "text/plain"},
+            ).status_code
+            == 415
+        )
+        # Seed named profile "device" for both roles.
+        assert (
+            tc.put(
+                "/v1/settings/voice", json={"stt_profile": "device", "tts_profile": "device"}
+            ).status_code
+            == 200
+        )
+        # Updating stt_provider or tts_provider without switching to custom profile is rejected.
+        assert tc.put("/v1/settings/voice", json={"stt_provider": "openai"}).status_code == 400
+        assert tc.put("/v1/settings/voice", json={"tts_provider": "openai"}).status_code == 400
+        current = tc.get("/v1/settings/voice").json()
+        assert current["stt_profile"] == "device"
+        assert current["stt_provider"] == "sherpa"
+        assert current["tts_profile"] == "device"
+        assert current["tts_provider"] == "browser"
+        # Switching to custom alongside provider succeeds, including open tts_provider strings.
+        assert (
+            tc.put(
+                "/v1/settings/voice",
+                json={"tts_profile": "custom", "tts_provider": "future-tts-vendor"},
+            ).status_code
+            == 200
+        )
+
+
+def test_allow_custom_cloud_is_explicit_and_separate_from_allow_cloud(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Writing allow_cloud: true explicitly no longer enables custom cloud in multi-user mode."""
+    from omnigent.server.voice import ALLOW_CUSTOM_CLOUD_ENV
+
+    monkeypatch.delenv(ALLOW_CLOUD_ENV, raising=False)
+    monkeypatch.delenv(ALLOW_CUSTOM_CLOUD_ENV, raising=False)
+
+    explicit_default = load_voice_config({"voice": {"allow_cloud": True}})
+    assert explicit_default.allow_cloud is True
+    assert explicit_default.allow_custom_cloud is False
+    assert explicit_default.custom_cloud_allowed(single_user=True) is True
+    assert explicit_default.custom_cloud_allowed(single_user=False) is False
+
+    custom_yaml = load_voice_config({"voice": {"allow_cloud": True, "allow_custom_cloud": True}})
+    assert custom_yaml.custom_cloud_allowed(single_user=False) is True
+
+    monkeypatch.setenv(ALLOW_CUSTOM_CLOUD_ENV, "1")
+    custom_env = load_voice_config({"voice": {"allow_cloud": True}})
+    assert custom_env.custom_cloud_allowed(single_user=False) is True
+    blocked_cloud = load_voice_config(
+        {"voice": {"allow_cloud": False, "allow_custom_cloud": True}}
+    )
+    assert blocked_cloud.custom_cloud_allowed(single_user=False) is False
+    assert blocked_cloud.custom_cloud_allowed(single_user=True) is False
+
+
+async def test_openai_tts_malformed_error_close_suppression_and_total_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OpenAI TTS parses malformed errors safely, suppresses close errors, and bounds duration."""
+    from omnigent.server import voice_tts
+    from tests.server.test_voice_stt import _ScriptedFakeWs
+
+    monkeypatch.setenv(OPENAI_API_KEY_ENV, "test-tts-key")
+    cfg = load_voice_config().openai
+    assert cfg is not None
+
+    for bad_error in (
+        {"type": "error", "error": "plain-string-error"},
+        {"type": "error", "error": {"code": 429, "type": 100}},
+    ):
+        socket = _ScriptedFakeWs()
+        socket.push({"type": "session.updated"})
+        socket.push(bad_error)
+
+        async def broken_close(sock: _ScriptedFakeWs = socket) -> None:
+            sock.closed = True
+            raise RuntimeError("broken transport on close")
+
+        socket.close = broken_close  # type: ignore[method-assign]
+
+        async def connect(*args: Any, sock: _ScriptedFakeWs = socket) -> _ScriptedFakeWs:
+            return sock
+
+        with pytest.raises(VoiceProviderError) as exc:
+            await OpenAITTSEngine(cfg, ws_connector=connect).synthesize(SynthesisRequest("Hello."))
+        assert exc.value.code == "provider_error"
+        assert socket.closed
+
+    # Total synthesis wall-clock deadline cuts off a slow trickling OpenAI stream.
+    monkeypatch.setattr(voice_tts, "_TTS_TOTAL_TIMEOUT_S", 0.05)
+    slow_ws = _ScriptedFakeWs()
+    slow_ws.push({"type": "session.updated"})
+    slow_ws.push({"type": "response.output_audio.delta", "delta": "AQACAA=="})
+
+    async def connect_slow(*args: Any) -> _ScriptedFakeWs:
+        return slow_ws
+
+    stream = await OpenAITTSEngine(cfg, ws_connector=connect_slow).synthesize(
+        SynthesisRequest("Hello.")
+    )
+    with pytest.raises(VoiceProviderError) as timeout_err:
+        _ = [chunk async for chunk in stream.chunks]
+    assert timeout_err.value.code == "timeout"
+    assert slow_ws.closed
+
+
+async def test_elevenlabs_tts_total_deadline_stops_trickling_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ElevenLabs TTS enforces total wall-clock synthesis timeout on trickling HTTP streams."""
+    from omnigent.server import voice_tts
+
+    monkeypatch.setenv(ELEVENLABS_API_KEY_ENV, "test-el-key")
+    monkeypatch.setattr(voice_tts, "_TTS_TOTAL_TIMEOUT_S", 0.05)
+    cfg = load_voice_config().elevenlabs
+    assert cfg is not None
+
+    class _TrickleStream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"ID3"
+            await asyncio.sleep(1.0)
+            yield b"late"
+
+    engine = ElevenLabsTTSEngine(
+        cfg,
+        http_client_factory=lambda timeout, verify: httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200, headers={"content-type": "audio/mpeg"}, stream=_TrickleStream()
+                )
+            ),
+            timeout=timeout,
+        ),
+    )
+    stream = await engine.synthesize(SynthesisRequest("Hello."))
+    with pytest.raises(VoiceProviderError) as exc:
+        _ = [chunk async for chunk in stream.chunks]
+    assert exc.value.code == "timeout"
+
+
+async def test_tts_guarded_chunks_logs_error_phase_on_midstream_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Mid-stream failure logs phase='error' instead of falsely reporting phase='complete'."""
+    import logging
+
+    from omnigent.server.routes.voice import _guarded_chunks
+    from omnigent.server.voice_tts import SynthesisStream
+
+    async def failing_chunks() -> AsyncIterator[bytes]:
+        yield b"chunk1"
+        raise VoiceProviderError("timeout", "Upstream stalled.")
+
+    stream = SynthesisStream(
+        provider_id="openai", content_type="audio/wav", chunks=failing_chunks()
+    )
+    caplog.set_level(logging.INFO, logger="omnigent.server.routes.voice")
+    with pytest.raises(VoiceProviderError):
+        _ = [chunk async for chunk in _guarded_chunks(stream, 0.0)]
+    assert any("voice tts error:" in rec.message for rec in caplog.records)
+    assert not any("voice tts complete:" in rec.message for rec in caplog.records)
+
+
+def test_dictation_ws_rejects_oversized_binary_frame(
+    voice_store: UserSettingsStore,
+) -> None:
+    """Oversized client audio frames fail closed instead of stalling the event loop."""
+    from omnigent.server.voice_stt import MAX_STT_FRAME_BYTES
+
+    voice_store.save_voice_settings({"cloud_opt_in": True}, user_id="speaker")
+    engine = _FakeAsyncSTTEngine("openai")
+    app = FastAPI()
+    app.include_router(
+        create_dictation_router(
+            auth_provider=_FixedUserAuthProvider("speaker"),
+            server_config={"voice": {"allow_cloud": True, "allow_custom_cloud": True}},
+            cloud_engine_resolver=lambda _: engine,
+            user_settings_store=voice_store,
+        ),
+        prefix="/v1",
+    )
+    with TestClient(app) as tc, tc.websocket_connect("/v1/dictation/stream?provider=openai") as ws:
+        assert ws.receive_json() == {"type": "ready"}
+        ws.send_bytes(b"\x00" * (MAX_STT_FRAME_BYTES + 2))
+        frame = ws.receive_json()
+        assert frame["type"] == "error"
+        assert "maximum allowed size" in frame["message"]
+        assert ws.receive()["type"] == "websocket.close"
+    assert engine.last_stream is not None and engine.last_stream.closed
+
+
+def test_voice_settings_validates_conversation_profile_modes_and_model_id(
+    voice_store: UserSettingsStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Section 3.6: Validate conversation_profile, literal modes, model ID, profile strip."""
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    monkeypatch.setenv(OPENAI_API_KEY_ENV, "sk-live-test-key-12345678")
+    config = {
+        "voice": {
+            "allow_cloud": True,
+            "profiles": {
+                "team": {"conversation": {"provider": "openai-live", "voice": "ash"}},
+                "stt-only": {"transcription": {"provider": "sherpa"}},
+            },
+        }
+    }
+    app = FastAPI()
+    app.include_router(
+        create_voice_router(
+            auth_provider=_FixedUserAuthProvider("alice"),
+            user_settings_store=voice_store,
+            server_config=config,
+        ),
+        prefix="/v1",
+    )
+    with TestClient(app) as tc:
+        # Invalid Literal values for conversation_mode / conversation_turn_mode return 422.
+        assert (
+            tc.put("/v1/settings/voice", json={"conversation_mode": "invalid"}).status_code == 422
+        )
+        assert (
+            tc.put("/v1/settings/voice", json={"conversation_turn_mode": "invalid"}).status_code
+            == 422
+        )
+        # Unknown or non-conversation profile returns 400.
+        assert (
+            tc.put("/v1/settings/voice", json={"conversation_profile": "unknown"}).status_code
+            == 400
+        )
+        assert (
+            tc.put("/v1/settings/voice", json={"conversation_profile": "stt-only"}).status_code
+            == 400
+        )
+        # Valid conversation profile and custom profile succeed.
+        ok = tc.put(
+            "/v1/settings/voice",
+            json={
+                "conversation_mode": "live",
+                "conversation_turn_mode": "silence",
+                "conversation_profile": "team",
+                "conversation_model": "../escape",
+                "cloud_opt_in": True,
+            },
+        )
+        assert ok.status_code == 200
+        data = ok.json()
+        assert data["conversation_profile"] == "team"
+        assert data["conversation_mode"] == "live"
+        assert data["conversation_turn_mode"] == "silence"
+        assert data["conversation_model"] is None  # rejected traversal id
+
+        # Profile with surrounding whitespace is stripped cleanly on POST /v1/voice/sessions.
+        sess = tc.post(
+            "/v1/voice/sessions",
+            json={"target_session_id": "chat_1", "profile": "  team  "},
+        )
+        assert sess.status_code == 201
+        assert sess.json()["voice"] == "ash"

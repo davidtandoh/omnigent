@@ -817,6 +817,10 @@ session and data destination shown in the dock.
 - **Live (OpenAI Realtime)** requires cloud opt-in and an OpenAI key with
   Realtime access on the server. Choose **Connect live voice** to exchange
   audio directly with OpenAI. Use **Mute mic** to pause your audio.
+  On a custom conversation profile, you can optionally add up to 500 characters
+  of **Live voice style instructions** under **Settings → Voice** to tune
+  spoken tone, brevity, or vocabulary (they never override tool or approval
+  rules and are disabled on named server profiles).
   When the voice assistant proposes work, review the full instruction and
   choose **Confirm & dispatch** or **Cancel**.
   Protected actions still require approval in the coding session.

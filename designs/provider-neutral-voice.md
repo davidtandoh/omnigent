@@ -41,9 +41,11 @@ workspace, session policy or task lifecycle.
 
 ## Existing seams and compatibility
 
-The main server registers OpenAI and ElevenLabs alongside the synchronous
-engines in the [server dictation registry](server-dictation.md#engine--omnigentserverdictationpy).
-Both cloud adapters run in the server process. An asynchronous handle receives
+The main server resolves OpenAI and ElevenLabs streaming STT adapters in
+`omnigent/server/voice_stt.py`, keeping the synchronous local engine registry
+in [server dictation](server-dictation.md#engine--omnigentserverdictationpy)
+focused on local and remote worker engines. Both cloud adapters run in the
+server process. An asynchronous handle receives
 transcript events independently of audio writes, so a final segment can arrive
 while the speaker pauses. OpenAI's adapter resamples the client's 16 kHz
 mono PCM audio to 24 kHz across chunk boundaries. ElevenLabs Scribe accepts
@@ -135,12 +137,18 @@ docs and shared conformance tests, not edits to the agent dispatch layer or
 generic controls. Prefer explicit registration of trusted built-ins over
 loading arbitrary code or accepting arbitrary provider URLs from clients.
 
+In Slices 1–4, STT and TTS use provider resolvers while Live conversation in
+`omnigent/server/voice_live.py`, `omnigent/server/voice_live_openai.py`,
+`omnigent/server/voice_live_delegate.py`, and `omnigent/server/routes/voice.py`
+targets `openai-live` directly; extracting a multi-provider `ConversationProvider`
+registry is deferred to Slice 5 when a second realtime provider is added.
+
 ### Provider coverage
 
 | Provider | Dictation | Read aloud | Conversation |
 | --- | --- | --- | --- |
 | Browser / existing local sherpa / remote | Existing paths | Browser synthesis where available | Cascaded, optional |
-| OpenAI | Realtime transcription, configurable model (initial candidate `gpt-live-transcribe`) | Dedicated TTS API | OpenAI Realtime WebRTC with server-side function calls (full duplex) |
+| OpenAI | Realtime transcription, configurable model (initial candidate `gpt-live-transcribe`) | Realtime WebSocket (`/v1/realtime`, e.g. `gpt-realtime-2.1-mini`) | OpenAI Realtime WebRTC with server-side function calls (full duplex) |
 | ElevenLabs | Scribe realtime, configurable model (initial candidate `scribe_v3_live`; v2 available) | Streaming TTS | Cascaded first; native ElevenAgents only after private delegation and lifecycle spike |
 | Deepgram / other STT | Future adapter | Not implied | Via cascade if supported |
 | Cartesia / Kokoro / other TTS | Not implied | Future adapter | Via cascade if supported |
@@ -174,36 +182,64 @@ voice:
 ```
 
 For a named live profile, set `model` and `voice` under `conversation` to
-restrict that selection. Omitted values use the OpenAI provider defaults.
+restrict that selection; omitted values use the OpenAI provider defaults.
+Named live profiles are strictly immutable (including in single-user mode):
+requesting a different `model`, `voice`, or custom `instructions` against a
+named live profile returns HTTP 403. On a custom live profile, operators may
+save optional `conversation_instructions` (up to 500 characters) in
+**Settings → Voice** (`PUT /v1/settings/voice`) and forward them in
+`POST /v1/voice/sessions`. The server strips control characters and delimiter
+tags and appends the addendum inside `<operator_style_preferences>` delimiters
+after immutable tool and approval rules.
+
 Set the available live models in `voice.providers.openai.live_models` and
-the default in `voice.providers.openai.default_live_model`.
-`OMNIGENT_VOICE_OPENAI_LIVE_MODEL` overrides the default.
+the default in `voice.providers.openai.default_live_model`
+(`OMNIGENT_VOICE_OPENAI_LIVE_MODEL` overrides the default). OpenAI Realtime
+input transcription uses a `server_vad`-compatible model configured via
+`voice.providers.openai.live_transcription_model` or
+`OMNIGENT_VOICE_OPENAI_LIVE_TRANSCRIPTION_MODEL` (defaulting to
+`gpt-4o-mini-transcribe`), decoupled from manual-commit-only dictation STT
+models such as `gpt-live-transcribe`.
 
 Supply an OpenAI Platform API key or an ElevenLabs API key with access to the
 selected model. For credits linked to ChatGPT Pro, use a key from the linked
 Platform organization. On a single-user server, the operator can save, replace
 or remove a write-only key under **Settings → Voice → Server providers**.
 Omnigent uses its OS keychain or its owner-only (`0600`) `secrets.json`
-fallback. On a shared server, supply keys in the server environment (`OPENAI_API_KEY` or
-`ELEVENLABS_API_KEY`) or set `voice.providers.<provider>.api_key_ref` to a
-secret reference. A configured reference takes precedence over a saved key,
-and a saved key takes precedence over the environment. Keep raw keys out of
-client configuration. Voice requests use server credentials and the caller's
+fallback. On a shared server, supply keys in the server environment
+(`OMNIGENT_VOICE_OPENAI_API_KEY` / `OPENAI_API_KEY` or
+`OMNIGENT_VOICE_ELEVENLABS_API_KEY` / `ELEVENLABS_API_KEY`, with the
+`OMNIGENT_VOICE_*` variables taking precedence) or set
+`voice.providers.<provider>.api_key_ref` to a secret reference. A configured
+reference takes precedence over a saved key, and a saved key takes precedence
+over the environment (when an OS keyring is locked and no `api_key_ref` is
+configured, environment variables remain usable as fallback). Keep raw keys out
+of client configuration. Voice requests use server credentials and the caller's
 workspace and identity.
 
 Shared servers allow cloud selections through named profiles by default.
-Set `voice.allow_cloud: true` to also allow custom cloud selections, or
-`voice.allow_cloud: false` to block both. Setting `OMNIGENT_VOICE_ALLOW_CLOUD=0`
-also blocks both. Each caller must opt in before starting a cloud request.
-The server does not switch to another paid provider on failure.
+`voice.allow_cloud` (or `OMNIGENT_VOICE_ALLOW_CLOUD`) is strictly boolean and
+enables or blocks all cloud voice features. Set `voice.allow_custom_cloud: true`
+(or `OMNIGENT_VOICE_ALLOW_CUSTOM_CLOUD=1`) on a shared server to also allow
+custom cloud provider/model/voice selections outside named profiles; single-user
+servers allow custom cloud selections whenever `allow_cloud` is enabled. Each
+caller must opt in before starting a cloud request. The server does not switch
+to another paid provider on failure.
+
+Model and voice lists advertised for cloud providers act as open-by-default UI
+presets unless an operator pins explicit allowlists in YAML
+(`voice.providers.<provider>.stt_models`, `tts_models`, or `voices`). Unpinned
+providers validate identifier syntax, advertise `allows_custom_models` /
+`allows_custom_voices`, and pass novel upstream IDs through (including OpenAI
+custom `voice_*` IDs serialized as `{"id": ...}` on the Realtime wire format).
 
 `GET /v1/voice/capabilities` reports the profiles, data destinations, models,
-voices and unavailability reasons. A ready cloud provider has a credential.
-The provider checks model access when used. Use `GET /v1/settings/voice` to
-read the caller's non-secret preferences and `PUT` on the same path to update
-them. `POST /v1/voice/tts` streams audio for an authenticated caller. For the
-live session, receipt and credential HTTP operations, see the
-[OpenAPI specification](../openapi.json).
+voices, custom-selection flags, and unavailability reasons. A ready cloud
+provider has a credential. The provider checks model access when used. Use
+`GET /v1/settings/voice` to read the caller's non-secret preferences and `PUT`
+on the same path to update them. `POST /v1/voice/tts` streams audio for an
+authenticated caller. For the live session, receipt, settings, and write-only
+credential HTTP operations, see the [OpenAPI specification](../openapi.json).
 
 ### Transport and normalized events
 
@@ -215,8 +251,23 @@ lets Omnigent receive captions and handle tool calls for the same call.
 The dock receives snapshots and updates over
 `WS /v1/voice/sessions/{voice_session_id}/events`.
 
-Set `OMNIGENT_VOICE_MAX_LIVE_SESSIONS` to limit concurrent live sessions per
-server process. Session creation returns HTTP 429 when the process is full.
+Live Voice routes are a human-UI surface and reject agent-originated calls
+(HTTP 403 / WebSocket 1008) in addition to enforcing target-session scope.
+Implemented live resource bounds:
+
+- Concurrent live sessions: default `4` per server process
+  (`OMNIGENT_VOICE_MAX_LIVE_SESSIONS`) and `2` per user
+  (`OMNIGENT_VOICE_MAX_LIVE_SESSIONS_PER_USER`); creation returns HTTP 429 when
+  either cap is reached.
+- Session lifetime: `90` seconds before WebRTC negotiation completes
+  (`created`), extended to a `30`-minute (`1800` s) wall-clock TTL once
+  `active`. Active sessions and vendor calls are torn down on server shutdown,
+  negotiation abort/failure, re-negotiation, and UI event-stream disconnect.
+- Per-session payload and fan-out bounds: `100` delegation receipts, `4`
+  concurrent sideband tool executions, `256 KiB` maximum SDP offer, `4,000`
+  characters per delegated instruction, `8,000` characters per partial or final
+  transcript item, `5` s sideband send timeout.
+
 Future providers that proxy audio through the server must preserve the same
 privacy and resource boundaries.
 
@@ -288,18 +339,19 @@ Never claim a task was dispatched until the backend confirms it.
   the voice service. Existing agent transcripts and explicit final messages
   follow existing retention policy; no duplicate durable voice transcript
   unless explicitly enabled. Never expose secrets in speech by default.
-- Same-origin/CSRF, tenant authorization, rate and concurrency caps,
-  per-session audio duration/idle limits, bounded queues and cancellation.
-  Use verified TLS for non-loopback external connections. Provider errors
-  are sanitized; never log audio, credentials, signed tokens or raw text
-  in metrics. A disconnected provider must release sockets and mic.
-- Track time to first partial, finalization delay after stop, time to first
-  audible response, interruption-to-silence, delegation acceptance latency,
-  reconnects, duplicate prevention, usage/duration and failures per
-  provider/profile. Distinguish voice fees from coding-agent costs; show
-  estimates only where grounded, and cap spend via provider limits and
-  local usage policy. Idle/disconnected conversations stop accruing
-  avoidable usage; do not claim zero vendor charges without receipts.
+- Implemented operational controls: same-origin/CSRF checks, tenant and
+  target-session authorization, human-only route enforcement on live voice,
+  process-wide and per-user concurrency caps, pre-negotiation (`90` s) and
+  active (`30` m) wall-clock TTLs, bounded queues, sideband send timeouts,
+  verified TLS for non-loopback external connections, sanitized provider
+  errors, and vendor call hangup on disconnect/abort/shutdown. Never log audio,
+  credentials, signed tokens or raw text in metrics.
+- Planned operational controls (not yet implemented in Slices 1–4): active
+  audio idle-timeout cutoff, per-provider/profile latency and usage/cost
+  telemetry (time to first partial, finalization delay, interruption latency,
+  usage/duration, spend estimates separate from coding-agent costs), and a
+  multi-provider `ConversationProvider` registry (Slice 5). Do not claim zero
+  vendor charges without provider receipts.
 - Preserve private network deployment: browser or server initiates outbound
   vendor connections. Keep authenticated application routes private where
   deployed privately; no new ingress requirement for the initial providers.

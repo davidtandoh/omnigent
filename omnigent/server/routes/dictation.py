@@ -81,25 +81,28 @@ from omnigent.server.dictation import (
     DictationStreamHandle,
     _RemoteStream,
     _selected_engine_name,
-    get_cloud_engine,
     get_engine,
     max_streams,
     preload_engine_in_background,
 )
-from omnigent.server.routes._voice_policy import authorized_cloud_settings, is_single_voice_user
+from omnigent.server.routes._voice_policy import (
+    authorized_cloud_settings,
+    is_single_voice_user,
+    resolve_voice_user_id,
+)
 from omnigent.server.voice import (
     PROVIDER_AUTO,
-    PROVIDER_ELEVENLABS,
-    PROVIDER_OPENAI,
     load_voice_config,
     normalize_keyterms,
     normalize_language,
 )
 from omnigent.server.voice_stt import (
+    MAX_STT_FRAME_BYTES,
     AsyncDictationEngine,
     AsyncDictationStreamHandle,
     STTStreamOptions,
     VoiceProviderError,
+    get_cloud_engine,
 )
 from omnigent.stores.user_settings_store import UserSettingsStore
 
@@ -212,13 +215,13 @@ def _resolve_stream_request(
 
     if not provider or provider == PROVIDER_AUTO:
         name = _selected_engine_name()
-        if name in {PROVIDER_OPENAI, PROVIDER_ELEVENLABS}:
+        if cfg.is_cloud_provider(name):
             raise VoiceProviderError(
                 "cloud_selection_required", "Select a cloud dictation provider explicitly."
             )
         return default_resolver(), None, name
 
-    if provider in {PROVIDER_OPENAI, PROVIDER_ELEVENLABS}:
+    if cfg.is_cloud_provider(provider):
         settings = authorized_cloud_settings(
             cfg,
             provider,
@@ -291,12 +294,14 @@ def create_dictation_router(
     @router.websocket("/dictation/stream")
     async def dictation_stream(websocket: WebSocket) -> None:
         """Transcribe one dictation take (see module docstring)."""
-        user_id = auth_provider.get_user_id(websocket) if auth_provider else None
-        if auth_provider is not None and user_id is None:
+        raw_user_id = auth_provider.get_user_id(websocket) if auth_provider else None
+        if auth_provider is not None and raw_user_id is None:
             raise WebSocketException(
                 code=status.WS_1008_POLICY_VIOLATION,
                 reason="authentication required",
             )
+        user_id = resolve_voice_user_id(auth_provider, raw_user_id)
+        single_user = is_single_voice_user(auth_provider, user_id)
         await websocket.accept()
         timing = _TakeTiming(accepted_at=time.monotonic())
         _logger.info(
@@ -323,7 +328,7 @@ def create_dictation_router(
                     default_resolver=resolve_engine,
                     worker=worker,
                     user_id=user_id,
-                    single_user=is_single_voice_user(auth_provider, user_id),
+                    single_user=single_user,
                     user_settings_store=user_settings_store,
                     server_config=server_config,
                     cloud_engine_resolver=cloud_engine_resolver,
@@ -476,6 +481,10 @@ async def _pump_async_dictation(
 
             data = message.get("bytes")
             if data is not None:
+                if len(data) > MAX_STT_FRAME_BYTES:
+                    raise VoiceProviderError(
+                        "frame_too_large", "Audio frame exceeds maximum allowed size."
+                    )
                 started = time.monotonic()
                 if timing.first_audio_at is None:
                     timing.first_audio_at = started - len(data) / _PCM_BYTES_PER_SECOND

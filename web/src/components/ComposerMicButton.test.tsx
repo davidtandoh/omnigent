@@ -264,7 +264,14 @@ describe("ComposerMicButton", () => {
           expect(sessionStartMock).toHaveBeenCalledOnce();
           expect(sessionStartMock.mock.calls[0][2]).toBeUndefined();
         }
-        expect(voicePreferences.confirmedVoiceSettings()).toBeNull();
+        if (destination === "unresolved") {
+          expect(voicePreferences.confirmedVoiceSettings()).toBeNull();
+        } else {
+          expect(voicePreferences.confirmedVoiceSettings()).toEqual({
+            preferences: voicePreferences.DEFAULT_VOICE_PREFERENCES,
+            capabilities: null,
+          });
+        }
       } finally {
         fetch.mockRestore();
         voicePreferences.resetVoicePreferencesCache();
@@ -1591,6 +1598,66 @@ describe("ComposerMicButton (server dictation)", () => {
     expect(onTranscript).not.toHaveBeenCalled();
     expect(onVoiceSend).not.toHaveBeenCalled();
   });
+
+  it("recovers cleanly when session.stop() rejects and allows starting a subsequent take", async () => {
+    const onTranscript = vi.fn();
+    sessionStopMock = vi.fn(async () => {
+      throw new Error("Dictation finalization timed out");
+    });
+    renderServerMode({ onTranscript });
+
+    await clickMic();
+    act(() => sessionEvents?.onPartial("spoken before timeout"));
+    await clickMic();
+
+    const button = screen.getByRole("button", { name: "Voice dictation" });
+    expect(button).toHaveAttribute("aria-pressed", "false");
+    expect(onTranscript).toHaveBeenCalledWith("spoken before timeout");
+    expect(showToastMock).toHaveBeenCalledWith("Voice input failed. Please try again.");
+
+    // Button is NOT bricked: clicking again starts a fresh take.
+    sessionStopMock = vi.fn(async () => "recovered");
+    await clickMic();
+    expect(sessionStartMock).toHaveBeenCalledTimes(2);
+    expect(button).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("aborts an in-flight server handshake when unmounted or disabled mid-connect", async () => {
+    let capturedSignal: AbortSignal | undefined;
+    sessionStartMock = vi.fn((_events: DictationSessionEvents, signal?: AbortSignal) => {
+      capturedSignal = signal;
+      return new Promise<SessionStub>(() => {});
+    });
+
+    const { unmount } = renderServerMode();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+    });
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal?.aborted).toBe(false);
+
+    unmount();
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(showToastMock).not.toHaveBeenCalled();
+
+    // Also verify abort when disabled mid-connect.
+    let disabledSignal: AbortSignal | undefined;
+    sessionStartMock = vi.fn((_events: DictationSessionEvents, signal?: AbortSignal) => {
+      disabledSignal = signal;
+      return new Promise<SessionStub>(() => {});
+    });
+    const view = renderServerMode();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+    });
+    expect(disabledSignal?.aborted).toBe(false);
+    view.rerender(
+      <CapabilitiesContext.Provider value={DICTATION_INFO}>
+        <ComposerMicButton onTranscript={vi.fn()} disabled />
+      </CapabilitiesContext.Provider>,
+    );
+    expect(disabledSignal?.aborted).toBe(true);
+  });
 });
 
 // The imperative endTake handle lets a parent end the take when it sends the
@@ -1829,7 +1896,7 @@ describe("ComposerMicButton (sendTake)", () => {
       ref.current?.sendTake();
     });
     expect(onVoiceSend).not.toHaveBeenCalled();
-    expect(showToastMock).toHaveBeenCalledWith("Dictation finalization failed.");
+    expect(showToastMock).toHaveBeenCalledWith("Voice input failed. Please try again.");
   });
 
   it("accepts Send during a keep-text stop and waits for the tail once", async () => {

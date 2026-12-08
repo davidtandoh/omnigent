@@ -5,7 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as HostModule from "@/lib/host";
 import { VoiceConversationPanel } from "./VoiceConversationPanel";
 import type { DictationSessionEvents } from "@/lib/dictation";
-import type { VoiceLiveCallbacks } from "@/lib/voiceLive";
+import { DictationSession } from "@/lib/dictation";
+import type * as VoiceLiveModule from "@/lib/voiceLive";
+import { VoiceLiveClient, VoiceLiveHttpError, type VoiceLiveCallbacks } from "@/lib/voiceLive";
 import {
   DEFAULT_VOICE_PREFERENCES,
   fetchVoiceCapabilities,
@@ -24,6 +26,8 @@ const mocks = vi.hoisted(() => ({
   dictationStop: vi.fn(async () => ""),
   dictationCancel: vi.fn(),
   liveCallbacks: null as VoiceLiveCallbacks | null,
+  liveConnect: vi.fn(async () => {}),
+  liveMatchesOptions: vi.fn(() => true),
   liveConfirm: vi.fn(),
   liveCancel: vi.fn(),
   liveInterruptPlayback: vi.fn(),
@@ -161,21 +165,28 @@ vi.mock("@/lib/readAloud", () => ({
   }),
 }));
 
-vi.mock("@/lib/voiceLive", () => ({
-  VoiceLiveClient: {
-    start: vi.fn(async (opts: { callbacks?: VoiceLiveCallbacks }) => {
-      mocks.liveCallbacks = opts.callbacks ?? null;
-      return {
-        voiceSessionId: "vs_test_1",
-        setMuted: mocks.liveSetMuted,
-        interruptPlayback: mocks.liveInterruptPlayback,
-        confirmReceipt: mocks.liveConfirm,
-        cancelReceipt: mocks.liveCancel,
-        close: mocks.liveClose,
-      };
-    }),
-  },
-}));
+vi.mock("@/lib/voiceLive", async (importOriginal) => {
+  const actual = await importOriginal<typeof VoiceLiveModule>();
+  return {
+    ...actual,
+    VoiceLiveClient: {
+      start: vi.fn(async (opts: { callbacks?: VoiceLiveCallbacks }) => {
+        mocks.liveCallbacks = opts.callbacks ?? null;
+        return {
+          voiceSessionId: "vs_test_1",
+          isEnded: false,
+          matchesOptions: mocks.liveMatchesOptions,
+          connect: mocks.liveConnect,
+          setMuted: mocks.liveSetMuted,
+          interruptPlayback: mocks.liveInterruptPlayback,
+          confirmReceipt: mocks.liveConfirm,
+          cancelReceipt: mocks.liveCancel,
+          close: mocks.liveClose,
+        };
+      }),
+    },
+  };
+});
 
 describe("VoiceConversationPanel", () => {
   beforeEach(() => {
@@ -199,14 +210,19 @@ describe("VoiceConversationPanel", () => {
     mocks.dictationStop.mockReset().mockResolvedValue("");
     mocks.dictationCancel.mockReset();
     mocks.liveCallbacks = null;
+    mocks.liveConnect.mockReset().mockResolvedValue(undefined);
+    mocks.liveMatchesOptions.mockReset().mockReturnValue(true);
     mocks.liveConfirm.mockReset();
     mocks.liveCancel.mockReset();
     mocks.liveInterruptPlayback.mockReset();
     mocks.liveSetMuted.mockReset();
     mocks.liveClose.mockReset().mockResolvedValue(undefined);
+    vi.mocked(DictationSession.start).mockClear();
+    vi.mocked(VoiceLiveClient.start).mockClear();
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     cleanup();
   });
 
@@ -508,6 +524,283 @@ describe("VoiceConversationPanel", () => {
         expect(screen.getByText(/direct shell input is unavailable/i)).toBeInTheDocument(),
       );
       expect(onSendTurn).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("pins provider alongside profile in Turn-based dictation for named STT profiles (S4)", async () => {
+    const capsWithNamedProfile = {
+      ...mocks.serverInfo.voice,
+      profiles: [
+        ...mocks.serverInfo.voice.profiles,
+        {
+          id: "corp-openai",
+          label: "Corp OpenAI",
+          transcription: { provider: "openai", model: "gpt-live-transcribe", language: "en-GB" },
+          synthesis: { provider: "browser" },
+        },
+      ],
+    };
+    mocks.voiceSettings = {
+      ...DEFAULT_VOICE_PREFERENCES,
+      cloud_opt_in: true,
+      stt_profile: "corp-openai",
+      stt_provider: "openai",
+    };
+    mocks.hostFetch.mockImplementation(async (path: string) => {
+      if (path === "/v1/voice/capabilities")
+        return { ok: true, json: async () => capsWithNamedProfile };
+      if (path === "/v1/settings/voice") return { ok: true, json: async () => mocks.voiceSettings };
+      return { ok: false, status: 404 };
+    });
+    await fetchVoiceCapabilities();
+    await fetchVoiceSettings();
+
+    render(
+      <VoiceConversationPanel
+        sessionId="sess_1"
+        sessionLabel="Voice"
+        isAgentRunning={false}
+        onSendTurn={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("voice-cascaded-mic-toggle"));
+    await waitFor(() => expect(DictationSession.start).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(DictationSession.start).mock.calls[0][2]).toEqual({
+      profile: "corp-openai",
+      provider: "openai",
+      model: "gpt-live-transcribe",
+      language: "en-GB",
+    });
+  });
+
+  it("transparently recreates Live session on stale HTTP 400 or changed config during reconnect (F3)", async () => {
+    mocks.voiceSettings = {
+      ...DEFAULT_VOICE_PREFERENCES,
+      cloud_opt_in: true,
+      conversation_mode: "live",
+    };
+    await fetchVoiceCapabilities();
+    await fetchVoiceSettings();
+
+    render(
+      <VoiceConversationPanel
+        sessionId="sess_1"
+        sessionLabel="Ops"
+        isAgentRunning={false}
+        onSendTurn={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // Initial connect
+    fireEvent.click(screen.getByTestId("voice-live-connect"));
+    await waitFor(() => expect(screen.getByTestId("voice-live-mute")).toBeInTheDocument());
+    expect(VoiceLiveClient.start).toHaveBeenCalledTimes(1);
+
+    // Transport drops -> returns to idle with existing client handle
+    act(() =>
+      mocks.liveCallbacks?.onConnectionState?.({
+        state: "disconnected",
+        sideband_connected: false,
+      }),
+    );
+    await waitFor(() => expect(screen.getByTestId("voice-live-connect")).toBeInTheDocument());
+
+    // Reconnect hits HTTP 400 invalid_state -> transparently closes stale client & starts a fresh one
+    mocks.liveConnect.mockRejectedValueOnce(new VoiceLiveHttpError(400, "invalid_state"));
+    fireEvent.click(screen.getByTestId("voice-live-connect"));
+    await waitFor(() => expect(screen.getByTestId("voice-live-mute")).toBeInTheDocument());
+    expect(mocks.liveClose).toHaveBeenCalledTimes(1);
+    expect(VoiceLiveClient.start).toHaveBeenCalledTimes(2);
+
+    // Second drop + changed settings (matchesOptions returns false) -> closes old and starts fresh directly
+    act(() =>
+      mocks.liveCallbacks?.onConnectionState?.({
+        state: "disconnected",
+        sideband_connected: false,
+      }),
+    );
+    await waitFor(() => expect(screen.getByTestId("voice-live-connect")).toBeInTheDocument());
+    mocks.liveMatchesOptions.mockReturnValueOnce(false);
+    fireEvent.click(screen.getByTestId("voice-live-connect"));
+    await waitFor(() => expect(screen.getByTestId("voice-live-mute")).toBeInTheDocument());
+    expect(mocks.liveClose).toHaveBeenCalledTimes(2);
+    expect(VoiceLiveClient.start).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps draft textarea mounted when cleared while editing, uses accessible segmented mode buttons, alert error, polite captions, assertive confirmation, and terminal receipt states", async () => {
+    await fetchVoiceCapabilities();
+    await fetchVoiceSettings();
+
+    // onSendTurn returning undefined surfaces inline error with role="alert"
+    const onSendTurn = vi.fn(() => undefined);
+    render(
+      <VoiceConversationPanel
+        sessionId="sess_1"
+        sessionLabel="Ops Session"
+        isAgentRunning={false}
+        onSendTurn={onSendTurn}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // Accessible segmented group + aria-pressed instead of incomplete tablist
+    const modeGroup = screen.getByRole("group", { name: "Conversation mode" });
+    expect(modeGroup).toBeInTheDocument();
+    expect(screen.getByTestId("voice-mode-cascaded")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("voice-mode-live")).toHaveAttribute("aria-pressed", "false");
+
+    // Start dictation and populate draft
+    fireEvent.click(screen.getByTestId("voice-cascaded-mic-toggle"));
+    await waitFor(() => expect(mocks.dictationEvents).not.toBeNull());
+    act(() => mocks.dictationEvents?.onFinal("Deploy staging"));
+
+    const draft = screen.getByTestId("voice-cascaded-draft");
+    fireEvent.focus(draft);
+    // Clearing draft while focused keeps textarea mounted under cursor
+    fireEvent.change(draft, { target: { value: "" } });
+    expect(screen.getByTestId("voice-cascaded-draft")).toHaveValue("");
+
+    // Typing a new phrase and sending when onSendTurn returns undefined shows role="alert" feedback
+    fireEvent.change(draft, { target: { value: "Retry deploy" } });
+    fireEvent.click(screen.getByTestId("voice-cascaded-send"));
+    const alertBanner = await screen.findByTestId("voice-error-banner");
+    expect(alertBanner).toHaveAttribute("role", "alert");
+    expect(alertBanner).toHaveTextContent(/could not send voice turn/i);
+
+    // Switch to Live mode and verify captions aria-live="polite" + assertive receipt announcement + terminal statuses
+    mocks.voiceSettings = {
+      ...DEFAULT_VOICE_PREFERENCES,
+      cloud_opt_in: true,
+      conversation_mode: "live",
+    };
+    await fetchVoiceSettings();
+    fireEvent.click(screen.getByTestId("voice-mode-live"));
+    expect(screen.getByTestId("voice-mode-live")).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.click(screen.getByTestId("voice-live-connect"));
+    await waitFor(() => expect(screen.getByTestId("voice-live-mute")).toBeInTheDocument());
+
+    act(() => {
+      mocks.liveCallbacks?.onTranscript?.({
+        entry_id: "e1",
+        role: "assistant",
+        text: "Ready to deploy.",
+        final: true,
+        timestamp: 1,
+      });
+      mocks.liveCallbacks?.onReceipt?.({
+        receipt_id: "rcpt_pending",
+        idempotency_key: "idem_p",
+        voice_session_id: "vs_test_1",
+        target_session_id: "sess_1",
+        action: "submit_user_turn",
+        status: "pending_confirmation",
+        instruction: "Run smoke tests",
+        message_preview: "Run smoke tests",
+        session_item_id: null,
+        summary: null,
+        created_at: 1,
+        updated_at: 1,
+      });
+      mocks.liveCallbacks?.onReceipt?.({
+        receipt_id: "rcpt_failed",
+        idempotency_key: "idem_f",
+        voice_session_id: "vs_test_1",
+        target_session_id: "sess_1",
+        action: "submit_user_turn",
+        status: "failed",
+        turn_status: "failed",
+        instruction: "Deploy prod",
+        message_preview: "Deploy prod",
+        session_item_id: "item_2",
+        summary: "Turn failed with exit code 1.",
+        created_at: 2,
+        updated_at: 3,
+      });
+    });
+
+    const captions = screen.getByTestId("voice-live-captions");
+    expect(captions).toHaveAttribute("aria-live", "polite");
+    expect(screen.getByTestId("voice-receipt-live-announcement")).toHaveAttribute(
+      "aria-live",
+      "assertive",
+    );
+    expect(screen.getByTestId("voice-receipt-confirm-rcpt_pending")).toHaveAttribute(
+      "role",
+      "alert",
+    );
+    expect(screen.getByTestId("voice-receipt-status-rcpt_failed")).toHaveTextContent(
+      "failed: Deploy prod",
+    );
+  });
+
+  it("promotes browser STT interim text on onend so silence auto-commit fires", async () => {
+    mocks.voiceSettings = {
+      ...DEFAULT_VOICE_PREFERENCES,
+      stt_profile: "custom",
+      stt_provider: "browser",
+      conversation_turn_mode: "silence",
+    };
+    await fetchVoiceCapabilities();
+    await fetchVoiceSettings();
+
+    vi.useFakeTimers();
+    const recognition = {
+      continuous: false,
+      interimResults: false,
+      lang: "",
+      onresult: null as ((event: unknown) => void) | null,
+      onerror: null as ((event: { error?: string }) => void) | null,
+      onend: null as (() => void) | null,
+      onspeechstart: null as (() => void) | null,
+      start: vi.fn(),
+      stop: vi.fn(() => {
+        recognition.onend?.();
+      }),
+      abort: vi.fn(),
+    };
+    vi.stubGlobal(
+      "SpeechRecognition",
+      vi.fn(function () {
+        return recognition;
+      }),
+    );
+
+    const onSendTurn = vi.fn((_text: string, _target: string, id: string) => id);
+    try {
+      render(
+        <VoiceConversationPanel
+          sessionId="sess_1"
+          sessionLabel="Voice"
+          isAgentRunning={false}
+          onSendTurn={onSendTurn}
+          onClose={vi.fn()}
+        />,
+      );
+
+      fireEvent.click(screen.getByTestId("voice-cascaded-mic-toggle"));
+      act(() => {
+        recognition.onresult?.({
+          resultIndex: 0,
+          results: { length: 1, 0: { isFinal: false, 0: { transcript: "Check build status" } } },
+        });
+        recognition.onend?.();
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_500);
+      });
+
+      expect(onSendTurn).toHaveBeenCalledWith(
+        "Check build status",
+        "sess_1",
+        expect.stringMatching(/^[a-f0-9]{32}$/),
+      );
     } finally {
       vi.unstubAllGlobals();
     }

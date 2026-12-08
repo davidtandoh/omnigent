@@ -17234,7 +17234,10 @@
           },
           "conversation_mode": {
             "default": "cascaded",
-            "maxLength": 32,
+            "enum": [
+              "cascaded",
+              "live"
+            ],
             "title": "Conversation Mode",
             "type": "string"
           },
@@ -17258,7 +17261,10 @@
           },
           "conversation_turn_mode": {
             "default": "manual",
-            "maxLength": 32,
+            "enum": [
+              "manual",
+              "silence"
+            ],
             "title": "Conversation Turn Mode",
             "type": "string"
           },
@@ -17338,11 +17344,7 @@
           },
           "tts_provider": {
             "default": "browser",
-            "enum": [
-              "browser",
-              "openai",
-              "elevenlabs"
-            ],
+            "maxLength": 64,
             "title": "Tts Provider",
             "type": "string"
           },
@@ -17371,6 +17373,7 @@
         "type": "object"
       },
       "VoiceTTSRequestBody": {
+        "additionalProperties": false,
         "description": "Request payload for `POST /v1/voice/tts`.",
         "properties": {
           "model": {
