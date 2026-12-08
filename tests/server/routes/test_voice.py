@@ -1298,3 +1298,162 @@ def test_voice_settings_validates_conversation_profile_modes_and_model_id(
         )
         assert sess.status_code == 201
         assert sess.json()["voice"] == "ash"
+
+
+def test_live_auto_dispatch_policy_defaults_overrides_capabilities_and_settings(
+    voice_store: UserSettingsStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """live_auto_dispatch_allowed defaults by mode, honors YAML/env overrides, and advertises."""
+    from omnigent.server.voice import ALLOW_LIVE_AUTO_DISPATCH_ENV, voice_capabilities
+
+    monkeypatch.delenv(ALLOW_LIVE_AUTO_DISPATCH_ENV, raising=False)
+
+    # Defaults: True on single-user, False on multi-user.
+    default_cfg = load_voice_config()
+    assert default_cfg.allow_live_auto_dispatch is None
+    assert default_cfg.live_auto_dispatch_allowed(single_user=True) is True
+    assert default_cfg.live_auto_dispatch_allowed(single_user=False) is False
+    assert voice_capabilities(single_user=True)["live_auto_dispatch_allowed"] is True
+    assert voice_capabilities(single_user=False)["live_auto_dispatch_allowed"] is False
+
+    # Explicit YAML override beats mode default in both directions.
+    yaml_enabled = load_voice_config({"voice": {"allow_live_auto_dispatch": True}})
+    assert yaml_enabled.allow_live_auto_dispatch is True
+    assert yaml_enabled.live_auto_dispatch_allowed(single_user=False) is True
+    assert yaml_enabled.live_auto_dispatch_allowed(single_user=True) is True
+
+    yaml_disabled = load_voice_config({"voice": {"allow_live_auto_dispatch": False}})
+    assert yaml_disabled.allow_live_auto_dispatch is False
+    assert yaml_disabled.live_auto_dispatch_allowed(single_user=True) is False
+    assert yaml_disabled.live_auto_dispatch_allowed(single_user=False) is False
+
+    # Env var overrides YAML.
+    monkeypatch.setenv(ALLOW_LIVE_AUTO_DISPATCH_ENV, "1")
+    env_enabled = load_voice_config({"voice": {"allow_live_auto_dispatch": False}})
+    assert env_enabled.live_auto_dispatch_allowed(single_user=False) is True
+
+    monkeypatch.setenv(ALLOW_LIVE_AUTO_DISPATCH_ENV, "0")
+    env_disabled = load_voice_config({"voice": {"allow_live_auto_dispatch": True}})
+    assert env_disabled.live_auto_dispatch_allowed(single_user=True) is False
+    monkeypatch.delenv(ALLOW_LIVE_AUTO_DISPATCH_ENV, raising=False)
+
+    # Capabilities endpoint and settings round-trip for conversation_live_dispatch.
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    app = FastAPI()
+    app.include_router(
+        create_voice_router(
+            auth_provider=None,
+            user_settings_store=voice_store,
+            server_config={"voice": {"allow_cloud": True}},
+        ),
+        prefix="/v1",
+    )
+    with TestClient(app) as tc:
+        caps = tc.get("/v1/voice/capabilities")
+        assert caps.status_code == 200
+        assert caps.json()["live_auto_dispatch_allowed"] is True
+
+        initial = tc.get("/v1/settings/voice")
+        assert initial.status_code == 200
+        assert initial.json()["conversation_live_dispatch"] == "confirm"
+
+        invalid_dispatch = tc.put(
+            "/v1/settings/voice", json={"conversation_live_dispatch": "invalid"}
+        )
+        assert invalid_dispatch.status_code == 422
+
+        auto = tc.put("/v1/settings/voice", json={"conversation_live_dispatch": "auto"})
+        assert auto.status_code == 200
+        assert auto.json()["conversation_live_dispatch"] == "auto"
+        assert tc.get("/v1/settings/voice").json()["conversation_live_dispatch"] == "auto"
+
+        reset = tc.put("/v1/settings/voice", json={"conversation_live_dispatch": None})
+        assert reset.status_code == 200
+        assert reset.json()["conversation_live_dispatch"] == "confirm"
+
+
+def test_live_voice_context_mode_vad_and_truncation_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """load_voice_config resolves context mode, semantic_vad, eagerness, and retention_ratio."""
+    from omnigent.server.voice import (
+        LIVE_CONTEXT_MODE_ENV,
+        OPENAI_LIVE_TURN_DETECTION_ENV,
+        OPENAI_LIVE_VAD_EAGERNESS_ENV,
+    )
+
+    monkeypatch.delenv(LIVE_CONTEXT_MODE_ENV, raising=False)
+    monkeypatch.delenv(OPENAI_LIVE_TURN_DETECTION_ENV, raising=False)
+    monkeypatch.delenv(OPENAI_LIVE_VAD_EAGERNESS_ENV, raising=False)
+
+    defaults = load_voice_config()
+    assert defaults.live_context_mode == "sanitized"
+    assert defaults.openai is not None
+    assert defaults.openai.live_turn_detection == "server_vad"
+    assert defaults.openai.live_vad_eagerness == "auto"
+    assert defaults.openai.live_truncation_retention_ratio == 0.8
+
+    yaml_cfg = load_voice_config(
+        {
+            "voice": {
+                "live_context_mode": "metadata_only",
+                "providers": {
+                    "openai": {
+                        "live_turn_detection": "semantic_vad",
+                        "live_vad_eagerness": "high",
+                        "live_truncation_retention_ratio": 0.65,
+                    }
+                },
+            }
+        }
+    )
+    assert yaml_cfg.live_context_mode == "metadata_only"
+    assert yaml_cfg.openai is not None
+    assert yaml_cfg.openai.live_turn_detection == "semantic_vad"
+    assert yaml_cfg.openai.live_vad_eagerness == "high"
+    assert yaml_cfg.openai.live_truncation_retention_ratio == 0.65
+
+    # None explicitly disables truncation; out-of-range values fall back to 0.8.
+    disabled_trunc = load_voice_config(
+        {"voice": {"providers": {"openai": {"live_truncation_retention_ratio": None}}}}
+    )
+    assert disabled_trunc.openai is not None
+    assert disabled_trunc.openai.live_truncation_retention_ratio is None
+
+    for bad_ratio in (0.05, 1.5, True, "bad"):
+        bad_cfg = load_voice_config(
+            {"voice": {"providers": {"openai": {"live_truncation_retention_ratio": bad_ratio}}}}
+        )
+        assert bad_cfg.openai is not None
+        assert bad_cfg.openai.live_truncation_retention_ratio == 0.8
+
+    # Env vars override YAML; invalid values fall back cleanly.
+    monkeypatch.setenv(LIVE_CONTEXT_MODE_ENV, "metadata_only")
+    monkeypatch.setenv(OPENAI_LIVE_TURN_DETECTION_ENV, "semantic_vad")
+    monkeypatch.setenv(OPENAI_LIVE_VAD_EAGERNESS_ENV, "medium")
+    env_cfg = load_voice_config(
+        {
+            "voice": {
+                "live_context_mode": "sanitized",
+                "providers": {
+                    "openai": {
+                        "live_turn_detection": "server_vad",
+                        "live_vad_eagerness": "low",
+                    }
+                },
+            }
+        }
+    )
+    assert env_cfg.live_context_mode == "metadata_only"
+    assert env_cfg.openai is not None
+    assert env_cfg.openai.live_turn_detection == "semantic_vad"
+    assert env_cfg.openai.live_vad_eagerness == "medium"
+
+    monkeypatch.setenv(LIVE_CONTEXT_MODE_ENV, "invalid_mode")
+    monkeypatch.setenv(OPENAI_LIVE_TURN_DETECTION_ENV, "invalid_vad")
+    monkeypatch.setenv(OPENAI_LIVE_VAD_EAGERNESS_ENV, "invalid_eagerness")
+    fallback_cfg = load_voice_config()
+    assert fallback_cfg.live_context_mode == "sanitized"
+    assert fallback_cfg.openai is not None
+    assert fallback_cfg.openai.live_turn_detection == "server_vad"
+    assert fallback_cfg.openai.live_vad_eagerness == "auto"
