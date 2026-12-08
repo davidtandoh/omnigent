@@ -65,6 +65,13 @@ ELEVENLABS_STT_MODEL_ENV = "OMNIGENT_VOICE_ELEVENLABS_STT_MODEL"
 ELEVENLABS_TTS_MODEL_ENV = "OMNIGENT_VOICE_ELEVENLABS_TTS_MODEL"
 ELEVENLABS_TTS_VOICE_ENV = "OMNIGENT_VOICE_ELEVENLABS_TTS_VOICE"
 
+# Stable server-side secret names stored via omnigent.onboarding.secrets
+# (OS keychain with 0600 secrets.json fallback). Never serialized to clients.
+VOICE_SECRET_NAMES: dict[str, str] = {
+    PROVIDER_OPENAI: "voice_openai_api_key",
+    PROVIDER_ELEVENLABS: "voice_elevenlabs_api_key",
+}
+
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com"
 DEFAULT_ELEVENLABS_BASE_URL = "https://api.elevenlabs.io"
 
@@ -220,25 +227,66 @@ def build_tls_ssl_context(url: str) -> ssl.SSLContext | None:
     return None
 
 
-def _resolve_secret_value(
+def _load_stored_voice_secret(secret_name: str | None) -> str | None:
+    """Read a voice credential from Omnigent's server secret store (keychain / 0600 file)."""
+    if not secret_name:
+        return None
+    try:
+        from omnigent.onboarding import secrets
+
+        stored = secrets.load_secret(secret_name)
+        return stored.strip() if isinstance(stored, str) and stored.strip() else None
+    except Exception:  # noqa: BLE001 - inaccessible keyring falls back cleanly to env/unconfigured
+        return None
+
+
+def store_voice_credential(provider_id: str, api_key: str) -> None:
+    """Persist a provider API key in Omnigent's server-side secret store (write-only)."""
+    secret_name = VOICE_SECRET_NAMES.get(provider_id)
+    if secret_name is None:
+        raise ValueError(f"Unsupported voice credential provider: {provider_id!r}")
+    cleaned = api_key.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        raise ValueError("API key must not be empty or contain whitespace")
+    from omnigent.onboarding import secrets
+
+    secrets.store_secret(secret_name, cleaned)
+
+
+def delete_voice_credential(provider_id: str) -> None:
+    """Remove a stored provider API key from Omnigent's server-side secret store."""
+    secret_name = VOICE_SECRET_NAMES.get(provider_id)
+    if secret_name is None:
+        raise ValueError(f"Unsupported voice credential provider: {provider_id!r}")
+    from omnigent.onboarding import secrets
+
+    secrets.delete_secret(secret_name)
+
+
+def _resolve_secret_with_source(
     *,
     api_key_ref: str | None,
+    secret_name: str | None,
     env_vars: tuple[str, ...],
-) -> str | None:
-    """Resolve a provider API key without logging or leaking its value."""
+) -> tuple[str | None, str]:
+    """Resolve a provider API key and its non-secret source label."""
     if api_key_ref:
         try:
             from omnigent.onboarding.provider_config import resolve_secret
 
             value = resolve_secret(api_key_ref).strip()
-            return value or None
+            if value:
+                return value, "config"
         except Exception:  # noqa: BLE001 - missing secret reports unavailable, not crash
-            return None
+            pass
+    stored = _load_stored_voice_secret(secret_name)
+    if stored:
+        return stored, "keychain"
     for var in env_vars:
         raw = os.environ.get(var, "").strip()
         if raw:
-            return raw
-    return None
+            return raw, "env"
+    return None, "none"
 
 
 @dataclass(frozen=True)
@@ -269,8 +317,25 @@ class CloudProviderConfig:
     default_voice: str
     timeout_s: float = 15.0
 
+    @property
+    def secret_name(self) -> str | None:
+        return VOICE_SECRET_NAMES.get(self.provider_id)
+
     def resolve_api_key(self) -> str | None:
-        return _resolve_secret_value(api_key_ref=self.api_key_ref, env_vars=self.env_vars)
+        value, _ = _resolve_secret_with_source(
+            api_key_ref=self.api_key_ref,
+            secret_name=self.secret_name,
+            env_vars=self.env_vars,
+        )
+        return value
+
+    def credential_source(self) -> str:
+        _, source = _resolve_secret_with_source(
+            api_key_ref=self.api_key_ref,
+            secret_name=self.secret_name,
+            env_vars=self.env_vars,
+        )
+        return source
 
     def availability(self, *, voice_enabled: bool, allow_cloud: bool) -> tuple[bool, str | None]:
         if not voice_enabled:
@@ -595,7 +660,11 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
     )
 
 
-def voice_capabilities(server_config: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def voice_capabilities(
+    server_config: Mapping[str, Any] | None = None,
+    *,
+    can_manage_credentials: bool = False,
+) -> dict[str, Any]:
     """Return a sanitized capability document safe to expose to clients.
 
     Never includes credentials, secret references, or internal URLs.
@@ -614,6 +683,9 @@ def voice_capabilities(server_config: Mapping[str, Any] | None = None) -> dict[s
         if cfg.elevenlabs
         else (False, REASON_PROVIDER_DISABLED)
     )
+    openai_cred_source = cfg.openai.credential_source() if cfg.openai else "none"
+    elevenlabs_cred_source = cfg.elevenlabs.credential_source() if cfg.elevenlabs else "none"
+    manage_allowed = can_manage_credentials and cfg.enabled and cfg.allow_cloud
 
     transcription_providers: list[dict[str, Any]] = [
         {
@@ -666,6 +738,8 @@ def voice_capabilities(server_config: Mapping[str, Any] | None = None) -> dict[s
             "supports_language": True,
             "supports_keyterms": True,
             "supports_speed": False,
+            "credential_source": openai_cred_source,
+            "can_manage_credentials": manage_allowed,
         },
         {
             "id": PROVIDER_ELEVENLABS,
@@ -683,6 +757,8 @@ def voice_capabilities(server_config: Mapping[str, Any] | None = None) -> dict[s
             "supports_language": True,
             "supports_keyterms": True,
             "supports_speed": False,
+            "credential_source": elevenlabs_cred_source,
+            "can_manage_credentials": manage_allowed,
         },
     ]
 
@@ -764,6 +840,8 @@ def voice_capabilities(server_config: Mapping[str, Any] | None = None) -> dict[s
             "supports_language": False,
             "supports_keyterms": False,
             "supports_speed": True,
+            "credential_source": openai_cred_source,
+            "can_manage_credentials": manage_allowed,
         },
         {
             "id": PROVIDER_ELEVENLABS,
@@ -781,6 +859,8 @@ def voice_capabilities(server_config: Mapping[str, Any] | None = None) -> dict[s
             "supports_language": False,
             "supports_keyterms": False,
             "supports_speed": True,
+            "credential_source": elevenlabs_cred_source,
+            "can_manage_credentials": manage_allowed,
         },
     ]
 

@@ -78,6 +78,8 @@ const mocks = vi.hoisted(() => ({
           supports_language: true,
           supports_keyterms: true,
           supports_speed: false,
+          credential_source: "env" as const,
+          can_manage_credentials: true,
         },
         {
           id: "elevenlabs",
@@ -95,6 +97,8 @@ const mocks = vi.hoisted(() => ({
           supports_language: true,
           supports_keyterms: true,
           supports_speed: false,
+          credential_source: "none" as const,
+          can_manage_credentials: true,
         },
       ],
       synthesis_providers: [
@@ -209,6 +213,74 @@ describe("SettingsVoiceSection", () => {
       const saved = readVoicePreferences();
       expect(saved.cloud_opt_in).toBe(true);
       expect(saved.stt_keyterms).toEqual(["Omnigent", "Keel", "pytest"]);
+    });
+  });
+
+  it("saves and removes a write-only provider API key in Settings without reload", async () => {
+    const withElevenLabsReady = {
+      ...mocks.serverInfo.voice,
+      transcription_providers: mocks.serverInfo.voice.transcription_providers.map((p) =>
+        p.id === "elevenlabs"
+          ? {
+              ...p,
+              available: true,
+              unavailable_reason: null,
+              credential_source: "keychain" as const,
+            }
+          : p,
+      ),
+      synthesis_providers: mocks.serverInfo.voice.synthesis_providers.map((p) =>
+        p.id === "elevenlabs"
+          ? {
+              ...p,
+              available: true,
+              unavailable_reason: null,
+              credential_source: "keychain" as const,
+            }
+          : p,
+      ),
+    };
+
+    mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/v1/voice/providers/elevenlabs/credential" && init?.method === "PUT") {
+        return { ok: true, json: async () => withElevenLabsReady };
+      }
+      if (path === "/v1/voice/providers/elevenlabs/credential" && init?.method === "DELETE") {
+        return { ok: true, json: async () => mocks.serverInfo.voice };
+      }
+      if (path === "/v1/voice/capabilities") {
+        return { ok: true, json: async () => mocks.serverInfo.voice };
+      }
+      if (path === "/v1/settings/voice") {
+        return { ok: true, json: async () => DEFAULT_VOICE_PREFERENCES };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/settings/voice"]}>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(screen.getByTestId("voice-api-key-configure-elevenlabs"));
+    fireEvent.change(screen.getByTestId("voice-api-key-input-elevenlabs"), {
+      target: { value: "sk_elevenlabs_secret_123456" },
+    });
+    fireEvent.click(screen.getByTestId("voice-api-key-save-elevenlabs"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("voice-provider-status-elevenlabs")).toHaveTextContent("Ready");
+      expect(screen.getByTestId("voice-provider-status-elevenlabs")).toHaveTextContent(
+        "Saved in server secret store",
+      );
+    });
+
+    fireEvent.click(screen.getByTestId("voice-api-key-remove-elevenlabs"));
+    await waitFor(() => {
+      expect(screen.getByTestId("voice-provider-status-elevenlabs")).toHaveTextContent(
+        "Unavailable",
+      );
     });
   });
 });

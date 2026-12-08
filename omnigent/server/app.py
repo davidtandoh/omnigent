@@ -4420,6 +4420,7 @@ def create_app(
     app.include_router(
         create_voice_router(
             auth_provider=auth_provider,
+            permission_store=permission_store,
             server_config=resolved_server_config,
             user_settings_store=user_settings_store,
         ),

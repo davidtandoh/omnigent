@@ -107,6 +107,8 @@ export interface VoiceProviderCapability {
   supports_language: boolean;
   supports_keyterms: boolean;
   supports_speed: boolean;
+  credential_source?: "keychain" | "env" | "config" | "none";
+  can_manage_credentials?: boolean;
 }
 
 export interface VoiceRoleCapability {
@@ -728,6 +730,14 @@ function parseVoiceProvider(raw: unknown): VoiceProviderCapability | null {
     supports_language: item.supports_language === true,
     supports_keyterms: item.supports_keyterms === true,
     supports_speed: item.supports_speed === true,
+    credential_source:
+      item.credential_source === "keychain" ||
+      item.credential_source === "env" ||
+      item.credential_source === "config" ||
+      item.credential_source === "none"
+        ? item.credential_source
+        : undefined,
+    can_manage_credentials: item.can_manage_credentials === true,
   };
 }
 

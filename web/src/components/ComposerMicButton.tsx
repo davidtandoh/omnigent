@@ -7,7 +7,11 @@ import { useIsCoarsePointer } from "@/hooks/useIsCoarsePointer";
 import { useVoiceDictationHotkey, VOICE_DICTATION_KEYS } from "@/hooks/useVoiceDictationHotkey";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { DictationBusyError, DictationSession, type DictationStartOptions } from "@/lib/dictation";
-import { resolveEffectiveStt, useVoicePreferences } from "@/lib/voicePreferences";
+import {
+  resolveEffectiveStt,
+  useLiveVoiceCapabilities,
+  useVoicePreferences,
+} from "@/lib/voicePreferences";
 import {
   isElectronShell,
   isIOSShell,
@@ -173,7 +177,9 @@ function ComposerMicButtonImpl(
   const [systemDictationBridge] = useState(supportsSystemDictation);
   const serverInfo = useServerInfo();
   const voicePrefs = useVoicePreferences();
-  const voiceCaps = serverInfo !== "loading" ? (serverInfo.voice ?? null) : null;
+  const voiceCaps = useLiveVoiceCapabilities(
+    serverInfo !== "loading" ? (serverInfo.voice ?? null) : null,
+  );
   const effectiveStt = resolveEffectiveStt(voicePrefs, voiceCaps);
   const explicitServerProvider =
     effectiveStt.provider !== "auto" && effectiveStt.provider !== "browser";

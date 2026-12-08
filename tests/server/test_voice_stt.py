@@ -44,6 +44,13 @@ from omnigent.server.voice_stt import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_voice_secret_store(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    """Keep voice credential tests hermetic from the host OS keychain."""
+    monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "omnigent-config"))
+
+
 class _ScriptedFakeWs:
     """In-memory async WebSocket stand-in for deterministic STT protocol tests."""
 

@@ -21,10 +21,11 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.debug_logging import debug_event
-from omnigent.server.auth import AuthProvider
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.auth import AuthProvider, effective_admin, local_single_user_enabled
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.voice import (
     DEFAULT_SANITIZE_MODE,
@@ -34,9 +35,12 @@ from omnigent.server.voice import (
     MAX_TTS_SPEED,
     MIN_TTS_SPEED,
     PROVIDER_BROWSER,
+    VOICE_SECRET_NAMES,
     default_voice_settings,
+    delete_voice_credential,
     load_voice_config,
     normalize_voice_settings,
+    store_voice_credential,
     voice_capabilities,
 )
 from omnigent.server.voice_stt import VoiceProviderError
@@ -45,6 +49,7 @@ from omnigent.server.voice_tts import (
     SynthesisRequest,
     resolve_tts_provider,
 )
+from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.user_settings_store import UserSettingsStore
 
 _logger = logging.getLogger(__name__)
@@ -106,9 +111,32 @@ def _http_status_for_voice_error(code: str) -> int:
     return 502
 
 
+class VoiceCredentialPayload(BaseModel):
+    """Write-only API key update payload for a cloud voice provider."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    api_key: str = Field(min_length=8, max_length=512)
+
+
+async def _can_manage_voice_credentials(
+    user_id: str | None,
+    auth_provider: AuthProvider | None,
+    permission_store: PermissionStore | None,
+) -> bool:
+    """Return True when the caller may manage server-wide voice provider credentials."""
+    if auth_provider is None or permission_store is None or local_single_user_enabled():
+        return True
+    if user_id is None:
+        return False
+    is_admin = await asyncio.to_thread(permission_store.is_admin, user_id)
+    return effective_admin(is_admin)
+
+
 def create_voice_router(
     *,
     auth_provider: AuthProvider | None = None,
+    permission_store: PermissionStore | None = None,
     server_config: Mapping[str, Any] | None = None,
     user_settings_store: UserSettingsStore | None = None,
     tts_provider_resolver: Callable[[str], SynthesisProvider] | None = None,
@@ -120,8 +148,81 @@ def create_voice_router(
     @router.get("/voice/capabilities")
     async def get_voice_capabilities(request: Request) -> dict[str, Any]:
         """Return sanitized voice capabilities and server-authorized profiles."""
-        require_user(request, auth_provider)
-        return voice_capabilities(server_config)
+        user_id = require_user(request, auth_provider)
+        can_manage = await _can_manage_voice_credentials(user_id, auth_provider, permission_store)
+        return await asyncio.to_thread(
+            voice_capabilities, server_config, can_manage_credentials=can_manage
+        )
+
+    @router.put("/voice/providers/{provider}/credential")
+    async def save_provider_credential(
+        request: Request,
+        provider: str,
+        body: VoiceCredentialPayload,
+    ) -> dict[str, Any]:
+        """Store a cloud voice provider API key write-only on the server."""
+        user_id = require_user(request, auth_provider)
+        can_manage = await _can_manage_voice_credentials(user_id, auth_provider, permission_store)
+        if not can_manage:
+            raise OmnigentError(
+                "Only workspace administrators can configure server voice credentials",
+                code=ErrorCode.FORBIDDEN,
+            )
+        normalized_provider = provider.strip().lower()
+        if normalized_provider not in VOICE_SECRET_NAMES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported voice credential provider: {provider!r}",
+            )
+        cfg = load_voice_config(server_config)
+        if not cfg.enabled or not cfg.allow_cloud:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Cloud voice credentials cannot be configured while cloud voice is disabled."
+                ),
+            )
+        try:
+            await asyncio.to_thread(store_voice_credential, normalized_provider, body.api_key)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _logger.info(
+            "voice provider credential updated: provider=%s",
+            normalized_provider,
+            extra=debug_event("voice_credential", phase="saved", provider=normalized_provider),
+        )
+        return await asyncio.to_thread(
+            voice_capabilities, server_config, can_manage_credentials=True
+        )
+
+    @router.delete("/voice/providers/{provider}/credential")
+    async def remove_provider_credential(
+        request: Request,
+        provider: str,
+    ) -> dict[str, Any]:
+        """Delete a stored cloud voice provider API key from the server secret store."""
+        user_id = require_user(request, auth_provider)
+        can_manage = await _can_manage_voice_credentials(user_id, auth_provider, permission_store)
+        if not can_manage:
+            raise OmnigentError(
+                "Only workspace administrators can remove server voice credentials",
+                code=ErrorCode.FORBIDDEN,
+            )
+        normalized_provider = provider.strip().lower()
+        if normalized_provider not in VOICE_SECRET_NAMES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported voice credential provider: {provider!r}",
+            )
+        await asyncio.to_thread(delete_voice_credential, normalized_provider)
+        _logger.info(
+            "voice provider credential removed: provider=%s",
+            normalized_provider,
+            extra=debug_event("voice_credential", phase="removed", provider=normalized_provider),
+        )
+        return await asyncio.to_thread(
+            voice_capabilities, server_config, can_manage_credentials=True
+        )
 
     @router.get("/settings/voice")
     async def get_voice_settings(request: Request) -> dict[str, Any]:

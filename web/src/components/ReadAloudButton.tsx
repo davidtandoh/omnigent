@@ -11,7 +11,11 @@ import {
   supportsBrowserSpeechSynthesis,
   useReadAloudState,
 } from "@/lib/readAloud";
-import { resolveEffectiveTts, useVoicePreferences } from "@/lib/voicePreferences";
+import {
+  resolveEffectiveTts,
+  useLiveVoiceCapabilities,
+  useVoicePreferences,
+} from "@/lib/voicePreferences";
 
 export interface ReadAloudButtonProps {
   /** Stable identifier for this assistant reply (used to coordinate active playback). */
@@ -31,7 +35,9 @@ export function ReadAloudButton({ messageId, text }: ReadAloudButtonProps) {
   const serverInfo = useServerInfo();
   const voicePrefs = useVoicePreferences();
   const readAloud = useReadAloudState();
-  const voiceCaps = serverInfo !== "loading" ? (serverInfo.voice ?? null) : null;
+  const voiceCaps = useLiveVoiceCapabilities(
+    serverInfo !== "loading" ? (serverInfo.voice ?? null) : null,
+  );
   const selection = resolveEffectiveTts(voicePrefs, voiceCaps);
 
   const isActive = readAloud.activeId === messageId;

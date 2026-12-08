@@ -51,6 +51,21 @@ class _FixedUserAuthProvider:
         return self._user_id
 
 
+class _StubPermissionStore:
+    def __init__(self, admins: set[str]) -> None:
+        self._admins = admins
+
+    def is_admin(self, user_id: str) -> bool:
+        return user_id in self._admins
+
+
+@pytest.fixture(autouse=True)
+def _isolate_voice_secret_store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep voice credential tests hermetic from the host OS keychain."""
+    monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "omnigent-config"))
+
+
 class _FakeAsyncSTTStream:
     """In-memory AsyncDictationStreamHandle for route-level WS contract tests."""
 
@@ -376,3 +391,84 @@ def test_voice_settings_persistence_round_trip(tmp_path: Path) -> None:
         reloaded = tc.get("/v1/settings/voice")
         assert reloaded.status_code == 200
         assert reloaded.json() == data
+
+
+def test_voice_provider_credential_write_only_lifecycle_and_admin_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Write-only credential endpoints save/remove keys immediately and gate non-admins."""
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    monkeypatch.delenv(OPENAI_API_KEY_ENV, raising=False)
+    monkeypatch.delenv(ELEVENLABS_API_KEY_ENV, raising=False)
+    monkeypatch.delenv(ALLOW_CLOUD_ENV, raising=False)
+    monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
+
+    # Admin / single-user can configure and remove keys without restart.
+    admin_app = FastAPI()
+    admin_app.include_router(
+        create_voice_router(
+            auth_provider=_FixedUserAuthProvider("admin-user"),
+            permission_store=_StubPermissionStore({"admin-user"}),  # type: ignore[arg-type]
+        ),
+        prefix="/v1",
+    )
+    with TestClient(admin_app) as tc:
+        before = tc.get("/v1/voice/capabilities").json()
+        openai_before = next(
+            p for p in before["transcription_providers"] if p["id"] == PROVIDER_OPENAI
+        )
+        assert openai_before["available"] is False
+        assert openai_before["credential_source"] == "none"
+        assert openai_before["can_manage_credentials"] is True
+
+        secret = "sk-live-write-only-test-key-987654321"
+        saved_resp = tc.put(
+            "/v1/voice/providers/openai/credential",
+            json={"api_key": secret},
+        )
+        assert saved_resp.status_code == 200
+        assert secret not in saved_resp.text
+        openai_after = next(
+            p for p in saved_resp.json()["transcription_providers"] if p["id"] == PROVIDER_OPENAI
+        )
+        assert openai_after["available"] is True
+        assert openai_after["credential_source"] == "keychain"
+
+        # Invalid provider name fails closed.
+        bad = tc.put(
+            "/v1/voice/providers/unknown/credential",
+            json={"api_key": secret},
+        )
+        assert bad.status_code == 400
+
+        # Deleting removes the stored key immediately.
+        deleted_resp = tc.delete("/v1/voice/providers/openai/credential")
+        assert deleted_resp.status_code == 200
+        openai_deleted = next(
+            p for p in deleted_resp.json()["transcription_providers"] if p["id"] == PROVIDER_OPENAI
+        )
+        assert openai_deleted["available"] is False
+        assert openai_deleted["credential_source"] == "none"
+
+    # Non-admin in multi-user deployment cannot manage server credentials.
+    member_app = FastAPI()
+    member_app.include_router(
+        create_voice_router(
+            auth_provider=_FixedUserAuthProvider("regular-member"),
+            permission_store=_StubPermissionStore({"admin-user"}),  # type: ignore[arg-type]
+        ),
+        prefix="/v1",
+    )
+    with TestClient(member_app, raise_server_exceptions=True) as tc:
+        caps = tc.get("/v1/voice/capabilities").json()
+        openai_member = next(
+            p for p in caps["transcription_providers"] if p["id"] == PROVIDER_OPENAI
+        )
+        assert openai_member["can_manage_credentials"] is False
+        with pytest.raises(OmnigentError) as exc:
+            tc.put(
+                "/v1/voice/providers/openai/credential",
+                json={"api_key": "sk-blocked-member-key-123456"},
+            )
+        assert exc.value.code == ErrorCode.FORBIDDEN

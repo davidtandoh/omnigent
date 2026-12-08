@@ -5,11 +5,13 @@ import { toast } from "sonner";
 import {
   CheckCircle2Icon,
   CloudIcon,
+  KeyRoundIcon,
   Loader2Icon,
   MicIcon,
   RefreshCwIcon,
   ShieldAlertIcon,
   SquareIcon,
+  Trash2Icon,
   Volume2Icon,
 } from "lucide-react";
 import { SettingsGroup } from "@/components/SettingsGroup";
@@ -25,15 +27,18 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import type { VoiceCapabilities, VoiceProfileCapability } from "@/lib/capabilities";
+import type { VoiceProfileCapability } from "@/lib/capabilities";
 import { startReadAloud, stopReadAloud, useReadAloudState } from "@/lib/readAloud";
 import {
   fetchVoiceCapabilities,
   fetchVoiceSettings,
   findProvider,
   isCloudVoiceProvider,
+  removeVoiceProviderCredential,
+  saveVoiceProviderCredential,
   saveVoiceSettings,
   unavailableReasonText,
+  useLiveVoiceCapabilities,
   useVoicePreferences,
   writeVoicePreferences,
   type VoicePreferences,
@@ -67,6 +72,30 @@ const TEST_READ_ALOUD_ID = "settings-voice-test";
 const TEST_READ_ALOUD_SAMPLE =
   "Omnigent read aloud is ready. Code blocks and secrets are skipped automatically when speech-safe formatting is enabled.";
 
+const CREDENTIAL_HINTS: Record<string, { placeholder: string; note: string }> = {
+  openai: {
+    placeholder: "sk-…",
+    note: "OpenAI Platform API key (supports API orgs linked to ChatGPT Pro credits). Stored write-only in the server secret store.",
+  },
+  elevenlabs: {
+    placeholder: "sk_…",
+    note: "ElevenLabs API key (xi-api-key). Stored write-only in the server secret store.",
+  },
+};
+
+function credentialSourceLabel(source: string | undefined): string | null {
+  switch (source) {
+    case "keychain":
+      return "Saved in server secret store";
+    case "env":
+      return "From server environment";
+    case "config":
+      return "From server config";
+    default:
+      return null;
+  }
+}
+
 /**
  * Voice Settings section (``/settings/voice``).
  *
@@ -79,14 +108,15 @@ export function SettingsVoiceSection() {
   const prefs = useVoicePreferences();
   const readAloud = useReadAloudState();
 
-  const initialCaps = serverInfo !== "loading" ? (serverInfo.voice ?? null) : null;
-  const [liveCaps, setLiveCaps] = useState<VoiceCapabilities | null>(initialCaps);
+  const bootCaps = serverInfo !== "loading" ? (serverInfo.voice ?? null) : null;
+  const caps = useLiveVoiceCapabilities(bootCaps);
   const [refreshing, setRefreshing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [languageDraft, setLanguageDraft] = useState(prefs.stt_language ?? "");
   const [keytermsDraft, setKeytermsDraft] = useState(prefs.stt_keyterms.join(", "));
-
-  const caps = liveCaps ?? initialCaps;
+  const [editingKeyProvider, setEditingKeyProvider] = useState<string | null>(null);
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [keyBusyProvider, setKeyBusyProvider] = useState<string | null>(null);
 
   useEffect(() => {
     setLanguageDraft(prefs.stt_language ?? "");
@@ -99,12 +129,11 @@ export function SettingsVoiceSection() {
   useEffect(() => {
     let active = true;
     void (async () => {
-      const [remoteCaps, remoteSettings] = await Promise.all([
+      const [, remoteSettings] = await Promise.all([
         fetchVoiceCapabilities(),
         fetchVoiceSettings(),
       ]);
       if (!active) return;
-      if (remoteCaps) setLiveCaps(remoteCaps);
       if (remoteSettings) {
         setLanguageDraft(remoteSettings.stt_language ?? "");
         setKeytermsDraft(remoteSettings.stt_keyterms.join(", "));
@@ -130,10 +159,47 @@ export function SettingsVoiceSection() {
   const refreshCapabilities = useCallback(async () => {
     setRefreshing(true);
     try {
-      const next = await fetchVoiceCapabilities();
-      if (next) setLiveCaps(next);
+      await fetchVoiceCapabilities();
     } finally {
       setRefreshing(false);
+    }
+  }, []);
+
+  const handleSaveApiKey = useCallback(
+    async (providerId: string) => {
+      const trimmed = apiKeyDraft.trim();
+      if (trimmed.length < 8) {
+        toast.error("API key looks too short.");
+        return;
+      }
+      setKeyBusyProvider(providerId);
+      try {
+        await saveVoiceProviderCredential(providerId, trimmed);
+        setApiKeyDraft("");
+        setEditingKeyProvider(null);
+        toast.success(
+          `${providerId === "openai" ? "OpenAI" : "ElevenLabs"} API key saved on server.`,
+        );
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Failed to save API key.");
+      } finally {
+        setKeyBusyProvider(null);
+      }
+    },
+    [apiKeyDraft],
+  );
+
+  const handleRemoveApiKey = useCallback(async (providerId: string) => {
+    setKeyBusyProvider(providerId);
+    try {
+      await removeVoiceProviderCredential(providerId);
+      setApiKeyDraft("");
+      setEditingKeyProvider(null);
+      toast.success(`Saved ${providerId === "openai" ? "OpenAI" : "ElevenLabs"} API key removed.`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to remove API key.");
+    } finally {
+      setKeyBusyProvider(null);
     }
   }, []);
 
@@ -271,10 +337,96 @@ export function SettingsVoiceSection() {
                 <p className="text-xs text-muted-foreground">
                   {roles.join(" + ")} · {item.data_destination}
                 </p>
+                {credentialSourceLabel(item.credential_source) && (
+                  <p className="text-xs text-muted-foreground">
+                    {credentialSourceLabel(item.credential_source)}
+                  </p>
+                )}
                 {!ready && (
                   <p className="text-xs text-muted-foreground">
                     {unavailableReasonText(item.unavailable_reason, pid)}
                   </p>
+                )}
+                {item.external_data && item.can_manage_credentials && (
+                  <div className="mt-1.5 border-t border-border/60 pt-2">
+                    {editingKeyProvider === pid ? (
+                      <div className="flex flex-col gap-2">
+                        <Input
+                          type="password"
+                          autoComplete="off"
+                          spellCheck={false}
+                          placeholder={CREDENTIAL_HINTS[pid]?.placeholder ?? "Paste API key"}
+                          value={apiKeyDraft}
+                          onChange={(e) => setApiKeyDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") void handleSaveApiKey(pid);
+                            if (e.key === "Escape") {
+                              setEditingKeyProvider(null);
+                              setApiKeyDraft("");
+                            }
+                          }}
+                          disabled={keyBusyProvider === pid}
+                          data-testid={`voice-api-key-input-${pid}`}
+                        />
+                        <p className="text-[11px] text-muted-foreground">
+                          {CREDENTIAL_HINTS[pid]?.note}
+                        </p>
+                        <div className="flex items-center gap-2">
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={keyBusyProvider === pid || apiKeyDraft.trim().length < 8}
+                            onClick={() => void handleSaveApiKey(pid)}
+                            data-testid={`voice-api-key-save-${pid}`}
+                          >
+                            {keyBusyProvider === pid ? "Saving…" : "Save key"}
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={keyBusyProvider === pid}
+                            onClick={() => {
+                              setEditingKeyProvider(null);
+                              setApiKeyDraft("");
+                            }}
+                          >
+                            Cancel
+                          </Button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={keyBusyProvider === pid}
+                          onClick={() => {
+                            setEditingKeyProvider(pid);
+                            setApiKeyDraft("");
+                          }}
+                          data-testid={`voice-api-key-configure-${pid}`}
+                        >
+                          <KeyRoundIcon className="mr-1.5 size-3.5" />
+                          {ready ? "Replace API key" : "Configure API key"}
+                        </Button>
+                        {item.credential_source === "keychain" && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={keyBusyProvider === pid}
+                            onClick={() => void handleRemoveApiKey(pid)}
+                            data-testid={`voice-api-key-remove-${pid}`}
+                          >
+                            <Trash2Icon className="mr-1 size-3.5" />
+                            Remove saved key
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             );

@@ -123,10 +123,36 @@ export function normalizeVoicePreferences(raw: unknown): VoicePreferences {
 }
 
 let cachedPrefs: VoicePreferences | null = null;
+let liveCapabilities: VoiceCapabilities | null = null;
 const listeners = new Set<() => void>();
+const capListeners = new Set<() => void>();
 
 function notifyListeners(): void {
   for (const listener of listeners) listener();
+}
+
+export function setLiveVoiceCapabilities(caps: VoiceCapabilities | null): void {
+  liveCapabilities = caps;
+  for (const listener of capListeners) listener();
+}
+
+function subscribeLiveCapabilities(listener: () => void): () => void {
+  capListeners.add(listener);
+  return () => {
+    capListeners.delete(listener);
+  };
+}
+
+/** Return the latest live voice capabilities, falling back to boot ``/v1/info``. */
+export function useLiveVoiceCapabilities(
+  bootCaps: VoiceCapabilities | null | undefined,
+): VoiceCapabilities | null {
+  const live = useSyncExternalStore(
+    subscribeLiveCapabilities,
+    () => liveCapabilities,
+    () => null,
+  );
+  return live ?? bootCaps ?? null;
 }
 
 export function readVoicePreferences(): VoicePreferences {
@@ -162,7 +188,9 @@ export function writeVoicePreferences(next: VoicePreferences): VoicePreferences 
 
 export function resetVoicePreferencesCache(): void {
   cachedPrefs = null;
+  liveCapabilities = null;
   notifyListeners();
+  for (const listener of capListeners) listener();
 }
 
 function subscribeVoicePreferences(listener: () => void): () => void {
@@ -229,10 +257,70 @@ export async function fetchVoiceCapabilities(): Promise<VoiceCapabilities | null
   try {
     const res = await hostFetch("/v1/voice/capabilities", undefined, { hostless: true });
     if (!res.ok) return null;
-    return parseVoiceCapabilities(await res.json());
+    const caps = parseVoiceCapabilities(await res.json());
+    if (caps) setLiveVoiceCapabilities(caps);
+    return caps;
   } catch {
     return null;
   }
+}
+
+/**
+ * Save a cloud voice provider API key write-only in the server's secret store
+ * (OS keychain / 0600 file). The key is never persisted client-side or echoed back.
+ */
+export async function saveVoiceProviderCredential(
+  providerId: string,
+  apiKey: string,
+): Promise<VoiceCapabilities> {
+  const res = await hostFetch(
+    `/v1/voice/providers/${encodeURIComponent(providerId)}/credential`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ api_key: apiKey.trim() }),
+    },
+    { hostless: true },
+  );
+  if (!res.ok) {
+    let detail = `Failed to save API key (${res.status})`;
+    try {
+      const body = (await res.json()) as { detail?: unknown };
+      if (typeof body.detail === "string" && body.detail.trim()) detail = body.detail;
+    } catch {
+      // Non-JSON error body.
+    }
+    throw new Error(detail);
+  }
+  const caps = parseVoiceCapabilities(await res.json());
+  if (!caps) throw new Error("Server returned invalid voice capabilities.");
+  setLiveVoiceCapabilities(caps);
+  return caps;
+}
+
+/** Remove a saved cloud voice provider API key from the server's secret store. */
+export async function removeVoiceProviderCredential(
+  providerId: string,
+): Promise<VoiceCapabilities> {
+  const res = await hostFetch(
+    `/v1/voice/providers/${encodeURIComponent(providerId)}/credential`,
+    { method: "DELETE" },
+    { hostless: true },
+  );
+  if (!res.ok) {
+    let detail = `Failed to remove API key (${res.status})`;
+    try {
+      const body = (await res.json()) as { detail?: unknown };
+      if (typeof body.detail === "string" && body.detail.trim()) detail = body.detail;
+    } catch {
+      // Non-JSON error body.
+    }
+    throw new Error(detail);
+  }
+  const caps = parseVoiceCapabilities(await res.json());
+  if (!caps) throw new Error("Server returned invalid voice capabilities.");
+  setLiveVoiceCapabilities(caps);
+  return caps;
 }
 
 export interface EffectiveSttSelection {
