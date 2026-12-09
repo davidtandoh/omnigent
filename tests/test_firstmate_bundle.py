@@ -736,3 +736,58 @@ async def test_protected_scope_guard_checks_sys_session_send_workspace(
             },
         )
         assert (verdict_bad.action, verdict_bad.policy_name) == ("deny", "protected_scope_guard")
+
+
+async def test_merge_authority_guard_blocks_fm_pr_merge_script_in_ask_mode(
+    desk: AgentSpec,
+) -> None:
+    assert desk.guardrails
+    policy = next(p for p in desk.guardrails.policies if p.name == "merge_authority_guard")
+    assert isinstance(policy, FunctionPolicySpec)
+    ask = replace(policy, function=replace(policy.function, arguments={"mode": "ask"}))
+    gate = RunnerToolPolicyGate.from_spec(
+        replace(desk, guardrails=replace(desk.guardrails, policies=[ask]))
+    )
+    pr_url = "https://github.com/davidtandoh/firstmate/pull/1"
+    for cmd in (
+        f"./bin/fm-pr-merge.sh {pr_url}",
+        f"bash bin/fm-pr-merge.sh {pr_url}",
+        f"/Users/test/workspace/firstmate/bin/fm-pr-merge.sh {pr_url}",
+    ):
+        verdict = await gate.evaluate_tool_call("Bash", {"command": cmd})
+        assert (verdict.action, verdict.policy_name) == ("deny", "merge_authority_guard")
+
+    wrapped = await gate.evaluate_tool_call(
+        "Bash", {"command": f"bash -c 'gh pr merge {pr_url} --merge'"}
+    )
+    assert (wrapped.action, wrapped.policy_name) == ("ask", "merge_authority_guard")
+
+
+async def test_protected_scope_guard_blocks_firstmate_state_dir(
+    gate: RunnerToolPolicyGate, tmp_path: Path
+) -> None:
+    fm_home = tmp_path / "firstmate"
+    (fm_home / "state").mkdir(parents=True)
+    (fm_home / "data").mkdir()
+    custom_home = tmp_path / "custom-desk-home"
+    (custom_home / "data").mkdir(parents=True)
+    (custom_home / "projects").mkdir()
+    (custom_home / "state").mkdir()
+    unrelated = tmp_path / "unrelated-repo"
+    (unrelated / "state").mkdir(parents=True)
+
+    for forbidden_tool, forbidden_args in (
+        ("write_file", {"path": str(fm_home / "state" / "lock"), "content": "x"}),
+        ("sys_os_write", {"path": str(custom_home / "state" / "pid"), "content": "1"}),
+        ("Bash", {"command": f"touch '{fm_home / 'state' / 'lock'}'"}),
+        ("Bash", {"command": f"echo hi > '{custom_home / 'state' / 'lock'}'"}),
+    ):
+        verdict = await gate.evaluate_tool_call(forbidden_tool, forbidden_args)
+        assert (verdict.action, verdict.policy_name) == ("deny", "protected_scope_guard")
+
+    for allowed_tool, allowed_args in (
+        ("write_file", {"path": str(fm_home / "data" / "handoff.md"), "content": "ok"}),
+        ("write_file", {"path": str(unrelated / "state" / "foo.txt"), "content": "ok"}),
+    ):
+        verdict = await gate.evaluate_tool_call(allowed_tool, allowed_args)
+        assert verdict.action == "allow"

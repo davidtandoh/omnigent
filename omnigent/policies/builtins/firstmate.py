@@ -119,6 +119,10 @@ def _invocations(command: str, depth: int = 0) -> Iterator[list[str]]:
             yield argv
 
 
+def _is_fm_pr_merge_script(argv: list[str]) -> bool:
+    return bool(argv) and os.path.basename(argv[0]) == "fm-pr-merge.sh"
+
+
 def _is_merge(argv: list[str]) -> bool:
     program = os.path.basename(argv[0])
     if program == "git":
@@ -179,8 +183,16 @@ def merge_authority_guard(*, mode: str = "human_only") -> PolicyCallable:
                 canonical = _canonical_tool_name(tool, _DEFAULT_TOOL_PREFIXES)
                 if "merge" not in canonical:
                     return _ALLOW
-            elif not any(_is_merge(argv) for argv in _invocations(_command(tool, args))):
-                return _ALLOW
+            else:
+                invocations = list(_invocations(_command(tool, args)))
+                if any(_is_fm_pr_merge_script(argv) for argv in invocations):
+                    return _deny(
+                        "bin/fm-pr-merge.sh mutates Bash Firstmate state and bypasses "
+                        "Omnigent merge approval. Run ./bin/fm-pr-preflight.sh and "
+                        "top-level gh pr merge instead."
+                    )
+                if not any(_is_merge(argv) for argv in invocations):
+                    return _ALLOW
         except ValueError:
             return _deny("Cannot determine merge authority for this shell command.")
         if mode == "ask":
@@ -254,6 +266,21 @@ def _is_same_or_under(path: Path, root: Path) -> bool:
     return False
 
 
+def _is_firstmate_state_path(path: Path) -> bool:
+    """Return True when path targets a Firstmate operational home's state/ dir."""
+    for candidate in (path, *path.parents):
+        if candidate.name.casefold() != "state":
+            continue
+        parent = candidate.parent
+        if parent.name.casefold() in {"firstmate", "firstmate-k8"}:
+            return True
+        if (parent / "data").is_dir() and (
+            (parent / "projects").is_dir() or (parent / "omnigent" / "config.yaml").is_file()
+        ):
+            return True
+    return False
+
+
 def _protected_paths(targets: set[Path]) -> bool:
     if len(targets) > _MAX_SCOPE_PATHS:
         raise ValueError("Too many scope targets")
@@ -266,6 +293,8 @@ def _protected_paths(targets: set[Path]) -> bool:
         if _ORG.search(str(path)):
             return True
         if on_station and _is_same_or_under(path, station_infra):
+            return True
+        if _is_firstmate_state_path(path):
             return True
         for parent in (path, *path.parents):
             if parent in visited:
