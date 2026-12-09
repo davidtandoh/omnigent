@@ -1,5 +1,7 @@
 import {
   forwardRef,
+  useCallback,
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -7,6 +9,7 @@ import {
   type ComponentPropsWithoutRef,
   type KeyboardEvent,
   type ReactNode,
+  type Ref,
   type RefObject,
 } from "react";
 import { ArrowUpIcon, Loader2Icon, SquareIcon } from "lucide-react";
@@ -110,14 +113,27 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
     keyboard,
     slots,
     actions,
+    onPointerDownCapture,
     onFocusCapture,
     onBlurCapture,
     ...props
   },
   ref,
 ) {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const setRoot = useCallback(
+    (element: HTMLDivElement | null) => {
+      rootRef.current = element;
+      assignRef(ref, element);
+    },
+    [ref],
+  );
   const isMobile = useIsMobileViewport();
   const [focusWithin, setFocusWithin] = useState(false);
+  const { pointerActionActiveRef, armPointerAction } = useComposerActionPointerGuard(
+    rootRef,
+    setFocusWithin,
+  );
   const [uncontrolledValue, setUncontrolledValue] = useState(input.defaultValue ?? "");
   const expanded =
     focusWithin ||
@@ -132,7 +148,7 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
   useCollapsedComposerLabels(actionRowRef, actionWidthRef, leadingRef, trailingRef, isMobile);
   return (
     <div
-      ref={ref}
+      ref={setRoot}
       data-composer-card
       data-mobile-composer={isMobile ? (expanded ? "expanded" : "collapsed") : undefined}
       data-composer-hint-placeholder={needsHintPlaceholder || undefined}
@@ -144,19 +160,30 @@ export const ChatComposer = forwardRef<HTMLDivElement, ChatComposerProps>(functi
         className,
       )}
       {...props}
+      onPointerDownCapture={(event) => {
+        if (
+          event.target instanceof Element &&
+          event.currentTarget.contains(event.target) &&
+          event.target.closest("[data-composer-actions]")
+        ) {
+          armPointerAction();
+        }
+        onPointerDownCapture?.(event);
+      }}
       onFocusCapture={(event) => {
         // Header controls bubble through React portals outside this card.
-        if (
-          event.currentTarget.contains(event.target) &&
-          !event.target.closest('[data-composer-action="add"]')
-        ) {
+        if (hasExpandedFocusWithin(event.currentTarget, event.target)) {
           setFocusWithin(true);
         }
         onFocusCapture?.(event);
       }}
       onBlurCapture={(event) => {
         if (event.currentTarget.contains(event.target)) {
-          setFocusWithin(event.currentTarget.contains(event.relatedTarget));
+          if (hasExpandedFocusWithin(event.currentTarget, event.relatedTarget)) {
+            setFocusWithin(true);
+          } else if (!(pointerActionActiveRef.current && event.relatedTarget === null)) {
+            setFocusWithin(false);
+          }
         }
         onBlurCapture?.(event);
       }}
@@ -514,6 +541,66 @@ export const ComposerActionGroup = forwardRef<
     />
   );
 });
+
+function assignRef<T>(ref: Ref<T> | undefined, value: T | null) {
+  if (typeof ref === "function") ref(value);
+  else if (ref) ref.current = value;
+}
+
+function hasExpandedFocusWithin(root: HTMLDivElement | null, target: EventTarget | null): boolean {
+  return (
+    target instanceof Element &&
+    Boolean(root?.contains(target)) &&
+    !target.closest('[data-composer-action="add"], [data-composer-action="voice-conversation"]')
+  );
+}
+
+/**
+ * Keep mobile composer actions visible across iOS Safari's blur-before-click
+ * sequence when tapping an action button moves focus off the input with a null
+ * relatedTarget before click finishes.
+ */
+function useComposerActionPointerGuard(
+  rootRef: RefObject<HTMLDivElement | null>,
+  setFocusWithin: (next: boolean) => void,
+) {
+  const pointerActionActiveRef = useRef(false);
+  const deferredSyncTimerRef = useRef<number | null>(null);
+  const cleanupListenersRef = useRef<(() => void) | null>(null);
+
+  const clearPending = useCallback(() => {
+    if (deferredSyncTimerRef.current !== null) {
+      window.clearTimeout(deferredSyncTimerRef.current);
+      deferredSyncTimerRef.current = null;
+    }
+    cleanupListenersRef.current?.();
+    cleanupListenersRef.current = null;
+  }, []);
+
+  useEffect(() => clearPending, [clearPending]);
+
+  const armPointerAction = useCallback(() => {
+    clearPending();
+    pointerActionActiveRef.current = true;
+    const finishPointerAction = () => {
+      cleanupListenersRef.current?.();
+      cleanupListenersRef.current = null;
+      deferredSyncTimerRef.current = window.setTimeout(() => {
+        deferredSyncTimerRef.current = null;
+        pointerActionActiveRef.current = false;
+        setFocusWithin(hasExpandedFocusWithin(rootRef.current, document.activeElement));
+      }, 0);
+    };
+    window.addEventListener("pointerup", finishPointerAction, { once: true, capture: true });
+    window.addEventListener("pointercancel", finishPointerAction, { once: true, capture: true });
+    cleanupListenersRef.current = () => {
+      window.removeEventListener("pointerup", finishPointerAction, true);
+      window.removeEventListener("pointercancel", finishPointerAction, true);
+    };
+  }, [clearPending, rootRef, setFocusWithin]);
+
+  return { pointerActionActiveRef, armPointerAction };
+}
 
 export const ComposerSendButton = forwardRef<
   HTMLButtonElement,
