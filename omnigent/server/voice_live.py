@@ -38,12 +38,7 @@ from websockets.exceptions import ConnectionClosed
 from omnigent.db.db_models import current_workspace_id
 from omnigent.errors import OmnigentError
 from omnigent.harnesses.codex_native.shell_input import shell_command_from_input
-from omnigent.runtime import pending_inputs, session_stream
-
-try:
-    from omnigent.runtime import pending_elicitations
-except ImportError:
-    pending_elicitations = None  # type: ignore[assignment]
+from omnigent.runtime import pending_elicitations, pending_inputs, session_stream
 from omnigent.server.voice import (
     MAX_CONVERSATION_INSTRUCTIONS_CHARS,
     PROVIDER_OPENAI_LIVE,
@@ -97,7 +92,7 @@ _logger = logging.getLogger(__name__)
 
 
 def _next_pending_elicitation_revision(session: VoiceLiveSession) -> int:
-    revision_for = getattr(pending_elicitations, "revision_for", None)
+    revision_for: Callable[[str], int] | None = getattr(pending_elicitations, "revision_for", None)
     if callable(revision_for):
         return int(revision_for(session.target_session_id))
     return session.pending_elicitation_revision + 1

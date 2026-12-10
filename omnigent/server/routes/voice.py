@@ -9,6 +9,7 @@ import logging
 import os
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from importlib import import_module
 from typing import Any, Literal
 
 import anyio
@@ -31,6 +32,7 @@ from omnigent.debug_logging import debug_event
 from omnigent.errors import OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.auth import AuthProvider
+from omnigent.server.routes import _agent_origin
 from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._voice_policy import (
@@ -65,27 +67,31 @@ from omnigent.server.voice_tts import (
 )
 from omnigent.stores.user_settings_store import UserSettingsStore
 
+
+async def _default_require_session_scope(
+    connection: HTTPConnection, session_id: str, operation: str = "change"
+) -> None:
+    """No-op fallback when Factory agent session scoping is not installed."""
+    del connection, session_id, operation
+
+
+def _has_agent_headers(connection: HTTPConnection) -> bool:
+    return (
+        ORCHESTRATION_SOURCE_HEADER in connection.headers
+        or RUNNER_TUNNEL_TOKEN_HEADER in connection.headers
+    )
+
+
 try:
-    from omnigent.server.agent_session_scope import require_session_scope
+    require_session_scope = getattr(
+        import_module("omnigent.server.agent_session_scope"),
+        "require_session_scope",
+        _default_require_session_scope,
+    )
 except ImportError:
+    require_session_scope = _default_require_session_scope
 
-    async def require_session_scope(
-        connection: Any, session_id: str, operation: str = "change"
-    ) -> None:
-        """No-op fallback when Factory agent session scoping is not installed."""
-        del connection, session_id, operation
-
-
-try:
-    from omnigent.server.routes._agent_origin import is_agent_connection
-except ImportError:
-
-    def is_agent_connection(connection: HTTPConnection) -> bool:
-        """Whether a runner's headers mark the request as an agent's; reads no store."""
-        return (
-            ORCHESTRATION_SOURCE_HEADER in connection.headers
-            or RUNNER_TUNNEL_TOKEN_HEADER in connection.headers
-        )
+is_agent_connection = getattr(_agent_origin, "is_agent_connection", _has_agent_headers)
 
 
 _logger = logging.getLogger(__name__)
