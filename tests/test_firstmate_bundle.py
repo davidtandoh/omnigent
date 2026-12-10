@@ -208,6 +208,9 @@ async def test_scope_follows_local_checkout_identity(
     for tool, args in [
         ("sys_os_write", {"path": str(alias / "new" / "file")}),
         ("sys_os_shell", {"command": f"git -C '{checkout}' push"}),
+        ("sys_os_shell", {"command": f"git -C '{alias}' log --format='[%s]'"}),
+        ("sys_os_shell", {"command": f"grep -e '[x]' input >'{alias}/new/file'"}),
+        ("sys_os_shell", {"command": f"gh pr create --title '[x]' -F'{alias}/body'"}),
         ("sys_os_shell", {"command": f"cd '{tmp_path}' && touch unrelated-name/file"}),
         ("sys_os_shell", {"command": f"git -C '{tmp_path}' -C unrelated-name status"}),
         ("Bash", {"command": "git status", "cwd": str(alias)}),
@@ -228,6 +231,63 @@ def test_scope_reads_the_canonical_tool_name() -> None:
         }
     )
     assert result["result"] == "ALLOW"
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ('grep -E "a|b" file', "ALLOW"),
+        ('grep -n "^x$" file', "ALLOW"),
+        ('egrep -e "^x$" file', "ALLOW"),
+        ('fgrep --regexp="[x]" file', "ALLOW"),
+        ('rg "foo[0-9]" dir', "ALLOW"),
+        ('ag "foo[0-9]" dir', "ALLOW"),
+        ("sed -n 1,5p file", "ALLOW"),
+        ("sed -ne '/x$/p' file", "ALLOW"),
+        ("awk '{print $1}' file", "ALLOW"),
+        ("awk -e '{print $1}' file", "ALLOW"),
+        ('jq ".[0]" f.json', "ALLOW"),
+        ('jq -r ".[0]" f.json', "ALLOW"),
+        ('gh pr create --title "fix: thing [x]"', "ALLOW"),
+        ('gh pr create -t "fix: [x]" --body="[x]"', "ALLOW"),
+        ('gh pr edit -b "[x]"', "ALLOW"),
+        ('gh pr view 1 --jq "{a: .b}"', "ALLOW"),
+        ('gh pr view 1 -q ".[0]"', "ALLOW"),
+        ('gh pr view 1 -T "{{index .labels 0}} [x]"', "ALLOW"),
+        ('gh pr list -S "fix [x]"', "ALLOW"),
+        ('git log --format="[%s]" --grep "^x$"', "ALLOW"),
+        ('git show --pretty="format:[%s]"', "ALLOW"),
+        ('python3 -c "print(2 * 3)"', "ALLOW"),
+        ('gh pr create --title "bigspark/project [x]"', "DENY"),
+        ('cat "$UNRESOLVED_DIR/x"', "DENY"),
+        ('cat "$HOME/dir/*"', "DENY"),
+        ("rm dir/*", "DENY"),
+        ("grep -f dir/* input", "DENY"),
+        ("grep --file=dir/* input", "DENY"),
+        ("grep dir/* -e pattern", "DENY"),
+        ("grep --exclude-from dir/* pattern input", "DENY"),
+        ("sed -f script dir/*", "DENY"),
+        ("jq -f filter dir/*", "DENY"),
+        ('rg "[x]" --cwd dir/*', "DENY"),
+        ('gh pr create --title "[x]" --body-file dir/*', "DENY"),
+        ('gh pr create --title "[x]" -Fdir/*', "DENY"),
+        ("gh pr view -- --title dir/*", "DENY"),
+        ('git -C dir/* log --format="[%s]"', "DENY"),
+        ("git show -- --grep dir/*", "DENY"),
+        ("grep -e 'x$' file >dir/*", "DENY"),
+    ],
+)
+def test_scope_checks_shell_operands_by_argument_role(
+    command: str, expected: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path))
+    result = protected_scope_guard(
+        {
+            "type": "tool_call",
+            "data": {"name": "sys_os_shell", "arguments": {"command": command}},
+        }
+    )
+    assert result["result"] == expected
 
 
 def quota(status: str) -> dict[str, object]:

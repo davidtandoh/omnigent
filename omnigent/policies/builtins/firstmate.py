@@ -400,6 +400,101 @@ def _write_paths(tool: str, args: dict[str, object]) -> Iterator[str]:
 _REDIR_OPS = frozenset({"<", ">", ">>", "<>", ">|", "&>", "&>>"})
 
 
+# Only infer a positional script when all flags have known arity. For example,
+# a later grep -e turns an earlier operand into a filename.
+_GREP_SWITCHES = "EFGPRchilLnoqrsuvwxz"
+_POSITIONAL_SCRIPT_ARGS = {
+    "grep": (_GREP_SWITCHES, {"-e", "--regexp"}, {"-f", "--file"}),
+    "egrep": (_GREP_SWITCHES, {"-e", "--regexp"}, {"-f", "--file"}),
+    "fgrep": (_GREP_SWITCHES, {"-e", "--regexp"}, {"-f", "--file"}),
+    "rg": ("FHinNoqSsvwx", {"-e", "--regexp"}, {"-f", "--file"}),
+    "ag": ("FiIlLnoQsSuvwx", {"-e", "--regexp"}, {"-f", "--file"}),
+    "sed": ("Enr", {"-e", "--expression"}, {"-f", "--file"}),
+    "awk": ("", {"-e", "--source"}, {"-f", "--file"}),
+    "jq": ("acCeijMnRrSs", set(), {"-f", "--from-file"}),
+}
+_SCRIPT_LONG_SWITCHES = {
+    "--extended-regexp",
+    "--fixed-strings",
+    "--line-number",
+    "--ignore-case",
+    "--no-filename",
+    "--with-filename",
+    "--quiet",
+    "--silent",
+    "--hidden",
+    "--raw-output",
+    "--compact-output",
+    "--slurp",
+    "--null-input",
+    "--raw-input",
+}
+_GH_TEXT_OPTIONS = {
+    "--title",
+    "-t",
+    "--body",
+    "-b",
+    "--jq",
+    "-q",
+    "--template",
+    "-T",
+    "--search",
+    "-S",
+    "--message",
+    "-m",
+}
+
+
+def _classify_cli_arguments(
+    tokens: list[str],
+    text_options: set[str],
+    path_options: set[str],
+    *,
+    attached_text: tuple[str, ...] = (),
+    script_switches: str | None = None,
+) -> tuple[list[str], list[str]]:
+    """Keep uncertain operands path-checked while recognizing known text values."""
+    paths: list[str] = []
+    text: list[str] = []
+    first_operand: int | None = None
+    positional_script = script_switches is not None
+    options_ended = False
+    remaining = iter(tokens)
+    for token in remaining:
+        if options_ended or token == "-" or not token.startswith("-"):
+            if first_operand is None:
+                first_operand = len(paths)
+            paths.append(token)
+            continue
+        if token == "--":
+            options_ended = True
+            paths.append(token)
+            continue
+        option, separator, value = token.partition("=")
+        if not token.startswith("--"):
+            flags = token[1:]
+            if script_switches is not None:
+                flags = flags.lstrip(script_switches)
+                if not flags:
+                    paths.append(token)
+                    continue
+            option = "-" + flags[0]
+            value = flags[1:]
+            separator = value
+        if option in text_options or (separator and option in attached_text):
+            positional_script = False
+            text.append(value if separator else next(remaining, ""))
+        elif option in path_options:
+            positional_script = False
+            paths.extend((option, value if separator else next(remaining, "")))
+        else:
+            positional_script = positional_script and option in _SCRIPT_LONG_SWITCHES
+            paths.append(token)
+    if positional_script and first_operand is not None:
+        text.append(paths.pop(first_operand))
+    return paths, text
+
+
 def _classify_segment_tokens(tokens: list[str]) -> tuple[list[str], list[str]]:
     """Separate filesystem operands from explicit non-path arguments."""
     path_tokens: list[str] = []
@@ -442,10 +537,25 @@ def _classify_segment_tokens(tokens: list[str]) -> tuple[list[str], list[str]]:
             else:
                 path_tokens.append(token)
         return path_tokens, non_path_tokens
+    if program in _POSITIONAL_SCRIPT_ARGS:
+        switches, text_options, path_options = _POSITIONAL_SCRIPT_ARGS[program]
+        paths, text = _classify_cli_arguments(
+            rest, text_options, path_options, script_switches=switches
+        )
+        return path_tokens + paths, text
+    if program in {"gh", "gh-axi"}:
+        paths, text = _classify_cli_arguments(rest, _GH_TEXT_OPTIONS, {"-F", "--body-file"})
+        return path_tokens + paths, text
     if program == "git":
         git_argv = cmd_tokens[idx:]
         sub_idx = _git_subcommand_index(git_argv)
         subcmd = git_argv[sub_idx] if sub_idx is not None and sub_idx < len(git_argv) else ""
+        if sub_idx is not None and subcmd in {"log", "show"}:
+            # Git takes format and pretty values only with an equals sign.
+            paths, text = _classify_cli_arguments(
+                git_argv[sub_idx + 1 :], {"--grep"}, set(), attached_text=("--format", "--pretty")
+            )
+            return path_tokens + git_argv[1 : sub_idx + 1] + paths, text
         if sub_idx is not None and subcmd in {"commit", "tag"}:
             # Keep pre-subcommand git flags + subcommand itself as path tokens.
             path_tokens.extend(git_argv[1 : sub_idx + 1])
