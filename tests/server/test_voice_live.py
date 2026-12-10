@@ -36,6 +36,7 @@ from omnigent.server.voice_live import (
 )
 from omnigent.server.voice_stt import VoiceProviderError
 from omnigent.stores.user_settings_store import UserSettingsStore
+from tests._helpers.polling import poll_until_async
 
 
 class _FixedUserAuthProvider:
@@ -1556,8 +1557,8 @@ async def test_live_pre_negotiation_ttl_extension_and_per_user_cap() -> None:
     )
     assert s_alice.snapshot()["expires_in_s"] > 30
 
-    # Wait past bob's short pre-negotiation TTL (0.08s): bob expires while alice stays active.
-    await asyncio.sleep(0.15)
+    # Bob expires while Alice stays active.
+    await poll_until_async(lambda: s_bob.expired, timeout_s=2)
     with pytest.raises(VoiceProviderError) as bob_expired:
         await manager.get_session(s_bob.voice_session_id, actor_user_id="bob")
     assert bob_expired.value.code == "not_found"
@@ -2475,17 +2476,16 @@ async def test_live_connect_hydration_timeout_and_attach_time_observer() -> None
         session, {"type": "response.done", "response": {"id": "resp_notify_chat_ui"}}
     )
 
-    # 4. Material session.status transitions inject coalesced silent context (never spoken).
+    # 4. Wait for idle to confirm the observer processed both running events.
     session_stream.publish("sess_hydrate", {"type": "session.status", "status": "running"})
     session_stream.publish("sess_hydrate", {"type": "session.status", "status": "running"})
-    for _ in range(40):
-        if len(ws.sent) >= 4:
-            break
-        await asyncio.sleep(0.01)
-    await asyncio.sleep(0.03)
-    assert len(ws.sent) == 4
+    session_stream.publish("sess_hydrate", {"type": "session.status", "status": "idle"})
+    await poll_until_async(lambda: session.last_observed_status == "idle" and len(ws.sent) >= 5)
+    assert len(ws.sent) == 5
     assert ws.sent[3]["item"]["role"] == "system"
     assert "status: running" in ws.sent[3]["item"]["content"][0]["text"]
+    assert ws.sent[4]["item"]["role"] == "system"
+    assert "status: idle" in ws.sent[4]["item"]["content"][0]["text"]
     assert sum(1 for frame in ws.sent if frame["type"] == "response.create") == 1
 
     # 5. confirm_receipt system notice also uses role="system" (not role="user").

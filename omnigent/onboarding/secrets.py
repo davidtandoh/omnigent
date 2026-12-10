@@ -161,7 +161,7 @@ def _update_file_secret(name: str, value: str | None) -> None:
         write_private_file(path, json.dumps(secrets, indent=2).encode("utf-8"))
 
 
-_KEYRING_UNAVAILABLE_CODE: ErrorCode = getattr(
+_KEYRING_UNAVAILABLE_CODE: str = getattr(
     ErrorCode, "STORAGE_UNAVAILABLE", ErrorCode.INTERNAL_ERROR
 )
 

@@ -10,7 +10,7 @@ import asyncio
 import contextlib
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -18,14 +18,10 @@ import httpx
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runtime import pending_elicitations
 from omnigent.server.voice import load_voice_config
 from omnigent.server.voice_sanitize import sanitize_for_voice_context, wrap_untrusted_voice_data
 from omnigent.server.voice_stt import VoiceProviderError
-
-try:
-    from omnigent.runtime import pending_elicitations
-except ImportError:
-    pending_elicitations = None  # type: ignore[assignment]
 
 if TYPE_CHECKING:
     from omnigent.server.voice_live import VoiceDelegationReceipt, VoiceLiveManager
@@ -158,12 +154,11 @@ def _resolve_pending_elicitation_count(
     index stays authoritative so async row-decrement lag cannot revive resolved
     approvals.
     """
-    count_for = getattr(pending_elicitations, "count_for", None)
-    local_count = max(0, int(count_for(target_session_id))) if callable(count_for) else 0
+    local_count = max(0, pending_elicitations.count_for(target_session_id))
     runner_id = getattr(activity, "runner_id", None)
     if runner_id is None:
         runner_id = getattr(conv, "runner_id", None)
-    revision_for = getattr(pending_elicitations, "revision_for", None)
+    revision_for: Callable[[str], int] | None = getattr(pending_elicitations, "revision_for", None)
     if runner_id is None and callable(revision_for) and revision_for(target_session_id) > 0:
         return local_count
 
