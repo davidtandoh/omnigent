@@ -79,9 +79,30 @@ def test_parse_minimal(agent_dir: Path) -> None:
         "Bash(git status | *)",
         "Bash(echo $(date))",
         "Bash(echo `date`)",
+        "Bash(git status > /example/output)",
+        "Bash(sudo *)",
+        "Bash(bun *)",
+        "Bash(deno *)",
+        "Bash(npx *)",
+        "Bash(uv run *)",
+        "Bash(nohup *)",
+        "Bash(timeout *)",
+        "Bash(osascript *)",
+        "Bash(ssh *)",
+        "Bash(just *)",
+        "Bash(git -c *)",
+        "Bash(git -C /example -ccolor.ui=false status)",
+        "PowerShell(iex *)",
+        "PowerShell(Invoke-Expression *)",
         "Write",
         "Edit",
         "Edit(*)",
+        "Edit(//*/**)",
+        "Edit(///**)",
+        "Write(//**/*)",
+        "Edit(//[ab]*/**)",
+        "Edit(~/**)",
+        "Write(~/./*)",
         "mcp__omnigent__*",
     ],
 )
@@ -98,7 +119,15 @@ def test_parse_claude_native_rejects_unsafe_rules(tmp_path: Path, rule: str) -> 
 
 
 def test_parse_claude_native_accepts_scoped_worker_rules(tmp_path: Path) -> None:
-    rules = ["Edit(/**)", "Edit(//worktree/**)", "Edit(//desk/data/**)", "Bash(git diff *)"]
+    rules = [
+        "Edit(/**)",
+        "Edit(//worktree/**)",
+        "Edit(//desk/data/**)",
+        "Edit(~/project/**)",
+        "Bash(git diff *)",
+        "Bash(git -C /example status)",
+        "Bash(uv --version)",
+    ]
     executor_config = {"harness": "claude-native", "allowed_tools": rules}
     config = {"spec_version": 1, "executor": {"config": executor_config}}
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")

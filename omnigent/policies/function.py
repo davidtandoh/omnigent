@@ -42,7 +42,7 @@ from collections.abc import Awaitable, Callable
 from typing import Protocol, cast
 
 from omnigent.policies.base import Policy
-from omnigent.policies.builtins.orchestration import spawn_bounds
+from omnigent.policies.builtins.orchestration import spawn_bounds, worktree_guard
 from omnigent.policies.builtins.safety import detect_loop, max_tool_calls_per_session
 from omnigent.policies.schema import PolicyEvent
 from omnigent.policies.types import EvaluationContext, PolicyResult
@@ -268,7 +268,9 @@ def _build_event(ctx: EvaluationContext) -> PolicyEvent:
     return cast(PolicyEvent, event)
 
 
-def resolve_function_policy(spec: FunctionPolicySpec) -> FunctionPolicy:
+def resolve_function_policy(
+    spec: FunctionPolicySpec, *, workspace: str | None = None
+) -> FunctionPolicy:
     """
     Build a :class:`FunctionPolicy` from its spec.
 
@@ -279,6 +281,7 @@ def resolve_function_policy(spec: FunctionPolicySpec) -> FunctionPolicy:
 
     :param spec: Parsed :class:`FunctionPolicySpec` from the
         YAML policies block.
+    :param workspace: Recorded session workspace for workspace-bound policies.
     :returns: A :class:`FunctionPolicy` ready to evaluate.
     :raises ImportError: If the dotted path cannot be
         imported.
@@ -306,7 +309,9 @@ def resolve_function_policy(spec: FunctionPolicySpec) -> FunctionPolicy:
     # positional parameters (only keyword-with-defaults), it's a
     # factory — call it to produce the evaluator. Direct callables
     # (e.g. ``ask_on_os_tools(event)``) have a required first param.
-    if func_ref.arguments is not None:
+    if target is worktree_guard:
+        callable_obj = target(**{**(func_ref.arguments or {}), "session_workspace": workspace})
+    elif func_ref.arguments is not None:
         callable_obj = target(**func_ref.arguments)
     elif _has_no_required_params(target):
         # Factory with all-default params — invoke to get evaluator.

@@ -458,17 +458,20 @@ policies:
 This policy checks file write and edit tools, including Claude Code's
 absolute `file_path` arguments. It resolves the target and permits writes
 inside the session workspace or an `extra_roots` directory. A relative
-target resolves from the recorded session workspace. If the workspace is
-missing or unavailable, the policy denies writes. The evaluator needs access
-to the worker's filesystem to resolve workspace paths and symlinks.
+target resolves from the recorded session workspace. The policy requires an
+absolute workspace path that matches its real path. It checks the workspace
+when building the policy and checks for missing directories and symlinked
+components on each write. The evaluator needs access to the worker's
+filesystem for these checks.
 
-Configure each extra root as an exact canonical directory. For scratchpads,
-supply only the path of this session's scratchpad, if known. Use the real path
-if the platform provides aliases such as `/tmp` on macOS. The policy rejects
-wildcards, filesystem roots, the server home directory, and traversal
-components. A missing root or a symlink in any root component grants no
-access. This policy covers file tools. Shell commands follow the applicable
-shell rules and policies.
+Configure each extra root as an exact absolute directory. For scratchpads,
+supply only the path of this session's scratchpad, if known. The policy rejects
+wildcards, the filesystem root, the server home directory and its ancestors,
+and traversal components. It logs a warning when it skips a missing or
+non-canonical directory or resolves the system `/tmp` alias on macOS to
+`/private/tmp`. A symlink in the pinned path revokes access through that root.
+This policy covers file tools. Shell commands follow the applicable shell
+rules and policies.
 
 ### Google Workspace
 

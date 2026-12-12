@@ -9,6 +9,8 @@ the per-turn cap broken, or a worktree escape let through).
 
 from __future__ import annotations
 
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -593,12 +595,15 @@ def test_worktree_guard_requires_recorded_workspace(
     assert _result(worktree_guard()(event, {})) == "DENY"
 
 
-@pytest.mark.parametrize("entry", ["wildcard", "filesystem-root", "home", "traversal"])
+@pytest.mark.parametrize(
+    "entry", ["wildcard", "filesystem-root", "home", "home-parent", "traversal"]
+)
 def test_worktree_guard_rejects_invalid_extra_roots(tmp_path: Path, entry: str) -> None:
     roots = {
         "wildcard": str(tmp_path / "claude-*"),
         "filesystem-root": tmp_path.anchor,
         "home": str(Path.home()),
+        "home-parent": str(Path.home().parent),
         "traversal": str(tmp_path / ".." / tmp_path.name),
     }
     with pytest.raises(ValueError, match="extra_roots"):
@@ -624,6 +629,65 @@ def test_worktree_guard_revokes_replaced_extra_root(
     original.symlink_to(moved, target_is_directory=True)
     assert _result(evaluate(event, {})) == "DENY"
     assert _result(worktree_guard(extra_roots=[str(root)])(event, {})) == "DENY"
+
+
+@pytest.mark.parametrize("replaced_component", ["workspace", "parent"])
+def test_worktree_guard_revokes_replaced_workspace(
+    tmp_path: Path, replaced_component: str
+) -> None:
+    workspace = tmp_path.resolve() / "session" / "tmp"
+    workspace.mkdir(parents=True)
+    extra_root = tmp_path.resolve() / "reports"
+    extra_root.mkdir()
+    workspace_event = _tool_call("Write", file_path=str(workspace / "notes.txt"))
+    extra_root_event = _tool_call("Write", file_path=str(extra_root / "notes.txt"))
+    for event in (workspace_event, extra_root_event):
+        event["context"] = {"workspace": str(workspace)}
+    evaluate = worktree_guard(session_workspace=str(workspace), extra_roots=[str(extra_root)])
+    assert _result(evaluate(workspace_event, {})) == "ALLOW"
+    assert _result(evaluate(extra_root_event, {})) == "ALLOW"
+
+    original = workspace if replaced_component == "workspace" else workspace.parent
+    original.rename(original.with_name(f"{original.name}-moved"))
+    original.symlink_to(Path(workspace.anchor), target_is_directory=True)
+    assert _result(evaluate(workspace_event, {})) == "DENY"
+    assert _result(evaluate(extra_root_event, {})) == "DENY"
+    rebuilt = worktree_guard(session_workspace=str(workspace), extra_roots=[str(extra_root)])
+    assert _result(rebuilt(workspace_event, {})) == "DENY"
+
+
+def test_worktree_guard_pins_workspace_when_built(tmp_path: Path) -> None:
+    workspace = tmp_path.resolve() / "workspace"
+    workspace.symlink_to(tmp_path, target_is_directory=True)
+    evaluate = worktree_guard(session_workspace=str(workspace))
+    workspace.unlink()
+    workspace.mkdir()
+
+    event = _tool_call("Write", file_path="notes.txt")
+    event["context"] = {"workspace": str(workspace)}
+    assert _result(evaluate(event, {})) == "DENY"
+
+
+def test_worktree_guard_warns_when_extra_root_is_missing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    root = tmp_path / "missing"
+    worktree_guard(extra_roots=[str(root)])
+    assert any("Skipping" in message and str(root) in message for message in caplog.messages)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS provides /tmp as a system alias")
+def test_worktree_guard_normalizes_macos_tmp_extra_root(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with tempfile.TemporaryDirectory(dir="/tmp") as root:
+        evaluate = worktree_guard(extra_roots=[root])
+        event = _tool_call("Write", file_path=str(Path(root) / "notes.txt"))
+        event["context"] = {"workspace": str(tmp_path.resolve())}
+        assert _result(evaluate(event, {})) == "ALLOW"
+        assert any(
+            str(Path(root).resolve()) in message and root in message for message in caplog.messages
+        )
 
 
 def test_worktree_guard_only_guards_writes() -> None:

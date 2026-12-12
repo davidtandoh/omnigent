@@ -9,10 +9,12 @@ The evaluators run runner-side at tool dispatch
 
 from __future__ import annotations
 
+import logging
 import posixpath
 import re
 import shlex
 import stat
+import sys
 from collections.abc import Callable, Collection
 from functools import lru_cache
 from pathlib import Path
@@ -20,6 +22,8 @@ from typing import Any, TypeAlias
 
 from omnigent.policies.builtins._shell import SHELL_TOOLS
 from omnigent.policies.builtins.safety import NATIVE_WRITE_TOOLS
+
+_logger = logging.getLogger(__name__)
 
 # Heterogeneous JSON-shaped maps — the V0 policy event + decision payloads.
 _Json: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
@@ -565,46 +569,67 @@ def headless_subagent_purpose_guard(
 
 @lru_cache(maxsize=256)
 def _canonical_extra_root(root: Path) -> Path:
-    # A rebuilt policy may reuse the canonical directory, never a symlink alias.
     canonical = root.resolve(strict=True)
-    if canonical != root or not canonical.is_dir():
-        raise ValueError("extra_roots entries must be canonical directories")
+    if not canonical.is_dir():
+        raise ValueError("extra_roots entries must be directories")
+    if canonical != root:
+        # Accept the system alias without trusting links below it on policy rebuilds.
+        if (
+            sys.platform != "darwin"
+            or not root.is_relative_to("/tmp")
+            or canonical != Path("/private/tmp") / root.relative_to("/tmp")
+        ):
+            raise ValueError("extra_roots entries must be canonical directories")
+        _logger.warning("Normalized worktree_guard extra root %s to %s", root, canonical)
     return canonical
 
 
 def _worktree_extra_roots(values: list[str] | None) -> tuple[Path, ...]:
-    """Pin exact directories without accepting aliases, anchors, or broad roots."""
+    """Pin exact directories while rejecting broad roots and traversal."""
     if not values:
         return ()
-    home = Path.home().resolve()
+    home = Path.home()
+    home_paths = (home, home.resolve())
     roots: list[Path] = []
     for value in values:
         root = Path(value)
         if (
             not root.is_absolute()
             or root == Path(root.anchor)
-            or root == home
+            or any(home_path.is_relative_to(root) for home_path in home_paths)
             or str(root) != value
             or ".." in root.parts
             or any(char in value for char in "*?[]\\")
         ):
             raise ValueError("extra_roots entries must be exact absolute subdirectories")
         try:
-            roots.append(_canonical_extra_root(root))
-        except (OSError, RuntimeError, ValueError):
-            # An absent directory or a symlink grants no write access.
+            canonical = _canonical_extra_root(root)
+        except (OSError, RuntimeError, ValueError) as exc:
+            _logger.warning("Skipping worktree_guard extra root %s: %s", root, exc)
             continue
+        if any(home_path.is_relative_to(canonical) for home_path in home_paths):
+            raise ValueError("extra_roots entries must be exact absolute subdirectories")
+        roots.append(canonical)
     return tuple(roots)
 
 
-def _worktree_contains_path(target: Path, root: Path) -> bool:
+def _is_real_directory(root: Path) -> bool:
     """Confirm the pinned directory and its ancestors still exist without symlinks."""
-    if not target.is_relative_to(root):
-        return False
     try:
         return all(stat.S_ISDIR(path.lstat().st_mode) for path in (*reversed(root.parents), root))
     except OSError:
         return False
+
+
+def _pin_workspace(location: object) -> Path | None:
+    if isinstance(location, str):
+        workspace = Path(location)
+        try:
+            if workspace.is_absolute() and workspace.resolve(strict=True) == workspace:
+                return workspace if workspace.is_dir() else None
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return None
 
 
 def _safe_worktree_path(path: str, workspace: Path, extra_roots: tuple[Path, ...]) -> bool:
@@ -617,7 +642,7 @@ def _safe_worktree_path(path: str, workspace: Path, extra_roots: tuple[Path, ...
     try:
         target = (workspace / path).resolve()
         return target.is_relative_to(workspace) or any(
-            _worktree_contains_path(target, root) for root in extra_roots
+            target.is_relative_to(root) and _is_real_directory(root) for root in extra_roots
         )
     except (OSError, RuntimeError, ValueError):
         return False
@@ -627,18 +652,22 @@ def worktree_guard(
     *,
     allowed_root: str = ".worktrees",
     extra_roots: list[str] | None = None,
+    session_workspace: str | None = None,
     deny_reason: str = "Worker writes must stay inside its worktree.",
 ) -> Callable[[_Json, _Json], _Json]:
     """
     Confine file-writing tools to the session workspace and extra directories.
 
     :param allowed_root: Label for the worktree in the denial message.
-    :param extra_roots: Exact canonical directories for this session, such as
+    :param extra_roots: Exact absolute directories for this session, such as
         its scratchpad or a desk output directory.
+    :param session_workspace: Recorded workspace supplied by the policy engine
+        when building for a specific session.
     :param deny_reason: Reason text surfaced on a DENY decision.
     :returns: An evaluator ``fn(event, config)`` returning a V0 decision.
     """
     roots = _worktree_extra_roots(extra_roots)
+    pinned_workspace = _pin_workspace(session_workspace)
     write_tools = NATIVE_WRITE_TOOLS | {"sys_os_write", "sys_os_edit", "write", "edit"}
 
     def _evaluate(event: _Json, config: _Json) -> _Json:  # noqa: ARG001
@@ -646,14 +675,10 @@ def worktree_guard(
         args = _tool_call(event, write_tools)
         if args is None:
             return _ALLOW
-        location = (event.get("context") or {}).get("workspace")
-        try:
-            if not isinstance(location, str) or not Path(location).is_absolute():
-                raise ValueError("Workspace is not an absolute path")
-            workspace = Path(location).resolve(strict=True)
-            if not workspace.is_dir():
-                raise ValueError("Workspace is not a directory")
-        except (OSError, RuntimeError, ValueError):
+        workspace = pinned_workspace
+        if session_workspace is None:
+            workspace = _pin_workspace((event.get("context") or {}).get("workspace"))
+        if workspace is None or not _is_real_directory(workspace):
             return _decision("DENY", f"{deny_reason} (workspace unavailable)")
 
         # Inspect all path fields because the tool may ignore a decoy field.
@@ -783,7 +808,7 @@ POLICY_REGISTRY: list[dict[str, object]] = [
                 "extra_roots": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Exact absolute canonical directories for this session.",
+                    "description": "Exact absolute directories for this session.",
                 },
                 "deny_reason": {"type": "string"},
             },

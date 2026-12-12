@@ -7,6 +7,26 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.policies.builtins._shell import is_shell_interpreter, spawns_gated_command_as_child
 
 _TOOL_RULE = re.compile(r"([A-Za-z][A-Za-z0-9_*-]*)(?:\((.*)\))?")
+_COMMAND_RUNNERS = frozenset(
+    {
+        "bun",
+        "command",
+        "deno",
+        "env",
+        "eval",
+        "exec",
+        "iex",
+        "invoke-expression",
+        "just",
+        "node",
+        "nohup",
+        "npx",
+        "osascript",
+        "ssh",
+        "sudo",
+        "timeout",
+    }
+)
 
 
 def _balanced_scope(scope: str) -> bool:
@@ -21,10 +41,21 @@ def _balanced_scope(scope: str) -> bool:
     return depth == 0
 
 
+def _broad_write_scope(scope: str | None) -> bool:
+    if scope is None or not scope.strip(" *?:"):
+        return True
+    scope = scope.strip()
+    if not scope.startswith(("//", "~/")):
+        return scope == "~"
+    segments = [segment for segment in scope[2:].split("/") if segment not in ("", ".")]
+    return not segments or ".." in segments or any(char in segments[0] for char in "*?[")
+
+
 def _unsafe_rule(tool: str, scope: str | None) -> bool:
+    """Lint common broad permissions before Claude Code matches the rules."""
     tool = tool.casefold()
     if tool in {"write", "edit", "multiedit", "notebookedit"}:
-        return scope is None or not scope.strip(" *?:") or scope.strip() == "//**"
+        return _broad_write_scope(scope)
     if tool == "mcp__omnigent":
         return True
     prefix, wildcard, _ = tool.partition("*")
@@ -33,17 +64,22 @@ def _unsafe_rule(tool: str, scope: str | None) -> bool:
         return True
     if tool not in {"bash", "powershell"}:
         return False
-    if scope is None or any(marker in scope for marker in (";", "&", "|", "$(", "`")):
+    if scope is None or any(marker in scope for marker in (";", "&", "|", "$(", "`", ">")):
         return True
     try:
-        command, *_ = shlex.split(scope.strip().removesuffix(":*"))
+        command, *arguments = shlex.split(scope.strip().removesuffix(":*"))
     except ValueError:
         return True
     executable = re.split(r"[/\\\\]", command)[-1].casefold().removesuffix(".exe")
     return (
         re.fullmatch(r"[\w./-]+", command) is None
         or executable.startswith("python")
-        or executable in {"node", "env", "eval", "exec", "command"}
+        or executable in _COMMAND_RUNNERS
+        or (executable == "uv" and (not arguments or "run" in arguments or arguments[0] == "*"))
+        or (
+            executable == "git"
+            and any(arg.startswith(("-c", "--config-env")) for arg in arguments)
+        )
         or is_shell_interpreter([executable])
         or spawns_gated_command_as_child([executable])
     )
