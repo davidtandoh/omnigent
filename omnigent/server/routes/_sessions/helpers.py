@@ -10012,6 +10012,7 @@ def _build_evaluation_context(
         tool_name = raw_tool_name if isinstance(raw_tool_name, str) else ""
         raw_args = structured_data.get("arguments")
         args = raw_args if isinstance(raw_args, dict) else {}
+        hook_cwd = raw_context.get("working_directory")
         return EvaluationContext(
             phase=phase,
             content={"name": tool_name, "arguments": args},
@@ -10019,6 +10020,7 @@ def _build_evaluation_context(
             actor=actor,
             model=hook_model,
             harness=hook_harness,
+            working_directory=hook_cwd if isinstance(hook_cwd, str) else None,
         )
     if phase == Phase.TOOL_RESULT:
         tool_result = structured_data.get("result", "")

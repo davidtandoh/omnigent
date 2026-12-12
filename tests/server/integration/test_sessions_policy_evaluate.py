@@ -33,6 +33,8 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
+from omnigent.native.native_policy_hook import hook_payload_to_evaluation_request
+from omnigent.policies.builtins import firstmate
 from omnigent.runtime import get_caps, session_stream
 from omnigent.runtime.caps import RuntimeCaps
 from omnigent.server.routes import sessions as sessions_routes
@@ -276,6 +278,56 @@ async def test_tool_call_allow_when_no_matching_policy(
     assert "reason" not in body
     # The allow cache is opt-in: no window unless the operator configures one.
     assert "allow_cache_seconds" not in body
+
+
+@pytest.mark.parametrize(
+    ("hook_cwd", "action"),
+    [
+        (None, "DENY"),
+        ("relative", "DENY"),
+        ("workspace", "ALLOW"),
+        ("restricted", "DENY"),
+    ],
+)
+async def test_native_patch_scope_uses_hook_working_directory(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    hook_cwd: str | None,
+    action: str,
+) -> None:
+    workspace = tmp_path / "workspace"
+    restricted = tmp_path / "restricted"
+    workspace.mkdir()
+    restricted.mkdir()
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+    monkeypatch.setattr(
+        firstmate, "_protected_paths", lambda paths: restricted / "note.txt" in paths
+    )
+    policy = FunctionPolicySpec(
+        name="protected_scope_guard",
+        on=None,
+        function=FunctionRef(path=f"{firstmate.__name__}.protected_scope_guard"),
+    )
+    _patch_allow_cache(monkeypatch, lambda: 0.0, default_policies=[policy])
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    payload: dict[str, object] = {
+        "tool_name": "apply_patch",
+        "tool_input": {
+            "command": "*** Begin Patch\n*** Add File: note.txt\n+note\n*** End Patch\n",
+            "cwd": str(workspace),
+        },
+    }
+    if hook_cwd is not None:
+        payload["cwd"] = hook_cwd if hook_cwd == "relative" else str(tmp_path / hook_cwd)
+    request_body = hook_payload_to_evaluation_request("PreToolUse", payload)
+    assert request_body is not None
+
+    response = await client.post(f"/v1/sessions/{session_id}/policies/evaluate", json=request_body)
+
+    assert response.status_code == 200
+    assert response.json()["result"] == f"POLICY_ACTION_{action}"
 
 
 def _patch_allow_cache(

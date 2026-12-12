@@ -357,6 +357,8 @@ def hook_payload_to_evaluation_request(
         return None
     tool_input = payload.get("tool_input") or {}
     if hook_event == _PRE_TOOL_USE:
+        # The harness reports cwd separately from the model's tool arguments.
+        cwd = payload.get("cwd")
         return {
             "event": {
                 "type": "PHASE_TOOL_CALL",
@@ -365,7 +367,7 @@ def hook_payload_to_evaluation_request(
                     "name": tool_name,
                     "arguments": tool_input,
                 },
-                "context": {},
+                "context": {"working_directory": cwd} if isinstance(cwd, str) and cwd else {},
             },
         }
     if hook_event == _POST_TOOL_USE_FAILURE and payload.get("is_interrupt") is True:

@@ -208,6 +208,7 @@ def test_pre_tool_use_converts_posts_and_returns_deny(
         bridge_dir,
         {
             "hook_event_name": "PreToolUse",
+            "cwd": str(bridge_dir),
             "tool_name": "Bash",
             "tool_input": {"command": "rm -rf /"},
         },
@@ -223,6 +224,7 @@ def test_pre_tool_use_converts_posts_and_returns_deny(
     # The codex payload is converted to the proto EvaluationRequest shape.
     sent = _DenyHttpxClient.captured["json"]
     assert sent["event"]["type"] == "PHASE_TOOL_CALL"
+    assert sent["event"]["context"]["working_directory"] == str(bridge_dir)
     assert sent["event"]["data"] == {"name": "Bash", "arguments": {"command": "rm -rf /"}}
     # Auth headers from policy_hook.json reach AP.
     assert _DenyHttpxClient.captured["headers"] == {"Authorization": "Bearer test-token"}

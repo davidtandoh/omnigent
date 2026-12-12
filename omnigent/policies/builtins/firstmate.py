@@ -312,10 +312,9 @@ def _protected_paths(targets: set[Path]) -> bool:
     return any(_protected_checkout(root) for root in roots)
 
 
-_PATCH_PATH_RE = re.compile(
-    r"^[ \t]*\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+?)\s*$"
-)
-_PATCH_MARKERS = frozenset({"*** Begin Patch", "*** End Patch", "*** End of File"})
+_PATCH_PATH_RE = re.compile(r"\*\*\* (?:Update File|Add File|Delete File|Move to): (.+)")
+_PATCH_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_PATCH_HEREDOC_RE = re.compile(r"apply_patch +<< *'([^']+)'")
 _INLINE_SCRIPT_BINS = frozenset({"python", "python3", "node", "ruby", "perl"})
 _NON_PATH_ECHO_BINS = frozenset({"echo", "printf"})
 _AGENT_QUOTA_PROVIDER: dict[str, tuple[str, ...]] = {
@@ -331,20 +330,42 @@ _AGENT_QUOTA_PROVIDER: dict[str, tuple[str, ...]] = {
 }
 
 
-def _extract_patch_text_paths(patch_text: object) -> list[str]:
-    if not isinstance(patch_text, str) or not patch_text.strip():
+def _extract_patch_text_paths(patch_text: object, *, allow_heredoc: bool = False) -> list[str]:
+    if not isinstance(patch_text, str) or not patch_text:
         raise ValueError("Unidentified patch targets")
+
+    # Match Codex's LF/CRLF line boundaries before trimming Unicode whitespace.
+    lines = [line.removesuffix("\r") for line in patch_text.split("\n")]
+    if any(_PATCH_CONTROL_RE.search(line) for line in lines):
+        raise ValueError("Invalid patch control character or line separator")
+    if allow_heredoc and (opener := _PATCH_HEREDOC_RE.fullmatch(lines[0])):
+        tag = opener.group(1)
+        if lines[-1] == "":
+            lines.pop()
+        if len(lines) < 3 or lines[-1] != tag or tag in lines[1:-1]:
+            raise ValueError("Invalid patch heredoc")
+        lines = lines[1:-1]
+
+    stripped_lines = (line.strip() for line in lines)
+    patch_lines = [line for line in stripped_lines if line]
+    if (
+        len(patch_lines) < 3
+        or patch_lines[0] != "*** Begin Patch"
+        or patch_lines[-1] != "*** End Patch"
+    ):
+        raise ValueError("Expected a single patch")
+
     found: list[str] = []
-    for raw_line in patch_text.splitlines():
-        stripped = raw_line.lstrip(" \t").rstrip("\r")
-        if not stripped.startswith("***"):
+    for line in patch_lines[1:-1]:
+        if not line.startswith("***") or line == "*** End of File":
             continue
-        match = _PATCH_PATH_RE.match(raw_line)
-        if match is not None:
-            found.append(match.group(1))
-        elif stripped.strip() not in _PATCH_MARKERS:
+        match = _PATCH_PATH_RE.fullmatch(line)
+        if match is None:
             raise ValueError("Unrecognized patch header")
-    if not found or len(found) > _MAX_SCOPE_PATHS:
+        found.append(match.group(1))
+        if len(found) > _MAX_SCOPE_PATHS:
+            raise ValueError("Too many patch targets")
+    if not found:
         raise ValueError("Unidentified patch targets")
     return found
 
@@ -383,9 +404,12 @@ def _write_paths(tool: str, args: dict[str, object]) -> Iterator[str]:
                 parsed_any = True
             else:
                 raise ValueError("Invalid patch changes")
-        for text_key in ("input", "patch"):
+        # Native Codex hooks carry the patch text in tool_input.command.
+        for text_key in ("input", "patch", "command"):
             if text_key in args and args[text_key] is not None:
-                values.extend(_extract_patch_text_paths(args[text_key]))
+                values.extend(
+                    _extract_patch_text_paths(args[text_key], allow_heredoc=text_key == "command")
+                )
                 parsed_any = True
         if not parsed_any:
             raise ValueError("Unidentified patch targets")
@@ -398,6 +422,130 @@ def _write_paths(tool: str, args: dict[str, object]) -> Iterator[str]:
 
 
 _REDIR_OPS = frozenset({"<", ">", ">>", "<>", ">|", "&>", "&>>"})
+
+
+# Only infer a positional script when all flags have known arity. For example,
+# a later grep -e turns an earlier operand into a filename.
+_GREP_SWITCHES = "EFGPRchilLnoqrsuvwxz"
+_POSITIONAL_SCRIPT_ARGS = {
+    "grep": (_GREP_SWITCHES, {"-e", "--regexp"}, {"-f", "--file"}),
+    "egrep": (_GREP_SWITCHES, {"-e", "--regexp"}, {"-f", "--file"}),
+    "fgrep": (_GREP_SWITCHES, {"-e", "--regexp"}, {"-f", "--file"}),
+    "rg": ("FHinNoqSsvwx", {"-e", "--regexp"}, {"-f", "--file"}),
+    "ag": ("fFiIlLnoQsSuvwx", set(), set()),
+    "sed": ("Enr", {"-e", "--expression"}, {"-f", "--file"}),
+    "awk": ("", {"-e", "--source"}, {"-f", "--file"}),
+    "jq": ("acCeijMnRrSs", set(), {"-f", "--from-file"}),
+}
+_SCRIPT_LONG_SWITCHES = {
+    "--extended-regexp",
+    "--fixed-strings",
+    "--line-number",
+    "--ignore-case",
+    "--no-filename",
+    "--with-filename",
+    "--quiet",
+    "--silent",
+    "--hidden",
+    "--raw-output",
+    "--compact-output",
+    "--slurp",
+    "--null-input",
+    "--raw-input",
+}
+_STRICT_SCRIPT_LONG_SWITCHES: dict[str, frozenset[str]] = {
+    "sed": frozenset({"--quiet", "--silent", "--regexp-extended"}),
+    "awk": frozenset(),
+}
+# Admit only complete read-only sed commands. Slashes and escapes in patterns
+# and replacements are data, while substitution flags have their own allowlist.
+_SED_PATTERN = r"(?:\\[^\n]|[^/\\\n])*"
+_SED_ADDRESS = rf"(?:[0-9]+|\$|/{_SED_PATTERN}/)"
+_READ_ONLY_SED = re.compile(
+    rf"[ \t]*(?:{_SED_ADDRESS}(?:[ \t]*,[ \t]*{_SED_ADDRESS})?[ \t]*!?[ \t]*)?"
+    rf"(?:[=dDgGhHlnNpPqQxz]|s/{_SED_PATTERN}/{_SED_PATTERN}/[0-9gipIMm]*)[ \t]*"
+)
+_EFFECTFUL_AWK = re.compile(r"[>|]|\b(?:system\s*\(|getline\b)")
+
+_GH_TITLE = {"-t", "--title"}
+_GH_BODY = {"-b", "--body"}
+_GH_FORMAT = {"-q", "--jq", "-t", "--template"}
+_GH_SEARCH = {"-S", "--search"}
+_GH_TEXT_OPTIONS = {
+    ("pr", "create"): _GH_TITLE | _GH_BODY,
+    ("pr", "edit"): _GH_TITLE | _GH_BODY,
+    ("pr", "comment"): _GH_BODY,
+    ("pr", "review"): _GH_BODY,
+    ("pr", "merge"): _GH_BODY | {"-t", "--subject"},
+    ("pr", "view"): _GH_FORMAT,
+    ("pr", "list"): _GH_FORMAT | _GH_SEARCH,
+    ("issue", "create"): _GH_TITLE | _GH_BODY,
+    ("issue", "edit"): _GH_TITLE | _GH_BODY,
+    ("issue", "comment"): _GH_BODY,
+    ("issue", "view"): _GH_FORMAT,
+    ("issue", "list"): _GH_FORMAT | _GH_SEARCH,
+    ("discussion", "comment"): {"--body"},
+    ("release", "create"): _GH_TITLE,
+    ("release", "edit"): _GH_TITLE,
+    ("secret", "set"): _GH_BODY,
+    ("variable", "set"): _GH_BODY,
+    ("attestation", "verify"): _GH_FORMAT,
+}
+
+
+def _classify_cli_arguments(
+    tokens: list[str],
+    text_options: set[str],
+    path_options: set[str],
+    *,
+    attached_text: tuple[str, ...] = (),
+    script_switches: str | None = None,
+    strict_long_switches: frozenset[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Keep uncertain operands path-checked while recognizing known text values."""
+    paths: list[str] = []
+    text: list[str] = []
+    first_operand: int | None = None
+    positional_script = script_switches is not None
+    options_ended = False
+    long_switches = _SCRIPT_LONG_SWITCHES if strict_long_switches is None else strict_long_switches
+    remaining = iter(tokens)
+    for token in remaining:
+        if options_ended or token == "-" or not token.startswith("-"):
+            if first_operand is None:
+                first_operand = len(paths)
+            paths.append(token)
+            continue
+        if token == "--":
+            options_ended = True
+            paths.append(token)
+            continue
+        option, separator, value = token.partition("=")
+        if not token.startswith("--"):
+            flags = token[1:]
+            if script_switches is not None:
+                flags = flags.lstrip(script_switches)
+                if not flags:
+                    paths.append(token)
+                    continue
+            option = "-" + flags[0]
+            value = flags[1:]
+            separator = value
+        if option in text_options or (separator and option in attached_text):
+            positional_script = False
+            text.append(value if separator else next(remaining, ""))
+        elif option in path_options:
+            positional_script = False
+            paths.extend((option, value if separator else next(remaining, "")))
+        else:
+            known_switch = option in long_switches
+            if strict_long_switches is not None and (not known_switch or separator):
+                raise ValueError("Cannot determine script argument with an unknown option")
+            positional_script = positional_script and known_switch
+            paths.append(token)
+    if positional_script and first_operand is not None:
+        text.append(paths.pop(first_operand))
+    return paths, text
 
 
 def _classify_segment_tokens(tokens: list[str]) -> tuple[list[str], list[str]]:
@@ -442,10 +590,38 @@ def _classify_segment_tokens(tokens: list[str]) -> tuple[list[str], list[str]]:
             else:
                 path_tokens.append(token)
         return path_tokens, non_path_tokens
+    if program in _POSITIONAL_SCRIPT_ARGS:
+        switches, text_options, path_options = _POSITIONAL_SCRIPT_ARGS[program]
+        paths, text = _classify_cli_arguments(
+            rest,
+            text_options,
+            path_options,
+            script_switches=switches,
+            strict_long_switches=_STRICT_SCRIPT_LONG_SWITCHES.get(program),
+        )
+        if program == "sed" and any(not _READ_ONLY_SED.fullmatch(script) for script in text):
+            raise ValueError("Cannot verify a read-only sed script")
+        if program == "awk" and any(_EFFECTFUL_AWK.search(script) for script in text):
+            raise ValueError("Potential awk file access or command execution")
+        return path_tokens + paths, text
+    if program in {"gh", "gh-axi"} and len(rest) >= 2:
+        subcommand = (rest[0], rest[1])
+        text_options = _GH_TEXT_OPTIONS.get(subcommand, set())
+        path_options = {"-F", "--body-file"} if "--body" in text_options else set()
+        if subcommand == ("attestation", "verify"):
+            path_options = {"-b", "--bundle"}
+        paths, text = _classify_cli_arguments(rest[2:], text_options, path_options)
+        return path_tokens + rest[:2] + paths, text
     if program == "git":
         git_argv = cmd_tokens[idx:]
         sub_idx = _git_subcommand_index(git_argv)
         subcmd = git_argv[sub_idx] if sub_idx is not None and sub_idx < len(git_argv) else ""
+        if sub_idx is not None and subcmd in {"log", "show"}:
+            # Git takes format and pretty values only with an equals sign.
+            paths, text = _classify_cli_arguments(
+                git_argv[sub_idx + 1 :], {"--grep"}, set(), attached_text=("--format", "--pretty")
+            )
+            return path_tokens + git_argv[1 : sub_idx + 1] + paths, text
         if sub_idx is not None and subcmd in {"commit", "tag"}:
             # Keep pre-subcommand git flags + subcommand itself as path tokens.
             path_tokens.extend(git_argv[1 : sub_idx + 1])
@@ -586,14 +762,23 @@ def protected_scope_guard(event: PolicyEvent) -> PolicyResponse:
                 return _deny("The target workspace is protected.")
             return _ALLOW
         shell = tool in _SHELL
-        workspace = Path(os.environ.get("OMNIGENT_RUNNER_WORKSPACE", ".")).expanduser()
-        cwd = args.get("cwd", args.get("workdir", args.get("Cwd", ".")))
-        if not isinstance(cwd, str) or not cwd:
-            raise ValueError("Invalid working directory")
-        base = workspace / Path(cwd).expanduser()
-        bases = {workspace, base}
         non_path_words: list[str] = []
-        if shell:
+        if tool == "apply_patch":
+            # The hook context identifies the workspace where Codex applies the patch.
+            hook_cwd = event.get("context", {}).get("working_directory")
+            base = Path(hook_cwd) if isinstance(hook_cwd, str) else None
+            if base is None or not base.is_absolute():
+                cwd, bases = "", set()
+            else:
+                cwd, bases = str(base), {base}
+        else:
+            workspace = Path(os.environ.get("OMNIGENT_RUNNER_WORKSPACE", ".")).expanduser()
+            cwd = args.get("cwd", args.get("workdir", args.get("Cwd", ".")))
+            if not isinstance(cwd, str) or not cwd:
+                raise ValueError("Invalid working directory")
+            base = workspace / Path(cwd).expanduser()
+            bases = {workspace, base}
+        if shell and base is not None:
             words, non_path_words, dir_ops = _shell_scope(_command(tool, args))
             possible_cwds = {base}
             for kind, dirs in dir_ops:
@@ -645,8 +830,15 @@ def protected_scope_guard(event: PolicyEvent) -> PolicyResponse:
                     raise ValueError("Unresolved shell operand")
                 if not value or value.startswith("-") or value in _REDIR_OPS or "://" in value:
                     continue
-            path = Path(value).expanduser()
-            targets.update(directory / path for directory in bases)
+            path = Path(value)
+            if tool != "apply_patch":
+                path = path.expanduser()
+            if path.is_absolute():
+                targets.add(path)
+            elif not bases:
+                raise ValueError("A relative patch target requires the session working directory")
+            else:
+                targets.update(directory / path for directory in bases)
         if _protected_paths(targets):
             return _deny("The target checkout or workspace is protected.")
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):

@@ -237,6 +237,7 @@ def _build_event(ctx: EvaluationContext) -> PolicyEvent:
             # hook so policies can tailor messages to it. ``None`` when
             # unstamped (web / API).
             "harness": ctx.harness,
+            "working_directory": ctx.working_directory,
             # Conversation labels (engine hot cache), empty when unpopulated.
             "labels": dict(ctx.labels) if ctx.labels is not None else {},
             # Subtree-scoped cumulative cost (this conversation + its

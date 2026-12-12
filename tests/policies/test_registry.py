@@ -67,7 +67,7 @@ def test_get_params_schema_returns_schema() -> None:
 
 
 def test_blast_radius_schema_explains_configuration() -> None:
-    """The UI explains how the three blast-radius settings interact."""
+    """The UI explains how the blast-radius settings interact."""
     load_registry()
     schema = get_params_schema("omnigent.policies.builtins.orchestration.blast_radius")
 
@@ -81,10 +81,21 @@ def test_blast_radius_schema_explains_configuration() -> None:
         "type": "string",
         "enum": ["ASK", "DENY"],
         "description": (
-            "Action when gate_pushes is true: ASK prompts the user before running the command; "
-            "DENY blocks it immediately. This setting never weakens catastrophic-command denial."
+            "Action for recoverable risky commands when gate_pushes is true, and for eligible "
+            "remote branch deletions at either setting. ASK prompts the user before execution. "
+            "DENY blocks the command."
         ),
         "default": "ASK",
+    }
+    assert schema["properties"]["protected_branches"] == {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": (
+            "Branch names whose remote deletion is always denied. Names are compared "
+            "case-insensitively after normalizing slashes, dot segments, and surrounding "
+            "whitespace."
+        ),
+        "default": ["main", "master", "dev", "develop", "trunk"],
     }
     assert schema["properties"]["deny_reason"]["description"] == (
         "Message shown when the policy returns DENY, including catastrophic commands and "

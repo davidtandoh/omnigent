@@ -191,6 +191,29 @@ _DENY_GAP_COMMANDS = [
     "git push --mirror origin",  # mirrors force updates and deletions
     "git push --prune origin",  # deletes remote refs missing locally
     "git push origin :main",  # remote-branch deletion via :refspec
+    "git push origin --delete refs/heads/master",
+    "git push origin :refs/heads/dev",
+    "git push origin --delete refs/heads/develop",
+    "git push origin :refs/heads/trunk",
+    "git push origin :refs/heads/Main",
+    "git push origin --delete refs/heads/main/",
+    "git push origin :refs/heads//main",
+    "git push origin --delete refs/heads/./main",
+    "git push origin ':refs/heads/main '",
+    "git push origin --delete REFS/HEADS/topic",
+    "git push origin --delete refs/tags/v1",
+    "git push origin :refs/tags/v1",
+    "git push origin --delete v1",  # an unqualified ref may be a tag
+    "git push origin :topic",  # an unqualified ref may be a tag
+    "git push origin --tags",
+    "git push origin --follow-tags",
+    "git push origin tag v1",
+    "git push origin HEAD:refs/tags/v1",
+    "git push origin -- :refs/tags/v1",
+    "git push origin -df refs/heads/topic",
+    "git push origin --delete refs/heads/topic refs/tags/v1",
+    "git push origin :refs/heads/topic v1",  # mixed deletion and potentially a tag push
+    "git push origin --de refs/heads/main",
     "git -C repo push -d origin main",  # deletion after a git global option
     "sudo -n git push -d origin main",  # deletion through sudo wrapper
     "CI=1 git push -d origin main",  # env assignment before git push
@@ -215,6 +238,33 @@ def test_blast_radius_denies_destructive_variants(command: str) -> None:
     assert (
         _result(blast_radius(gate_pushes=False)(_tool_call("Bash", command=command), {})) == "DENY"
     )
+
+
+def test_blast_radius_accepts_configured_protected_branches() -> None:
+    evaluate = blast_radius(gate_pushes=False, protected_branches=["Release/Stable"])
+    protected = _tool_call("Bash", command="git push origin :refs/heads/release//stable")
+    unprotected = _tool_call("Bash", command="git push origin :refs/heads/main")
+
+    assert _result(evaluate(protected, {})) == "DENY"
+    assert _result(evaluate(unprotected, {})) == "ASK"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push origin --delete refs/heads/topic",
+        "git push origin :refs/heads/topic",
+        "git -C repo push -d origin refs/heads/topic",
+        "git push -qd origin refs/heads/topic refs/heads/other",
+        "git push -o ci.skip origin :refs/heads/topic",
+        "git push --delete -- origin refs/heads/topic",
+    ],
+)
+@pytest.mark.parametrize("gate_pushes", [True, False])
+def test_blast_radius_always_gates_remote_branch_deletion(command: str, gate_pushes: bool) -> None:
+    event = _tool_call("Bash", command=command)
+    assert _result(blast_radius(gate_pushes=gate_pushes)(event, {})) == "ASK"
+    assert _result(blast_radius(gate_pushes=gate_pushes, risky_action="DENY")(event, {})) == "DENY"
 
 
 @pytest.mark.parametrize(

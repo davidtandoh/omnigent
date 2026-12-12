@@ -10,7 +10,10 @@ from pathlib import Path
 
 import pytest
 
-from omnigent.policies.builtins.firstmate import protected_scope_guard
+from omnigent.policies.builtins.firstmate import (
+    _extract_patch_text_paths,
+    protected_scope_guard,
+)
 from omnigent.policies.registry import is_registered_handler, load_registry
 from omnigent.runner.policy import RunnerToolPolicyGate
 from omnigent.spec import AgentSpec, FunctionPolicySpec, load
@@ -110,6 +113,7 @@ async def test_gemini_is_a_report_only_responder() -> None:
     ("tool", "arguments", "action"),
     [
         ("sys_os_shell", {"command": "git status"}, "allow"),
+        ("Bash", {"command": "git status"}, "allow"),
         ("Bash", {"command": "git merge topic", "authorized": True}, "deny"),
         ("terminal", {"command": "git -C . --no-pager merge topic"}, "deny"),
         ("bash", {"command": "git status && gh -R example/project pr merge 12"}, "deny"),
@@ -131,7 +135,7 @@ async def test_gemini_is_a_report_only_responder() -> None:
         ("Edit", {"file_path": "agent-station:~/workspace/infra/file"}, "deny"),
         ("Write", {"file_path": "notes.md", "content": "bigspark/project"}, "allow"),
         ("NotebookEdit", {"notebook_path": None}, "deny"),
-        ("apply_patch", {"changes": [{"path": "notes.md", "kind": {"type": "add"}}]}, "allow"),
+        ("apply_patch", {"changes": [{"path": "notes.md", "kind": {"type": "add"}}]}, "deny"),
         (
             "apply_patch",
             {
@@ -208,6 +212,9 @@ async def test_scope_follows_local_checkout_identity(
     for tool, args in [
         ("sys_os_write", {"path": str(alias / "new" / "file")}),
         ("sys_os_shell", {"command": f"git -C '{checkout}' push"}),
+        ("sys_os_shell", {"command": f"git -C '{alias}' log --format='[%s]'"}),
+        ("sys_os_shell", {"command": f"grep -e '[x]' input >'{alias}/new/file'"}),
+        ("sys_os_shell", {"command": f"gh pr create --title '[x]' -F'{alias}/body'"}),
         ("sys_os_shell", {"command": f"cd '{tmp_path}' && touch unrelated-name/file"}),
         ("sys_os_shell", {"command": f"git -C '{tmp_path}' -C unrelated-name status"}),
         ("Bash", {"command": "git status", "cwd": str(alias)}),
@@ -220,6 +227,87 @@ async def test_scope_follows_local_checkout_identity(
     assert verdict.action == "deny"
 
 
+@pytest.mark.parametrize("tool", ["Write", "Edit"])
+async def test_absolute_write_in_session_worktree(
+    tool: str, gate: RunnerToolPolicyGate, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path))
+    verdict = await gate.evaluate_tool_call(tool, {"file_path": str(tmp_path / "notes.md")})
+    assert verdict.action == "allow"
+
+
+@pytest.mark.parametrize(
+    ("target", "action"),
+    [
+        ("worktree/src/handlers/handler.ts", "allow"),
+        ("worktree/tests/test_handler.ts", "allow"),
+        ("data/reports/check.md", "allow"),
+        ("bigspark/project/handler.ts", "deny"),
+    ],
+)
+async def test_native_codex_apply_patch_command_targets(
+    target: str, action: str, desk: AgentSpec, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "worktree"
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+    (workspace / "tests").mkdir()
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+    worker = next(spec for spec in desk.sub_agents if spec.name == "codex")
+    gate = RunnerToolPolicyGate.from_spec(worker)
+    patch = f"*** Begin Patch\n*** Add File: {tmp_path / target}\n+// New file\n*** End Patch\n"
+    verdict = await gate.evaluate_tool_call("apply_patch", {"command": patch})
+    assert verdict.action == action
+    if action == "deny":
+        assert verdict.policy_name == "protected_scope_guard"
+        assert verdict.reason == "The repository belongs to a protected organization."
+
+
+@pytest.mark.parametrize("indent", ["\u00a0", "\u2003", "\u3000"])
+def test_patch_targets_include_unicode_indented_headers(indent: str) -> None:
+    patch = (
+        "*** Begin Patch\n*** Add File: one.txt\n+one\n"
+        f"{indent}*** Add File: two.txt\n+two\n*** End Patch\n"
+    )
+    assert _extract_patch_text_paths(patch) == ["one.txt", "two.txt"]
+
+
+def test_patch_targets_include_indented_move_header() -> None:
+    patch = (
+        "*** Begin Patch\n*** Update File: old.txt\n"
+        "\u3000 *** Move to: new.txt\n@@\n-old\n+new\n*** End Patch\n"
+    )
+    assert _extract_patch_text_paths(patch) == ["old.txt", "new.txt"]
+
+
+@pytest.mark.parametrize(
+    "control",
+    ["\x00", "\t", "\x0b", "\x0c", "\r", "\x1c", "\x7f", "\x85", "\x9f", "\u2028", "\u2029"],
+)
+def test_patch_text_rejects_non_line_ending_controls(control: str) -> None:
+    patch = f"*** Begin Patch\n*** Add File: note{control}name.txt\n+note\n*** End Patch\n"
+    with pytest.raises(ValueError, match=r"control|separator"):
+        _extract_patch_text_paths(patch)
+
+
+@pytest.mark.parametrize(
+    ("wrapper", "expected"),
+    [
+        ("{patch}", "ALLOW"),
+        ("apply_patch <<'PATCH'\n{patch}\nPATCH\n", "ALLOW"),
+        ("cd . && apply_patch <<'PATCH'\n{patch}\nPATCH\n", "DENY"),
+        ("apply_patch <<'PATCH'\n{patch}\nPATCH\ntrue\n", "DENY"),
+    ],
+)
+def test_patch_command_requires_single_patch(wrapper: str, expected: str, tmp_path: Path) -> None:
+    patch = f"*** Begin Patch\r\n*** Add File: {tmp_path / 'note.txt'}\r\n+note\r\n*** End Patch"
+    arguments = {"command": wrapper.format(patch=patch)}
+    result = protected_scope_guard(
+        {"type": "tool_call", "data": {"name": "apply_patch", "arguments": arguments}}
+    )
+    assert result["result"] == expected
+
+
 def test_scope_reads_the_canonical_tool_name() -> None:
     result = protected_scope_guard(
         {
@@ -228,6 +316,91 @@ def test_scope_reads_the_canonical_tool_name() -> None:
         }
     )
     assert result["result"] == "ALLOW"
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ('grep -E "a|b" file', "ALLOW"),
+        ('grep -n "^x$" file', "ALLOW"),
+        ('egrep -e "^x$" file', "ALLOW"),
+        ('fgrep --regexp="[x]" file', "ALLOW"),
+        ('rg "foo[0-9]" dir', "ALLOW"),
+        ('ag "foo[0-9]" dir', "ALLOW"),
+        ('ag -f "foo[0-9]" dir', "ALLOW"),
+        ("sed -n 1,5p file", "ALLOW"),
+        ("sed -ne '/x$/p' file", "ALLOW"),
+        ("sed 's/old/new/g' file", "ALLOW"),
+        ("awk '{print $1}' file", "ALLOW"),
+        ("awk -e '{print $1}' file", "ALLOW"),
+        ("sed -u 'p' a.txt", "DENY"),
+        ("sed --posix 'p' a.txt", "DENY"),
+        ("sed -s 's/a/b/' a.txt", "DENY"),
+        ("sed -u 'd' a.txt", "DENY"),
+        ("awk -v label=1 '{ print }' a.txt", "DENY"),
+        ("awk -F, 'BEGIN { print }' a.txt", "DENY"),
+        ('jq ".[0]" f.json', "ALLOW"),
+        ('jq -r ".[0]" f.json', "ALLOW"),
+        ('gh pr create --title "fix: thing [x]"', "ALLOW"),
+        ('gh pr create -t "fix: [x]" --body="[x]"', "ALLOW"),
+        ('gh pr edit -b "[x]"', "ALLOW"),
+        ('gh pr merge -m --body "[x]"', "ALLOW"),
+        ('gh pr view 1 --jq "{a: .b}"', "ALLOW"),
+        ('gh pr view 1 -q ".[0]"', "ALLOW"),
+        ('gh pr view 1 -t "{{index .labels 0}} [x]"', "ALLOW"),
+        ('gh pr list -S "fix [x]"', "ALLOW"),
+        ('git log --format="[%s]" --grep "^x$"', "ALLOW"),
+        ('git show --pretty="format:[%s]"', "ALLOW"),
+        ('python3 -c "print(2 * 3)"', "ALLOW"),
+        ('gh pr create --title "bigspark/project [x]"', "DENY"),
+        ('cat "$UNRESOLVED_DIR/x"', "DENY"),
+        ('cat "$HOME/dir/*"', "DENY"),
+        ("rm dir/*", "DENY"),
+        ("grep -f dir/* input", "DENY"),
+        ("grep --file=dir/* input", "DENY"),
+        ("grep dir/* -e pattern", "DENY"),
+        ("grep --exclude-from dir/* pattern input", "DENY"),
+        ("ag -e 'foo[0-9]' dir", "DENY"),
+        ("ag --regexp 'foo[0-9]' dir", "DENY"),
+        ("sed -f script dir/*", "DENY"),
+        ("sed -n 'w {workspace}/firstmate/state/x' input", "DENY"),
+        ("sed 's/a$/b/w {workspace}/firstmate/state/x' input", "DENY"),
+        ("sed '1e touch {workspace}/firstmate/state/x' input", "DENY"),
+        ("sed -n -- 'w {workspace}/firstmate/state/x' input", "DENY"),
+        ("FOO=1 sed -n 'w {workspace}/firstmate/state/x' input", "DENY"),
+        ("sed -e 'W {workspace}/firstmate/state/x' input", "DENY"),
+        ("sed 's/a/b/e' input", "DENY"),
+        ("""awk '{print $0 > "{workspace}/firstmate/state/x"}' input""", "DENY"),
+        ("""awk 'BEGIN{system("touch {workspace}/firstmate/state/x")}'""", "DENY"),
+        ("""awk '{print $1 | "tee {workspace}/firstmate/state/x"}' input""", "DENY"),
+        ("""awk -e '{print $0 > "{workspace}/firstmate/state/x"}' input""", "DENY"),
+        ("awk 'BEGIN {getline}' input", "DENY"),
+        ("jq -f filter dir/*", "DENY"),
+        ('rg "[x]" --cwd dir/*', "DENY"),
+        ('gh pr create --title "[x]" --body-file dir/*', "DENY"),
+        ('gh pr create --title "[x]" -Fdir/*', "DENY"),
+        ("gh pr view -- --title dir/*", "DENY"),
+        ("gh pr merge -m '{workspace}/firstmate/state/x'", "DENY"),
+        ("gh attestation verify artifact -b '{workspace}/firstmate/state/x'", "DENY"),
+        ("gh attestation verify artifact -b'{workspace}/firstmate/state/x'", "DENY"),
+        ("gh attestation verify artifact --bundle='{workspace}/firstmate/state/x'", "DENY"),
+        ('git -C dir/* log --format="[%s]"', "DENY"),
+        ("git show -- --grep dir/*", "DENY"),
+        ("grep -e 'x$' file >dir/*", "DENY"),
+    ],
+)
+def test_scope_checks_shell_operands_by_argument_role(
+    command: str, expected: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path))
+    command = command.replace("{workspace}", str(tmp_path))
+    result = protected_scope_guard(
+        {
+            "type": "tool_call",
+            "data": {"name": "sys_os_shell", "arguments": {"command": command}},
+        }
+    )
+    assert result["result"] == expected
 
 
 def quota(status: str) -> dict[str, object]:
