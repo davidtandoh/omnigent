@@ -4869,21 +4869,59 @@ def test_augment_claude_args_delegates_prompt_file_errors_to_claude(
     assert "--append-system-prompt" not in args
 
 
-def test_augment_claude_args_merges_caller_allowed_tools(tmp_path: Path) -> None:
-    """Framework preapproval extends rather than replaces the user's allowlist."""
+@pytest.mark.parametrize(
+    "caller_args",
+    [
+        ("--allowedTools", "Read,mcp__user__tool"),
+        ("--allowed-tools=Read", "mcp__user__tool"),
+        ("--allowedTools", "Read mcp__user__tool"),
+    ],
+)
+def test_augment_claude_args_merges_caller_allowed_tools(
+    tmp_path: Path, caller_args: tuple[str, ...]
+) -> None:
+    """Keep caller and framework approvals alongside scoped worker rules."""
+    from omnigent.spec import load
+
+    rules = [
+        "Bash(git diff --no-index /tmp/claude-1001/s/session/scratchpad/x.json /worktree/x.json)",
+        "Edit(//tmp/claude-1001/s/session/scratchpad/*.sql)",
+        "Bash(cd /worktree/subdir)",
+        "Bash(sha256sum file-a file-b)",
+        "Bash(git ls-files)",
+        "Bash(grep -c .)",
+        "Edit(/tests/test_example.py)",
+        "Bash(git -C /other-checkout show origin/dev:docs/guide.md)",
+        "Bash(git commit -q -F /tmp/claude-1001/s/session/scratchpad/msg.txt)",
+        "Bash(cat /worktree/x.json)",
+    ]
+    config = {
+        "spec_version": 1,
+        "name": "example-worker",
+        "executor": {
+            "config": {
+                "harness": "claude-native",
+                "permission_mode": "auto",
+                "allowed_tools": ["Read", *rules],
+            }
+        },
+    }
+    (tmp_path / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
+    parsed_rules = load(tmp_path).executor.config["allowed_tools"]
     args = augment_claude_args(
-        ("--allowedTools", "Bash,mcp__user__tool"),
-        bridge_dir=tmp_path,
+        ("--permission-mode", "auto", *caller_args),
+        bridge_dir=tmp_path / "bridge",
         python_executable="/venv/bin/python",
-        allowed_tools=("mcp__omnigent__sys_session_rename", "Bash"),
+        allowed_tools=("mcp__omnigent__sys_session_rename", *parsed_rules),
     )
 
-    assert args.count("--allowedTools") == 1
-    index = args.index("--allowedTools")
-    assert args[index + 1].split(",") == [
-        "Bash",
+    assert args[:2] == ["--permission-mode", "auto"]
+    assert args[2] in {"--allowedTools", "--allowed-tools"}
+    assert args[3].split(",") == [
+        "Read",
         "mcp__user__tool",
         "mcp__omnigent__sys_session_rename",
+        *rules,
     ]
 
 

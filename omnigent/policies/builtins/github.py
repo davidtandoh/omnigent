@@ -68,10 +68,12 @@ YAML usage::
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Set
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -87,6 +89,7 @@ from omnigent.policies.builtins._shell import (
     unwrap_shell_command,
 )
 from omnigent.policies.schema import PolicyEvent, PolicyResponse
+from omnigent.spec.types import FunctionPolicySpec, PolicySpec
 
 _log = logging.getLogger(__name__)
 
@@ -1433,6 +1436,59 @@ def _classify_shell_command(command: str, _depth: int = 0) -> list[_ShellOp]:
     return ops
 
 
+def _read_repo_list(text: str) -> frozenset[str]:
+    entries = (line.strip() for line in text.splitlines())
+    return frozenset(
+        repo for entry in entries if not entry.startswith("#") and (repo := _normalize_repo(entry))
+    )
+
+
+def _load_repo_list_file(file_path: str) -> frozenset[str]:
+    try:
+        path = Path(file_path).expanduser()
+        if not path.is_absolute() or not path.is_file():
+            return frozenset()
+        limit = 65_536
+        with path.open("rb") as handle:
+            contents = handle.read(limit + 1)
+        if len(contents) <= limit:
+            return _read_repo_list(contents.decode("utf-8"))
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return frozenset()
+
+
+def load_github_repo_list_files(policies: list[PolicySpec]) -> dict[str, frozenset[str]]:
+    """Snapshot repo files named in the operator's startup policy configuration."""
+    paths: set[str] = set()
+    for policy in policies:
+        if not isinstance(policy, FunctionPolicySpec) or policy.function is None:
+            continue
+        if policy.function.path != "omnigent.policies.builtins.github.github_policy":
+            continue
+        arguments = policy.function.arguments or {}
+        for parameter in ("read_repos_file", "write_repos_file"):
+            path = arguments.get(parameter)
+            if isinstance(path, str):
+                paths.add(path)
+    return {path: _load_repo_list_file(path) for path in paths}
+
+
+def _configured_repos(
+    inline: list[str] | None, file_path: str | None, env_name: str | None
+) -> Set[str]:
+    """Use a private repo list, with no inline fallback for an unavailable source."""
+    if file_path is not None:
+        if env_name is not None:
+            raise ValueError("Choose a repo allowlist file or environment variable")
+        from omnigent.runtime import get_caps
+
+        return get_caps().github_repo_list_files.get(file_path, frozenset())
+    if env_name is not None:
+        return _read_repo_list(os.environ.get(env_name, ""))
+    return _normalize_repos(inline)
+
+
 # ── The policy factory ─────────────────────────────────────────────────────────
 
 
@@ -1441,6 +1497,10 @@ def github_policy(
     read_all: bool = True,
     read_repos: list[str] | None = None,
     write_repos: list[str] | None = None,
+    read_repos_file: str | None = None,
+    write_repos_file: str | None = None,
+    read_repos_env: str | None = None,
+    write_repos_env: str | None = None,
     write_branches: list[str] | None = None,
     allow_destructive: bool = False,
     deny_tag_push: bool = True,
@@ -1459,6 +1519,14 @@ def github_policy(
         ``owner/repo`` or GitHub URLs, e.g. ``["octo/hello"]``. ``None`` → none.
     :param write_repos: Repos the agent may write to, as ``owner/repo`` or URLs.
         ``None`` → no repo is writable.
+    :param read_repos_file: Absolute or home-relative UTF-8 file listed in
+        startup policy configuration. One read repo per line. Replaces ``read_repos``.
+    :param write_repos_file: Startup file in the same format. Replaces
+        ``write_repos``. Missing, unreadable or unregistered files grant no writes.
+    :param read_repos_env: Environment variable containing newline-separated
+        read repos. Use either the file or the environment variable.
+    :param write_repos_env: Environment variable containing newline-separated
+        write repos. Use either the file or the environment variable.
     :param write_branches: Branches writable within an allowed repo, e.g.
         ``["main", "develop"]``. ``None`` / empty means branches are not
         restricted (any branch on an allowed repo is writable).
@@ -1490,8 +1558,9 @@ def github_policy(
     :returns: A one-argument policy callable returning a :class:`PolicyResponse`
         or ``None`` (abstain → ALLOW).
     """
-    allowed_read_repos = _normalize_repos(read_repos)
-    allowed_write_repos = _normalize_repos(write_repos)
+    allowed_read_repos = _configured_repos(read_repos, read_repos_file, read_repos_env)
+    allowed_write_repos = _configured_repos(write_repos, write_repos_file, write_repos_env)
+    private_write_source = write_repos_file is not None or write_repos_env is not None
     allowed_write_branches = _normalize_branches(write_branches)
     prefixes = (
         tuple(mcp_tool_prefixes) if mcp_tool_prefixes is not None else _DEFAULT_TOOL_PREFIXES
@@ -1550,6 +1619,8 @@ def github_policy(
             for shell).
         :returns: ``None`` to allow, or a DENY / *no_repo* / *no_branch* decision.
         """
+        if private_write_source and not allowed_write_repos:
+            return _deny(f"{deny_reason} The local write allowlist grants no repositories.")
         if not repos:
             return no_repo
         if not (repos <= allowed_write_repos):
@@ -1649,6 +1720,8 @@ def github_policy(
         :returns: ``None`` to allow, or a DENY / ASK decision.
         """
         if op.kind == "unparseable":
+            if private_write_source and not allowed_write_repos:
+                return _deny(f"{deny_reason} The local write allowlist grants no repositories.")
             return _ask(
                 f"Could not parse a git/gh command ({op.detail!r}) to check it against "
                 f"the GitHub policy. Approve to run it?"
@@ -1773,6 +1846,22 @@ POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Repos (owner/repo or GitHub URLs) the agent may write to.",
+                },
+                "read_repos_file": {
+                    "type": "string",
+                    "description": "Startup UTF-8 read allowlist, one repo per line.",
+                },
+                "write_repos_file": {
+                    "type": "string",
+                    "description": "Startup UTF-8 write allowlist, one repo per line.",
+                },
+                "read_repos_env": {
+                    "type": "string",
+                    "description": "Environment variable name for newline-separated read repos.",
+                },
+                "write_repos_env": {
+                    "type": "string",
+                    "description": "Environment variable name for newline-separated write repos.",
                 },
                 "write_branches": {
                     "type": "array",

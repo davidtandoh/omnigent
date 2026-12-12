@@ -208,6 +208,8 @@ class EvaluationContext:
         (``Conversation.title``). Surfaced as
         ``event["context"]["conversation_title"]``. ``None`` when the
         conversation has no title yet, or in contexts with no engine.
+    :param workspace: Absolute session workspace from the conversation record,
+        surfaced as ``event["context"]["workspace"]``.
     :param turn_final: On ``RESPONSE``, the runner relay sets ``True`` for
         the final text segment of a successful turn and ``False`` for
         intermediate segments or failed, cancelled, and incomplete turns.
@@ -233,6 +235,7 @@ class EvaluationContext:
     llm_client: PolicyLLMClient | None = None
     conversation_id: str | None = None
     conversation_title: str | None = None
+    workspace: str | None = None
     turn_final: bool | None = None
 
 

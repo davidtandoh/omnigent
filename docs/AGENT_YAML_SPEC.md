@@ -99,6 +99,44 @@ launch. The older `llm.reasoning_effort` is still accepted as a back-compat alia
 (lifted to `executor.reasoning_effort` at parse time); when both are set,
 `executor.reasoning_effort` takes precedence.
 
+### Claude Code preapprovals in a bundle
+
+Set `executor.config.allowed_tools` in the bundle's `config.yaml` to
+preapprove Claude Code permission rules for a runner-launched worker.
+
+```yaml
+spec_version: 1
+name: example-worker
+executor:
+  type: omnigent
+  config:
+    harness: claude-native
+    permission_mode: auto
+    allowed_tools:
+      - Read
+      - "Bash(git diff:*)"
+      - "Edit(/tests/**)"
+```
+
+The runner adds these rules to Claude Code's `--allowedTools` along with
+any caller and framework rules. The permission mode and Omnigent policy
+hooks still apply. Use `Edit(path)` for scoped `Edit` and `Write` approvals.
+A path starting with `/` is relative to the session's primary working
+directory for CLI rules. Use `//` for a filesystem-absolute path.
+
+Claude Code checks each segment of a shell chain or pipeline separately.
+For example, `git ls-files | grep -c .` can use `Bash(git ls-files)` and
+`Bash(grep -c .)`. Bash patterns match command text, so use exact
+arguments where practical. A configuration lint flags common broad shell
+patterns, redirects, command runners, unscoped writes, root-wide and
+home-wide write globs, and Omnigent MCP wildcards. Granting these rules
+requires `executor.config.allow_unsafe_tools: true`. The permission boundary
+comes from Claude Code's permission checks and any configured Omnigent policy
+hooks. Use `Edit(/**)` for the session worktree or a rule such as
+`Edit(//desk/data/**)` for a specific directory outside it.
+See [Claude Code permission rules](https://code.claude.com/docs/en/permissions)
+for matching, precedence, and additional safeguards.
+
 The `cursor` harness (Cursor's `cursor-agent`) is the exception: it talks
 only to Cursor's own backend and has no custom API base-URL, so the Databricks
 gateway / `auth.type: databricks` does not apply. Authenticate it with

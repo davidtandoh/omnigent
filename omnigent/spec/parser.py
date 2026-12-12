@@ -108,6 +108,8 @@ _YAML_1_2_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
 # ``executor.config`` keys whose YAML types must survive instead of being string-coerced.
 _STRUCTURED_EXECUTOR_CONFIG_KEYS: frozenset[str] = frozenset(
     {
+        "allow_unsafe_tools",
+        "allowed_tools",
         "broker_gateway",
         "context_files",
         "disable_native_tools",
@@ -858,6 +860,12 @@ def _parse_executor(
             str(k): (v if k in _STRUCTURED_EXECUTOR_CONFIG_KEYS else str(v))
             for k, v in raw_config.items()
         }
+    if "allowed_tools" in config or "allow_unsafe_tools" in config:
+        from omnigent.harnesses.claude_native.permission_rules import parse_allowed_tools
+
+        parse_allowed_tools(
+            config.get("allowed_tools", []), allow_unsafe=config.get("allow_unsafe_tools", False)
+        )
     # Top-level ``executor.profile`` populates the concrete
     # ``ExecutorSpec.profile`` field for every executor type. For
     # ``omnigent`` we ALSO mirror it into ``config["profile"]``

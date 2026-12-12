@@ -413,6 +413,8 @@ quoting. Ordinary single-quoted or escaped literal delimiters remain arguments.
 | `read_all` | boolean | `true` | Allow all reads |
 | `read_repos` | string[] | `[]` | Repos readable when `read_all` is false (`owner/repo` or URLs) |
 | `write_repos` | string[] | `[]` | Repos the agent may write to |
+| `read_repos_file`, `write_repos_file` | string | unset | Absolute or home-relative allowlist file path |
+| `read_repos_env`, `write_repos_env` | string | unset | Name of an environment variable holding the list |
 | `write_branches` | string[] | `[]` | Branches writable within allowed repos (empty = any) |
 | `mcp_tool_prefixes` | string[] | `["mcp__github__", "github__"]` | Tool-name prefixes to match |
 | `shell_tools` | string[] | `["sys_os_shell"]` | Shell tools whose commands are parsed for git/gh |
@@ -429,6 +431,47 @@ github_access:
       - "feature/*"
       - "fix/*"
 ```
+
+Use a local file or environment variable to keep repo names out of a shared
+agent bundle. Set one source per list. It replaces the corresponding inline
+list. Both formats accept one `owner/repo` or GitHub URL per line, with blank
+lines and lines starting with `#` ignored. For native Claude Code policy
+hooks, set the environment variable on the Omnigent server. To use a file,
+list its path under `policies:` in the server configuration. The server reads
+each configured file at startup. Restart the server to load edits. A missing,
+unreadable, empty, or unregistered write list denies remote writes, including
+writes with an undetermined repo. Set `read_all: false` to enforce the read list.
+
+```yaml
+policies:
+  github_access:
+    type: function
+    handler: omnigent.policies.builtins.github.github_policy
+    factory_params:
+      write_repos_file: ~/.config/omnigent/github-write-repos.txt
+```
+
+### Worker file writes
+
+#### `worktree_guard`
+
+This policy checks file write and edit tools, including Claude Code's
+absolute `file_path` arguments. It resolves the target and permits writes
+inside the session workspace or an `extra_roots` directory. A relative
+target resolves from the recorded session workspace. The policy requires an
+absolute workspace path that matches its real path. It checks the workspace
+when building the policy and checks for missing directories and symlinked
+components on each write. The evaluator needs access to the worker's
+filesystem for these checks.
+
+Configure each extra root as an exact absolute directory. For scratchpads,
+supply only the path of this session's scratchpad, if known. The policy rejects
+wildcards, the filesystem root, the server home directory and its ancestors,
+and traversal components. It logs a warning when it skips a missing or
+non-canonical directory or resolves the system `/tmp` alias on macOS to
+`/private/tmp`. A symlink in the pinned path revokes access through that root.
+This policy covers file tools. Shell commands follow the applicable shell
+rules and policies.
 
 ### Google Workspace
 

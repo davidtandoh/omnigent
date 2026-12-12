@@ -9661,7 +9661,8 @@ async def _auto_create_claude_terminal(
         ``os_env`` (sandbox / egress_rules / env_passthrough) is threaded
         through as the terminal's inheritance parent so the YAML sandbox
         config (e.g. ``type: none``) is honoured instead of being
-        overridden by ``_default_sandbox_for_platform``.
+        overridden by ``_default_sandbox_for_platform``. Its Claude permission
+        rules are merged into the terminal's allowlist.
     :param skills_filter: The agent spec's ``skills_filter`` (``"all"``
         / ``"none"`` / list of skill names), threaded to
         :func:`augment_claude_args`. Defaults to ``"all"``.
@@ -9693,6 +9694,16 @@ async def _auto_create_claude_terminal(
     from omnigent.harnesses.claude_native.forwarder import reset_transcript_forward_state
     from omnigent.inner.bundle_skills import claude_agents_skill_overlay
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+
+    spec = _unwrap_resolved_spec(agent_spec)
+    spec_allowed_tools: tuple[str, ...] = ()
+    if isinstance(spec, AgentSpec) and "allowed_tools" in spec.executor.config:
+        from omnigent.harnesses.claude_native.permission_rules import parse_allowed_tools
+
+        spec_allowed_tools = parse_allowed_tools(
+            spec.executor.config["allowed_tools"],
+            allow_unsafe=spec.executor.config.get("allow_unsafe_tools", False),
+        )
 
     workspace = str(
         _claude_session_workspace(
@@ -10440,7 +10451,6 @@ async def _auto_create_claude_terminal(
         # Reuse the bridge's owned directory across retries and terminal transfers.
         # Its dead-owner cleanup also reclaims these generated skill links.
         bundle_dir = bridge_dir / "skill-bundle"
-        spec = _unwrap_resolved_spec(agent_spec)
         _ensure_orchestrator_skills_in_bundle(
             bundle_dir,
             agent_spec,
@@ -10466,7 +10476,7 @@ async def _auto_create_claude_terminal(
         append_system_prompt=await _native_startup_instructions(
             agent_spec, server_client, session_id, routed_spawn_note, workspace=workspace
         ),
-        allowed_tools=routed_spawn_tools,
+        allowed_tools=(*routed_spawn_tools, *spec_allowed_tools),
         # The route-turn hook is registered only when this session can
         # actually route; otherwise every submit would pay its round trip.
         turn_routing=_claude_turn_router is not None,

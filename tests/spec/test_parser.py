@@ -57,6 +57,83 @@ def test_parse_minimal(agent_dir: Path) -> None:
     assert spec.model_egress is None
 
 
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "Bash",
+        "Bash(*)",
+        "Bash( ** )",
+        "Bash(:*)",
+        "Bash(* * *)",
+        "Bash(* status)",
+        "Bash(sh -c *)",
+        "Bash(/bin/bash -c *)",
+        "Bash(zsh -c *)",
+        "Bash(python3.12 *)",
+        "Bash(node *)",
+        "Bash(perl *)",
+        "Bash(ruby *)",
+        "Bash(env *)",
+        "Bash(git status; *)",
+        "Bash(git status && *)",
+        "Bash(git status | *)",
+        "Bash(echo $(date))",
+        "Bash(echo `date`)",
+        "Bash(git status > /example/output)",
+        "Bash(sudo *)",
+        "Bash(bun *)",
+        "Bash(deno *)",
+        "Bash(npx *)",
+        "Bash(uv run *)",
+        "Bash(nohup *)",
+        "Bash(timeout *)",
+        "Bash(osascript *)",
+        "Bash(ssh *)",
+        "Bash(just *)",
+        "Bash(git -c *)",
+        "Bash(git -C /example -ccolor.ui=false status)",
+        "PowerShell(iex *)",
+        "PowerShell(Invoke-Expression *)",
+        "Write",
+        "Edit",
+        "Edit(*)",
+        "Edit(//*/**)",
+        "Edit(///**)",
+        "Write(//**/*)",
+        "Edit(//[ab]*/**)",
+        "Edit(~/**)",
+        "Write(~/./*)",
+        "mcp__omnigent__*",
+    ],
+)
+def test_parse_claude_native_rejects_unsafe_rules(tmp_path: Path, rule: str) -> None:
+    executor_config = {"harness": "claude-native", "allowed_tools": [rule]}
+    config = {"spec_version": 1, "executor": {"config": executor_config}}
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    with pytest.raises(OmnigentError, match="allow_unsafe_tools"):
+        parse(tmp_path)
+    executor_config["allow_unsafe_tools"] = True
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert parse(tmp_path).executor.config["allowed_tools"] == [rule]
+
+
+def test_parse_claude_native_accepts_scoped_worker_rules(tmp_path: Path) -> None:
+    rules = [
+        "Edit(/**)",
+        "Edit(//worktree/**)",
+        "Edit(//desk/data/**)",
+        "Edit(~/project/**)",
+        "Bash(git diff *)",
+        "Bash(git -C /example status)",
+        "Bash(uv --version)",
+    ]
+    executor_config = {"harness": "claude-native", "allowed_tools": rules}
+    config = {"spec_version": 1, "executor": {"config": executor_config}}
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert parse(tmp_path).executor.config["allowed_tools"] == rules
+
+
 def test_parse_model_egress_as_distinct_typed_grant(tmp_path: Path) -> None:
     rule = "POST workspace.databricks.com/ai-gateway/codex/v1/responses"
     (tmp_path / "config.yaml").write_text(

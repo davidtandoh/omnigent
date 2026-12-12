@@ -9,14 +9,21 @@ The evaluators run runner-side at tool dispatch
 
 from __future__ import annotations
 
+import logging
 import posixpath
 import re
 import shlex
+import stat
+import sys
 from collections.abc import Callable, Collection
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, TypeAlias
 
 from omnigent.policies.builtins._shell import SHELL_TOOLS
 from omnigent.policies.builtins.safety import NATIVE_WRITE_TOOLS
+
+_logger = logging.getLogger(__name__)
 
 # Heterogeneous JSON-shaped maps — the V0 policy event + decision payloads.
 _Json: TypeAlias = dict[str, Any]  # type: ignore[explicit-any]
@@ -560,82 +567,128 @@ def headless_subagent_purpose_guard(
     return _evaluate
 
 
+@lru_cache(maxsize=256)
+def _canonical_extra_root(root: Path) -> Path:
+    canonical = root.resolve(strict=True)
+    if not canonical.is_dir():
+        raise ValueError("extra_roots entries must be directories")
+    if canonical != root:
+        # Accept the system alias without trusting links below it on policy rebuilds.
+        if (
+            sys.platform != "darwin"
+            or not root.is_relative_to("/tmp")
+            or canonical != Path("/private/tmp") / root.relative_to("/tmp")
+        ):
+            raise ValueError("extra_roots entries must be canonical directories")
+        _logger.warning("Normalized worktree_guard extra root %s to %s", root, canonical)
+    return canonical
+
+
+def _worktree_extra_roots(values: list[str] | None) -> tuple[Path, ...]:
+    """Pin exact directories while rejecting broad roots and traversal."""
+    if not values:
+        return ()
+    home = Path.home()
+    home_paths = (home, home.resolve())
+    roots: list[Path] = []
+    for value in values:
+        root = Path(value)
+        if (
+            not root.is_absolute()
+            or root == Path(root.anchor)
+            or any(home_path.is_relative_to(root) for home_path in home_paths)
+            or str(root) != value
+            or ".." in root.parts
+            or any(char in value for char in "*?[]\\")
+        ):
+            raise ValueError("extra_roots entries must be exact absolute subdirectories")
+        try:
+            canonical = _canonical_extra_root(root)
+        except (OSError, RuntimeError, ValueError) as exc:
+            _logger.warning("Skipping worktree_guard extra root %s: %s", root, exc)
+            continue
+        if any(home_path.is_relative_to(canonical) for home_path in home_paths):
+            raise ValueError("extra_roots entries must be exact absolute subdirectories")
+        roots.append(canonical)
+    return tuple(roots)
+
+
+def _is_real_directory(root: Path) -> bool:
+    """Confirm the pinned directory and its ancestors still exist without symlinks."""
+    try:
+        return all(stat.S_ISDIR(path.lstat().st_mode) for path in (*reversed(root.parents), root))
+    except OSError:
+        return False
+
+
+def _pin_workspace(location: object) -> Path | None:
+    if isinstance(location, str):
+        workspace = Path(location)
+        try:
+            if workspace.is_absolute() and workspace.resolve(strict=True) == workspace:
+                return workspace if workspace.is_dir() else None
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return None
+
+
+def _safe_worktree_path(path: str, workspace: Path, extra_roots: tuple[Path, ...]) -> bool:
+    """Resolve filesystem traversal after rejecting unsupported path spellings."""
+    normalized = posixpath.normpath(path)
+    if not path or "\\" in path or normalized.startswith(("//", "~")):
+        return False
+    if re.match(r"^[A-Za-z]:", normalized):
+        return False
+    try:
+        target = (workspace / path).resolve()
+        return target.is_relative_to(workspace) or any(
+            target.is_relative_to(root) and _is_real_directory(root) for root in extra_roots
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def worktree_guard(
     *,
     allowed_root: str = ".worktrees",
+    extra_roots: list[str] | None = None,
+    session_workspace: str | None = None,
     deny_reason: str = "Worker writes must stay inside its worktree.",
 ) -> Callable[[_Json, _Json], _Json]:
     """
-    Factory: confine a worker's file writes to its worktree subtree.
+    Confine file-writing tools to the session workspace and extra directories.
 
-    DENIES ``sys_os_write`` / ``sys_os_edit`` whose ``path`` is absolute
-    or escapes upward (a ``..`` segment) — what a worker would do to write
-    outside *allowed_root*. Relative in-tree paths are ALLOWED. Workers run
-    with their worktree as cwd, so legitimate edits are always relative and
-    in-tree; this catches escapes. Intended for the (unsandboxed)
-    implementer worker specs, not the orchestrator.
-
-    :param allowed_root: The worktree root workers are confined to, e.g.
-        ``".worktrees"``. Used only in the deny message.
+    :param allowed_root: Label for the worktree in the denial message.
+    :param extra_roots: Exact absolute directories for this session, such as
+        its scratchpad or a desk output directory.
+    :param session_workspace: Recorded workspace supplied by the policy engine
+        when building for a specific session.
     :param deny_reason: Reason text surfaced on a DENY decision.
     :returns: An evaluator ``fn(event, config)`` returning a V0 decision.
     """
-
-    # Match Omnigent built-in OS write/edit, every Claude/Codex native write
-    # tool (surfaced via the PreToolUse hook), and Pi's native lowercase
-    # write/edit (surfaced via the pi ``tool_call`` hook). Pi uses the same
-    # ``path`` argument key as the Omnigent tools, so no Pi-specific arg
-    # branch is needed below.
-    _write_tools = NATIVE_WRITE_TOOLS | {"sys_os_write", "sys_os_edit", "write", "edit"}
+    roots = _worktree_extra_roots(extra_roots)
+    pinned_workspace = _pin_workspace(session_workspace)
+    write_tools = NATIVE_WRITE_TOOLS | {"sys_os_write", "sys_os_edit", "write", "edit"}
 
     def _evaluate(event: _Json, config: _Json) -> _Json:  # noqa: ARG001
-        """
-        Reject worker file writes that escape the worktree subtree.
-
-        :param event: V0 ``tool_call`` event for ``sys_os_write`` /
-            ``sys_os_edit`` / Claude native ``Write`` / ``Edit``.
-        :param config: Runtime config dict (unused).
-        :returns: DENY on an absolute or ``..``-escaping path, else ALLOW.
-        """
-        args = _tool_call(event, _write_tools)
+        """Deny write targets that cannot be resolved inside an allowed root."""
+        args = _tool_call(event, write_tools)
         if args is None:
             return _ALLOW
-        # Omnigent tools use ``path``; Claude native tools use ``file_path``,
-        # except NotebookEdit which uses ``notebook_path``. Check EVERY
-        # path-like argument present, not the first truthy one: a decoy
-        # in-tree ``path`` alongside an escaping ``notebook_path`` (or
-        # ``file_path``) must still DENY, since the tool acts on its own
-        # canonical key regardless of what else rides in the payload.
+        workspace = pinned_workspace
+        if session_workspace is None:
+            workspace = _pin_workspace((event.get("context") or {}).get("workspace"))
+        if workspace is None or not _is_real_directory(workspace):
+            return _decision("DENY", f"{deny_reason} (workspace unavailable)")
+
+        # Inspect all path fields because the tool may ignore a decoy field.
         paths = [
             value
             for key in ("path", "file_path", "notebook_path")
             if isinstance(value := args.get(key), str)
         ]
         for path in paths:
-            # Backslashes are not valid in POSIX paths and could confuse
-            # downstream processing into treating them as separators, slipping a
-            # ``..\\`` past the split-on-'/' traversal check.
-            if "\\" in path:
-                return _decision("DENY", f"{deny_reason} (outside {allowed_root}/: {path!r})")
-            # posixpath, NOT os.path: the tool contract is POSIX-shaped, and
-            # ntpath.normpath rewrites "/" to "\", which makes the leading-"/" test
-            # below inert on a Windows runner (absolute paths would ALLOW there).
-            # normpath collapses ``..``/``.``/repeated slashes and pushes every
-            # upward traversal to the front, so a single startswith catches every
-            # escape form (e.g. "a/../../escape" → "../../escape").
-            normalized = posixpath.normpath(path)
-            if normalized.startswith(("/", "~", "..")):
-                return _decision("DENY", f"{deny_reason} (outside {allowed_root}/: {path!r})")
-            # A drive-qualified path ("C:/Windows/x") is absolute on Windows but
-            # reads as an ordinary relative dir named "C:" to posixpath, so the test
-            # above misses it. Checked on the NORMALIZED path, not the raw one:
-            # normpath strips a leading "./" (and collapses "a/../C:/..."), which
-            # would otherwise hide the drive letter from a raw-string check. UNC
-            # ("//server/share") keeps its leading slashes and is caught above.
-            # ASCII-only: Windows drives are [A-Za-z], but str.isalpha() is
-            # Unicode-aware and would also reject a relative dir named e.g. "Ω:".
-            drive = normalized[:1]
-            if drive.isascii() and drive.isalpha() and normalized[1:2] == ":":
+            if not _safe_worktree_path(path, workspace, roots):
                 return _decision("DENY", f"{deny_reason} (outside {allowed_root}/: {path!r})")
         return _ALLOW
 
@@ -744,7 +797,22 @@ POLICY_REGISTRY: list[dict[str, object]] = [
         "name": "Restrict Writes to Git Worktree",
         "description": "Blocks file writes (sys_os_write/edit, Claude/Codex native "
         "Write/Edit/MultiEdit/NotebookEdit, and Pi native write/edit) outside the worker's "
-        "git worktree to prevent cross-branch contamination",
+        "git worktree or configured extra roots to prevent cross-branch contamination",
+        "params_schema": {
+            "type": "object",
+            "properties": {
+                "allowed_root": {
+                    "type": "string",
+                    "description": "Label for the worktree in denial messages.",
+                },
+                "extra_roots": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Exact absolute directories for this session.",
+                },
+                "deny_reason": {"type": "string"},
+            },
+        },
     },
     {
         "handler": "omnigent.policies.builtins.orchestration.read_only_os",

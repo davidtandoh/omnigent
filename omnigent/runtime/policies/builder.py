@@ -850,12 +850,14 @@ def build_policy_engine(
     # Fall back to the server's gateway connection for prompt-policy
     # classifiers (else they default to api.openai.com).
     effective_connection_override = connection_override or server_connection
+    workspace = conv.workspace if conv is not None else None
     return PolicyEngine(
         policies=[
             _instantiate_policy(
                 s,
                 agent_llm=spec.llm,
                 connection_override=effective_connection_override,
+                workspace=workspace,
             )
             for s in all_policy_specs
         ],
@@ -869,6 +871,7 @@ def build_policy_engine(
         ),
         conversation_id=conversation_id,
         conversation_title=conv.title if conv is not None else None,
+        workspace=workspace,
         initial_labels=initial_labels,
         initial_session_state=initial_session_state,
         initial_usage=initial_usage,
@@ -1029,6 +1032,7 @@ def _instantiate_policy(
     *,
     agent_llm: LLMConfig | None,
     connection_override: dict[str, str] | None = None,
+    workspace: str | None = None,
 ) -> Policy:
     """
     Dispatch a :class:`PolicySpec` to the matching runtime
@@ -1041,6 +1045,7 @@ def _instantiate_policy(
         override. Unused for Function policies.
     :param connection_override: Forwarded to the prompt classifier
         as a fallback when the policy / agent declare no connection.
+    :param workspace: Recorded session workspace for workspace-bound policies.
     :returns: A :class:`Policy` subclass instance bound to
         the spec.
     :raises NotImplementedError: When ``spec`` is not a
@@ -1048,7 +1053,7 @@ def _instantiate_policy(
         protection.
     """
     if isinstance(spec, FunctionPolicySpec):
-        return resolve_function_policy(spec)
+        return resolve_function_policy(spec, workspace=workspace)
     raise NotImplementedError(
         f"Policy type {type(spec).__name__} for {spec.name!r} is not "
         f"a known subclass of PolicySpec (FunctionPolicySpec).",
