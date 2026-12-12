@@ -139,7 +139,15 @@ _SUDO_VALUE_OPTS: frozenset[str] = frozenset(
 _GIT_GLOBAL_VALUE_OPTS: frozenset[str] = frozenset(
     {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
 )
-_PUSH_SHORT_VALUE_OPTS: frozenset[str] = frozenset({"o"})
+_PUSH_LONG_VALUE_OPTS = {
+    "--repo",
+    "--receive-pack",
+    "--exec",
+    "--push-option",
+    "--recurse-submodules",
+}
+_PUSH_DENIED_LONG_OPTS = {"--mirror", "--prune", "--tags", "--follow-tags", "--force"}
+_DEFAULT_BRANCHES = {"main", "master", "dev"}
 _ENV_ASSIGNMENT_RE: re.Pattern[str] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 _SHELL_TOOLS: frozenset[str] = SHELL_TOOLS
 
@@ -297,43 +305,19 @@ def _rm_severity(argv: list[str]) -> str | None:
     return "DENY" if any(_rm_target_is_catastrophic(t) for t in targets) else "ASK"
 
 
-def _push_short_option_is_destructive(token: str) -> bool:
-    """
-    Whether a bundled ``git push`` short option token force-pushes or deletes.
-
-    Git accepts combined short options such as ``-uf`` and ``-df``. A short
-    option that takes an attached value (currently ``-o`` / push-option) stops
-    flag parsing for the rest of that token so values like ``-o=fast`` are not
-    mistaken for force/delete flags.
-
-    :param token: A short-option token from after ``git push``, e.g. ``"-uf"``.
-    :returns: ``True`` if the token contains destructive ``-f`` or ``-d`` flags.
-    """
-    for opt in token[1:]:
-        if opt in ("f", "d"):
-            return True
-        if opt in _PUSH_SHORT_VALUE_OPTS:
-            return False
-    return False
+def _is_deletable_branch_ref(ref: str) -> bool:
+    # Unqualified refs can resolve to tags on the remote, even with --delete.
+    branch = ref.removeprefix("refs/heads/")
+    return (
+        branch != ref
+        and bool(branch)
+        and branch not in _DEFAULT_BRANCHES
+        and not any(char in branch for char in ":$*?[")
+    )
 
 
 def _push_severity(argv: list[str]) -> str | None:
-    """
-    Classify a single ``git push`` statement by blast radius.
-
-    A force-push (``--force`` / ``--force-with-lease`` / ``-f`` / a
-    ``+``-prefixed refspec / ``--mirror``) or a remote-branch deletion
-    (``--delete`` / ``--prune`` / ``-d`` / a ``:``-prefixed refspec) is
-    irreversible → ``"DENY"``. Any other ``git push`` is outward → ``"ASK"``.
-    The ``git`` subcommand is resolved past global options
-    (``git -C <path> push …``) so ``"push"`` appearing as an argument value
-    (e.g. a commit message) is not mistaken for the subcommand. Anything that
-    is not a ``git push`` returns ``None``.
-
-    :param argv: One statement's tokens, e.g.
-        ``["git", "push", "origin", "+main"]``.
-    :returns: ``"DENY"``, ``"ASK"``, or ``None``.
-    """
+    """Classify a git push, including deletions that always need a decision."""
     i = _command_index_after_shell_prefixes(argv)
     if i >= len(argv) or argv[i] != "git":
         return None
@@ -342,17 +326,52 @@ def _push_severity(argv: list[str]) -> str | None:
         j += 2 if argv[j] in _GIT_GLOBAL_VALUE_OPTS and j + 1 < len(argv) else 1
     if j >= len(argv) or argv[j] != "push":
         return None
-    for tok in argv[j + 1 :]:
-        if tok.startswith("--force") or tok in ("--delete", "--mirror", "--prune"):
-            return "DENY"
-        if (
-            tok.startswith("-")
-            and not tok.startswith("--")
-            and _push_short_option_is_destructive(tok)
-        ):
-            return "DENY"
-        if len(tok) > 1 and tok[0] in "+:":  # +refspec (force) / :refspec (delete)
-            return "DENY"
+
+    delete = False
+    options_ended = False
+    operands: list[str] = []
+    args = iter(argv[j + 1 :])
+    for token in args:
+        if options_ended or token == "-" or not token.startswith("-"):
+            operands.append(token)
+        elif token == "--":
+            options_ended = True
+        elif token.startswith("--"):
+            option, equals, _ = token.partition("=")
+            if option.startswith("--force") or any(
+                denied.startswith(option) for denied in _PUSH_DENIED_LONG_OPTS
+            ):
+                return "DENY"
+            if "--delete".startswith(option) and len(option) >= len("--de"):
+                delete = True
+            elif not equals and option in _PUSH_LONG_VALUE_OPTS:
+                next(args, None)
+        else:
+            # The first -o consumes the rest of the bundle or a separate value.
+            flags, push_option, value = token[1:].partition("o")
+            if "f" in flags:
+                return "DENY"
+            delete = delete or "d" in flags
+            if push_option and not value:
+                next(args, None)
+
+    refspecs = operands[1:]
+    if any(
+        ref.startswith("+")
+        or ref == "tag"
+        or any(part.startswith(("refs/tags/", "tags/")) for part in ref.split(":"))
+        for ref in refspecs
+    ):
+        return "DENY"
+    if delete:
+        if refspecs and all(map(_is_deletable_branch_ref, refspecs)):
+            return "DELETE_BRANCH"
+        return "DENY"
+    if any(ref.startswith(":") and ref != ":" for ref in refspecs):
+        # Keep mixed updates and deletions denied even if the deletes name branches.
+        if all(ref.startswith(":") and _is_deletable_branch_ref(ref[1:]) for ref in refspecs):
+            return "DELETE_BRANCH"
+        return "DENY"
     return "ASK"
 
 
@@ -373,9 +392,9 @@ def blast_radius(
     ALLOWED.
 
     :param gate_pushes: When ``True`` (default), recoverable-but-outward
-        commands return ``risky_action``. When ``False`` only the
-        catastrophic DENY set is enforced — use only for trusted
-        unattended batch runs.
+        commands return ``risky_action``. When ``False``, the
+        catastrophic DENY set and the remote branch deletion gate still
+        apply. Use only for trusted unattended batch runs.
     :param risky_action: Verdict for recoverable-but-outward commands:
         ``"ASK"`` (default) or ``"DENY"``.
     :param deny_reason: Reason text surfaced on a DENY decision.
@@ -417,7 +436,9 @@ def blast_radius(
         }
         if "DENY" in severities or any(p.search(command) for p in _DENY_PATTERNS):
             return _decision("DENY", f"{deny_reason} (irreversible: {command!r})")
-        if gate_pushes and ("ASK" in severities or any(p.search(command) for p in _ASK_PATTERNS)):
+        if "DELETE_BRANCH" in severities or (
+            gate_pushes and ("ASK" in severities or any(p.search(command) for p in _ASK_PATTERNS))
+        ):
             reason = (
                 "High-blast-radius command needs approval"
                 if normalized_risky_action == "ASK"
