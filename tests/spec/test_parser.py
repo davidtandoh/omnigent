@@ -57,6 +57,19 @@ def test_parse_minimal(agent_dir: Path) -> None:
     assert spec.model_egress is None
 
 
+@pytest.mark.parametrize("rule", ["Bash", "Bash(*)", "Bash( ** )", "Bash(:*)", "Bash(* * *)"])
+def test_parse_claude_native_rejects_blanket_shell_rules(tmp_path: Path, rule: str) -> None:
+    executor_config = {"harness": "claude-native", "allowed_tools": [rule]}
+    config = {"spec_version": 1, "executor": {"config": executor_config}}
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    with pytest.raises(OmnigentError, match="allow_unsafe_tools"):
+        parse(tmp_path)
+    executor_config["allow_unsafe_tools"] = True
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert parse(tmp_path).executor.config["allowed_tools"] == [rule]
+
+
 def test_parse_model_egress_as_distinct_typed_grant(tmp_path: Path) -> None:
     rule = "POST workspace.databricks.com/ai-gateway/codex/v1/responses"
     (tmp_path / "config.yaml").write_text(

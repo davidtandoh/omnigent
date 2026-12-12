@@ -22,6 +22,7 @@ unlike the Google builtin — there is no session_state round-trip layer.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -74,6 +75,31 @@ def _action(result: PolicyResponse | None) -> str:
 # ══════════════════════════════════════════════════════════════════════════════
 # Layer 1 — MCP reads
 # ══════════════════════════════════════════════════════════════════════════════
+
+
+def test_repo_allowlists_load_from_local_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    writes = tmp_path / "write-repos.txt"
+    writes.write_text("# Publish targets\n\n octo/hello \n", encoding="utf-8")
+    monkeypatch.setenv("WORKER_READ_REPOS", "octo/docs\nocto/other")
+    policy = github_policy(
+        read_all=False, read_repos_env="WORKER_READ_REPOS", write_repos_file=str(writes)
+    )
+    assert _action(policy(_sh("git push https://github.com/octo/hello.git topic"))) == "ALLOW"
+    assert _action(policy(_sh("git push https://github.com/octo/other.git topic"))) == "DENY"
+    read = tc("mcp__github__get_file_contents", {"owner": "octo", "repo": "docs"})
+    assert _action(policy(read)) == "ALLOW"
+
+
+@pytest.mark.parametrize("contents", [None, b"\xff"], ids=["missing", "invalid-utf8"])
+def test_write_allowlist_file_fails_closed(tmp_path: Path, contents: bytes | None) -> None:
+    path = tmp_path / "write-repos.txt"
+    if contents is not None:
+        path.write_bytes(contents)
+    policy = github_policy(write_repos_file=str(path), write_repos=[_REPO])
+    assert _action(policy(_sh("git push https://github.com/octo/hello.git topic"))) == "DENY"
+    assert _action(policy(_sh("git push origin topic"))) == "DENY"
 
 
 def test_read_all_allows_any_read() -> None:

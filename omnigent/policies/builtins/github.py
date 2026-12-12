@@ -68,10 +68,12 @@ YAML usage::
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shlex
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -1433,6 +1435,34 @@ def _classify_shell_command(command: str, _depth: int = 0) -> list[_ShellOp]:
     return ops
 
 
+def _configured_repos(
+    inline: list[str] | None, file_path: str | None, env_name: str | None
+) -> set[str]:
+    """Load a private repo list, with no inline fallback for an unavailable source."""
+    if file_path is None and env_name is None:
+        return _normalize_repos(inline)
+    if file_path is not None and env_name is not None:
+        raise ValueError("Choose a repo allowlist file or environment variable")
+    try:
+        if file_path is None:
+            text = os.environ.get(env_name or "", "")
+        else:
+            path = Path(file_path).expanduser()
+            if not path.is_absolute() or not path.is_file():
+                return set()
+            with path.open(encoding="utf-8") as handle:
+                limit = 65_536
+                text = handle.read(limit + 1)
+                if len(text) > limit:
+                    return set()
+    except (OSError, ValueError, RuntimeError):
+        return set()
+    entries = (line.strip() for line in text.splitlines())
+    return {
+        repo for entry in entries if not entry.startswith("#") and (repo := _normalize_repo(entry))
+    }
+
+
 # ── The policy factory ─────────────────────────────────────────────────────────
 
 
@@ -1441,6 +1471,10 @@ def github_policy(
     read_all: bool = True,
     read_repos: list[str] | None = None,
     write_repos: list[str] | None = None,
+    read_repos_file: str | None = None,
+    write_repos_file: str | None = None,
+    read_repos_env: str | None = None,
+    write_repos_env: str | None = None,
     write_branches: list[str] | None = None,
     allow_destructive: bool = False,
     deny_tag_push: bool = True,
@@ -1459,6 +1493,14 @@ def github_policy(
         ``owner/repo`` or GitHub URLs, e.g. ``["octo/hello"]``. ``None`` → none.
     :param write_repos: Repos the agent may write to, as ``owner/repo`` or URLs.
         ``None`` → no repo is writable.
+    :param read_repos_file: Local UTF-8 file containing one read repo per line.
+        An absolute or home-relative path. Replaces ``read_repos``.
+    :param write_repos_file: Local file in the same format for the write list.
+        Replaces ``write_repos``. Missing or unreadable files grant no writes.
+    :param read_repos_env: Environment variable containing newline-separated
+        read repos. Use either the file or the environment variable.
+    :param write_repos_env: Environment variable containing newline-separated
+        write repos. Use either the file or the environment variable.
     :param write_branches: Branches writable within an allowed repo, e.g.
         ``["main", "develop"]``. ``None`` / empty means branches are not
         restricted (any branch on an allowed repo is writable).
@@ -1490,8 +1532,9 @@ def github_policy(
     :returns: A one-argument policy callable returning a :class:`PolicyResponse`
         or ``None`` (abstain → ALLOW).
     """
-    allowed_read_repos = _normalize_repos(read_repos)
-    allowed_write_repos = _normalize_repos(write_repos)
+    allowed_read_repos = _configured_repos(read_repos, read_repos_file, read_repos_env)
+    allowed_write_repos = _configured_repos(write_repos, write_repos_file, write_repos_env)
+    private_write_source = write_repos_file is not None or write_repos_env is not None
     allowed_write_branches = _normalize_branches(write_branches)
     prefixes = (
         tuple(mcp_tool_prefixes) if mcp_tool_prefixes is not None else _DEFAULT_TOOL_PREFIXES
@@ -1550,6 +1593,8 @@ def github_policy(
             for shell).
         :returns: ``None`` to allow, or a DENY / *no_repo* / *no_branch* decision.
         """
+        if private_write_source and not allowed_write_repos:
+            return _deny(f"{deny_reason} The local write allowlist grants no repositories.")
         if not repos:
             return no_repo
         if not (repos <= allowed_write_repos):
@@ -1649,6 +1694,8 @@ def github_policy(
         :returns: ``None`` to allow, or a DENY / ASK decision.
         """
         if op.kind == "unparseable":
+            if private_write_source and not allowed_write_repos:
+                return _deny(f"{deny_reason} The local write allowlist grants no repositories.")
             return _ask(
                 f"Could not parse a git/gh command ({op.detail!r}) to check it against "
                 f"the GitHub policy. Approve to run it?"
@@ -1773,6 +1820,22 @@ POLICY_REGISTRY: list[dict[str, Any]] = [  # type: ignore[explicit-any]
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Repos (owner/repo or GitHub URLs) the agent may write to.",
+                },
+                "read_repos_file": {
+                    "type": "string",
+                    "description": "Local UTF-8 read allowlist, one repo per line.",
+                },
+                "write_repos_file": {
+                    "type": "string",
+                    "description": "Local UTF-8 write allowlist, one repo per line.",
+                },
+                "read_repos_env": {
+                    "type": "string",
+                    "description": "Environment variable name for newline-separated read repos.",
+                },
+                "write_repos_env": {
+                    "type": "string",
+                    "description": "Environment variable name for newline-separated write repos.",
                 },
                 "write_branches": {
                     "type": "array",

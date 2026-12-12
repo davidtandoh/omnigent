@@ -233,6 +233,7 @@ class EventContext(TypedDict, total=False):
     # ``str | None``: the value is ``ctx.conversation_title``, ``None`` when
     # the conversation has no title yet.
     conversation_title: str | None
+    workspace: str | None
     # RESPONSE policies skip only explicit False for completion actions;
     # None preserves callers that do not distinguish segments.
     turn_final: bool | None

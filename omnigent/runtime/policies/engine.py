@@ -66,6 +66,7 @@ class PolicyEngine:
         :meth:`spec_for`.
     :param conversation_id: The conversation this engine owns
         label state for.
+    :param workspace: Absolute session workspace from the conversation record.
     :param conversation_title: The conversation's human-readable
         title. ``None`` when untitled.
     :param initial_labels: Labels already persisted for the
@@ -113,6 +114,7 @@ class PolicyEngine:
         ask_timeout: int,
         conversation_id: str,
         conversation_title: str | None = None,
+        workspace: str | None = None,
         initial_labels: dict[str, str],
         initial_session_state: dict[str, Any] | None = None,
         initial_usage: dict[str, float] | None = None,
@@ -132,6 +134,7 @@ class PolicyEngine:
         self.ask_timeout = ask_timeout
         self._conversation_id = conversation_id
         self._conversation_title = conversation_title
+        self._workspace = workspace
         # Root of this conversation's spawn tree. The per-session cost-budget
         # approval is routed here (not the per-conversation session_state) so
         # approving once covers the whole tree — a sub-agent runs as its own
@@ -373,6 +376,7 @@ class PolicyEngine:
         ctx = self._inject_llm_client(ctx)
         ctx = self._inject_conversation_id(ctx)
         ctx = self._inject_conversation_title(ctx)
+        ctx = replace(ctx, workspace=self._workspace)
 
         for policy in self.policies:
             if not self._should_fire(policy.spec, ctx):

@@ -9,10 +9,12 @@ The evaluators run runner-side at tool dispatch
 
 from __future__ import annotations
 
+import os
 import posixpath
 import re
 import shlex
 from collections.abc import Callable, Collection
+from pathlib import Path
 from typing import Any, TypeAlias
 
 from omnigent.policies.builtins._shell import SHELL_TOOLS
@@ -560,82 +562,86 @@ def headless_subagent_purpose_guard(
     return _evaluate
 
 
+def _worktree_extra_roots(values: list[str] | None) -> tuple[Path, ...]:
+    """Validate absolute paths and a single trailing component prefix wildcard."""
+    roots = tuple(Path(value) for value in values or ())
+    for root in roots:
+        literal = str(root).removesuffix("*") if root.name != "*" else str(root)
+        if not root.is_absolute() or any(char in literal for char in "*?[]\\"):
+            raise ValueError("extra_roots entries must be absolute directories or end in prefix*")
+    return roots
+
+
+def _worktree_contains_path(target: Path, root: Path) -> bool:
+    """Check containment of a canonical path using a literal root or prefix root."""
+    if not root.name.endswith("*"):
+        return target.is_relative_to(root.resolve())
+    parent = root.parent.resolve()
+    if not target.is_relative_to(parent):
+        return False
+    parts = target.relative_to(parent).parts
+    return bool(parts and parts[0].startswith(root.name[:-1]) and (parent / parts[0]).is_dir())
+
+
+def _safe_worktree_path(path: str, workspace: Path, extra_roots: tuple[Path, ...]) -> bool:
+    """Resolve filesystem traversal after rejecting unsupported path spellings."""
+    normalized = posixpath.normpath(path)
+    if not path or "\\" in path or normalized.startswith(("//", "~")):
+        return False
+    if re.match(r"^[A-Za-z]:", normalized):
+        return False
+    try:
+        target = (workspace / path).resolve()
+        return target.is_relative_to(workspace) or any(
+            _worktree_contains_path(target, root) for root in extra_roots
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def worktree_guard(
     *,
     allowed_root: str = ".worktrees",
+    extra_roots: list[str] | None = None,
     deny_reason: str = "Worker writes must stay inside its worktree.",
 ) -> Callable[[_Json, _Json], _Json]:
     """
-    Factory: confine a worker's file writes to its worktree subtree.
+    Confine file-writing tools to the session workspace and extra directories.
 
-    DENIES ``sys_os_write`` / ``sys_os_edit`` whose ``path`` is absolute
-    or escapes upward (a ``..`` segment) — what a worker would do to write
-    outside *allowed_root*. Relative in-tree paths are ALLOWED. Workers run
-    with their worktree as cwd, so legitimate edits are always relative and
-    in-tree; this catches escapes. Intended for the (unsandboxed)
-    implementer worker specs, not the orchestrator.
-
-    :param allowed_root: The worktree root workers are confined to, e.g.
-        ``".worktrees"``. Used only in the deny message.
+    :param allowed_root: Label for the worktree in the denial message.
+    :param extra_roots: Absolute directories. A trailing directory name such
+        as ``/tmp/claude-*`` permits directories with that prefix under its parent.
     :param deny_reason: Reason text surfaced on a DENY decision.
     :returns: An evaluator ``fn(event, config)`` returning a V0 decision.
     """
-
-    # Match Omnigent built-in OS write/edit, every Claude/Codex native write
-    # tool (surfaced via the PreToolUse hook), and Pi's native lowercase
-    # write/edit (surfaced via the pi ``tool_call`` hook). Pi uses the same
-    # ``path`` argument key as the Omnigent tools, so no Pi-specific arg
-    # branch is needed below.
-    _write_tools = NATIVE_WRITE_TOOLS | {"sys_os_write", "sys_os_edit", "write", "edit"}
+    roots = _worktree_extra_roots(extra_roots)
+    write_tools = NATIVE_WRITE_TOOLS | {"sys_os_write", "sys_os_edit", "write", "edit"}
 
     def _evaluate(event: _Json, config: _Json) -> _Json:  # noqa: ARG001
-        """
-        Reject worker file writes that escape the worktree subtree.
-
-        :param event: V0 ``tool_call`` event for ``sys_os_write`` /
-            ``sys_os_edit`` / Claude native ``Write`` / ``Edit``.
-        :param config: Runtime config dict (unused).
-        :returns: DENY on an absolute or ``..``-escaping path, else ALLOW.
-        """
-        args = _tool_call(event, _write_tools)
+        """Deny write targets that cannot be resolved inside an allowed root."""
+        args = _tool_call(event, write_tools)
         if args is None:
             return _ALLOW
-        # Omnigent tools use ``path``; Claude native tools use ``file_path``,
-        # except NotebookEdit which uses ``notebook_path``. Check EVERY
-        # path-like argument present, not the first truthy one: a decoy
-        # in-tree ``path`` alongside an escaping ``notebook_path`` (or
-        # ``file_path``) must still DENY, since the tool acts on its own
-        # canonical key regardless of what else rides in the payload.
+        location = (event.get("context") or {}).get("workspace") or os.environ.get(
+            "OMNIGENT_RUNNER_WORKSPACE"
+        )
+        try:
+            if location and (not isinstance(location, str) or not Path(location).is_absolute()):
+                raise ValueError("Workspace is not an absolute path")
+            workspace = (Path(location) if location else Path.cwd()).resolve(strict=True)
+            if not workspace.is_dir():
+                raise ValueError("Workspace is not a directory")
+        except (OSError, RuntimeError, ValueError):
+            return _decision("DENY", f"{deny_reason} (workspace unavailable)")
+
+        # Inspect all path fields because the tool may ignore a decoy field.
         paths = [
             value
             for key in ("path", "file_path", "notebook_path")
             if isinstance(value := args.get(key), str)
         ]
         for path in paths:
-            # Backslashes are not valid in POSIX paths and could confuse
-            # downstream processing into treating them as separators, slipping a
-            # ``..\\`` past the split-on-'/' traversal check.
-            if "\\" in path:
-                return _decision("DENY", f"{deny_reason} (outside {allowed_root}/: {path!r})")
-            # posixpath, NOT os.path: the tool contract is POSIX-shaped, and
-            # ntpath.normpath rewrites "/" to "\", which makes the leading-"/" test
-            # below inert on a Windows runner (absolute paths would ALLOW there).
-            # normpath collapses ``..``/``.``/repeated slashes and pushes every
-            # upward traversal to the front, so a single startswith catches every
-            # escape form (e.g. "a/../../escape" → "../../escape").
-            normalized = posixpath.normpath(path)
-            if normalized.startswith(("/", "~", "..")):
-                return _decision("DENY", f"{deny_reason} (outside {allowed_root}/: {path!r})")
-            # A drive-qualified path ("C:/Windows/x") is absolute on Windows but
-            # reads as an ordinary relative dir named "C:" to posixpath, so the test
-            # above misses it. Checked on the NORMALIZED path, not the raw one:
-            # normpath strips a leading "./" (and collapses "a/../C:/..."), which
-            # would otherwise hide the drive letter from a raw-string check. UNC
-            # ("//server/share") keeps its leading slashes and is caught above.
-            # ASCII-only: Windows drives are [A-Za-z], but str.isalpha() is
-            # Unicode-aware and would also reject a relative dir named e.g. "Ω:".
-            drive = normalized[:1]
-            if drive.isascii() and drive.isalpha() and normalized[1:2] == ":":
+            if not _safe_worktree_path(path, workspace, roots):
                 return _decision("DENY", f"{deny_reason} (outside {allowed_root}/: {path!r})")
         return _ALLOW
 
@@ -744,7 +750,22 @@ POLICY_REGISTRY: list[dict[str, object]] = [
         "name": "Restrict Writes to Git Worktree",
         "description": "Blocks file writes (sys_os_write/edit, Claude/Codex native "
         "Write/Edit/MultiEdit/NotebookEdit, and Pi native write/edit) outside the worker's "
-        "git worktree to prevent cross-branch contamination",
+        "git worktree or configured extra roots to prevent cross-branch contamination",
+        "params_schema": {
+            "type": "object",
+            "properties": {
+                "allowed_root": {
+                    "type": "string",
+                    "description": "Label for the worktree in denial messages.",
+                },
+                "extra_roots": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Absolute directories, with an optional final prefix wildcard.",
+                },
+                "deny_reason": {"type": "string"},
+            },
+        },
     },
     {
         "handler": "omnigent.policies.builtins.orchestration.read_only_os",

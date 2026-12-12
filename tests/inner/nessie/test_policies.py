@@ -9,6 +9,7 @@ the per-turn cap broken, or a worktree escape let through).
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -535,6 +536,39 @@ def test_worktree_guard_denies_escape_behind_decoy_path(
     """
     evaluate = worktree_guard()
     assert _result(evaluate(_tool_call(tool, **args), {})) == "DENY"
+
+
+def test_worktree_guard_resolves_workspace_and_extra_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    scratchpad = tmp_path / "claude-1001" / "s" / "session" / "scratchpad"
+    scratchpad.mkdir(parents=True)
+    desk = tmp_path / "desk"
+    desk.mkdir()
+    outside = tmp_path / "checkout-other"
+    outside.mkdir()
+    (checkout / "link").symlink_to(outside, target_is_directory=True)
+    (tmp_path / "claude-link").symlink_to(outside, target_is_directory=True)
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(checkout))
+    evaluate = worktree_guard(extra_roots=[f"{tmp_path}/claude-*/", str(desk)])
+
+    for tool, path in (
+        ("Edit", checkout / "tests" / "test_example.py"),
+        ("Write", scratchpad / "query.sql"),
+        ("Write", desk / "report.txt"),
+    ):
+        assert _result(evaluate(_tool_call(tool, file_path=str(path)), {})) == "ALLOW"
+
+    for path in (
+        outside / "file.py",
+        checkout / ".." / "escape.py",
+        checkout / "link" / "file.py",
+        tmp_path / "claude-link" / "query.sql",
+        Path("link/file.py"),
+    ):
+        assert _result(evaluate(_tool_call("Write", file_path=str(path)), {})) == "DENY"
 
 
 def test_worktree_guard_only_guards_writes() -> None:

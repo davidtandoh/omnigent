@@ -413,6 +413,8 @@ quoting. Ordinary single-quoted or escaped literal delimiters remain arguments.
 | `read_all` | boolean | `true` | Allow all reads |
 | `read_repos` | string[] | `[]` | Repos readable when `read_all` is false (`owner/repo` or URLs) |
 | `write_repos` | string[] | `[]` | Repos the agent may write to |
+| `read_repos_file`, `write_repos_file` | string | unset | Absolute or home-relative allowlist file path |
+| `read_repos_env`, `write_repos_env` | string | unset | Name of an environment variable holding the list |
 | `write_branches` | string[] | `[]` | Branches writable within allowed repos (empty = any) |
 | `mcp_tool_prefixes` | string[] | `["mcp__github__", "github__"]` | Tool-name prefixes to match |
 | `shell_tools` | string[] | `["sys_os_shell"]` | Shell tools whose commands are parsed for git/gh |
@@ -429,6 +431,41 @@ github_access:
       - "feature/*"
       - "fix/*"
 ```
+
+Use a local file or environment variable to keep repo names out of a shared
+agent bundle. Set one source per list. It replaces the corresponding inline
+list. Both formats accept one `owner/repo` or GitHub URL per line, with blank
+lines and lines starting with `#` ignored. Configure the source in the policy
+evaluator's environment or filesystem. For native Claude Code policy hooks,
+the evaluator is the Omnigent server. A missing, unreadable, or empty write
+source denies remote writes, including writes with an undetermined repo.
+Set `read_all: false` to enforce the read list.
+
+```yaml
+github_access:
+  type: function
+  handler: omnigent.policies.builtins.github.github_policy
+  factory_params:
+    write_repos_file: ~/.config/omnigent/github-write-repos.txt
+```
+
+### Worker file writes
+
+#### `worktree_guard`
+
+This policy checks file write and edit tools, including Claude Code's
+absolute `file_path` arguments. It resolves the target and permits writes
+inside the session workspace or an `extra_roots` directory. A relative
+target resolves from the workspace. The evaluator uses the recorded session
+workspace when present, then `OMNIGENT_RUNNER_WORKSPACE`, then its working
+directory. The evaluator needs local access to the worker's filesystem to
+resolve workspace paths and symlinks.
+
+Each extra root is an absolute directory. A final directory name ending
+in `*`, such as `/tmp/claude-*`, matches a directory with that prefix
+directly under the parent. Configure an exact session scratchpad path when
+the bundle can supply one. This policy covers file tools. Shell commands
+follow the applicable shell rules and policies.
 
 ### Google Workspace
 

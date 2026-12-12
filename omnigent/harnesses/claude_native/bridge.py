@@ -3306,25 +3306,45 @@ def _args_request_bypass_permissions(args: tuple[str, ...]) -> bool:
     )
 
 
-def _merge_allowed_tools(args: list[str], extra: tuple[str, ...]) -> list[str]:
-    """Merge framework-approved tools into Claude's ``--allowedTools`` flag.
+def _split_claude_tool_rules(value: str) -> list[str]:
+    """Split a CLI tool list at separators outside permission rule scopes."""
+    rules: list[str] = []
+    depth = start = 0
+    for index, char in enumerate(value):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth = max(depth - 1, 0)
+        elif depth == 0 and (char == "," or char.isspace()):
+            if index > start:
+                rules.append(value[start:index])
+            start = index + 1
+    if start < len(value):
+        rules.append(value[start:])
+    return rules
 
-    :param args: Claude CLI argument list to mutate-and-return.
-    :param extra: Tool names Omnigent may call without an interactive prompt.
-    :returns: ``args`` with a deduplicated, order-preserving allowlist.
-    """
+
+def _merge_allowed_tools(args: list[str], extra: tuple[str, ...]) -> list[str]:
+    """Extend the user's effective Claude CLI allowlist with additional rules."""
     if not extra:
         return args
-    try:
-        idx = args.index("--allowedTools")
-    except ValueError:
-        args.extend(["--allowedTools", ",".join(extra)])
+    end = args.index("--") if "--" in args else len(args)
+    flags = {"--allowedTools", "--allowed-tools"}
+    for index in range(end - 1, -1, -1):
+        flag, _, inline_value = args[index].partition("=")
+        if flag not in flags:
+            continue
+        stop = index + 1
+        while stop < end and not args[stop].startswith("-"):
+            stop += 1
+        existing = [
+            rule
+            for value in (inline_value, *args[index + 1 : stop])
+            for rule in _split_claude_tool_rules(value)
+        ]
+        args[index:stop] = [flag, ",".join(dict.fromkeys([*existing, *extra]))]
         return args
-    value_idx = idx + 1
-    if value_idx >= len(args):
-        return args
-    existing = [tool for tool in args[value_idx].split(",") if tool]
-    args[value_idx] = ",".join(dict.fromkeys([*existing, *extra]))
+    args[end:end] = ["--allowedTools", ",".join(dict.fromkeys(extra))]
     return args
 
 

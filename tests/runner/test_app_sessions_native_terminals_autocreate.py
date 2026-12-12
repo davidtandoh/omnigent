@@ -2628,8 +2628,7 @@ async def test_auto_create_claude_terminal_passes_startup_instructions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    Host-spawned launch emits ``--append-system-prompt`` with the agent's
-    author instructions and stable image guidance.
+    A host-spawned launch applies the agent's instructions and tool rules.
 
     The managed-host wiring in ``runner/native/orchestration.py``
     (``augment_claude_args(..., append_system_prompt=
@@ -2685,7 +2684,10 @@ async def test_auto_create_claude_terminal_passes_startup_instructions(
         spec_version=1,
         name="claude-agent",
         instructions="Be a concise, careful coding assistant.",
-        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+        executor=ExecutorSpec(
+            type="omnigent",
+            config={"harness": "claude-native", "allowed_tools": ["Edit(/tests/test_example.py)"]},
+        ),
     )
 
     await _auto_create_claude_terminal(
@@ -2702,6 +2704,7 @@ async def test_auto_create_claude_terminal_passes_startup_instructions(
     assert args[idx + 1] == (
         f"Be a concise, careful coding assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
     )
+    assert args[args.index("--allowedTools") + 1] == "Edit(/tests/test_example.py)"
 
 
 @pytest.mark.asyncio

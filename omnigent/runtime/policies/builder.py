@@ -869,6 +869,7 @@ def build_policy_engine(
         ),
         conversation_id=conversation_id,
         conversation_title=conv.title if conv is not None else None,
+        workspace=conv.workspace if conv is not None else None,
         initial_labels=initial_labels,
         initial_session_state=initial_session_state,
         initial_usage=initial_usage,

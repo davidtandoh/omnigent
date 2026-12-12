@@ -337,6 +337,38 @@ async def test_engine_allow_never_carries_cache_window(
     assert "allow_cache_seconds" not in body
 
 
+async def test_worktree_guard_uses_recorded_workspace(
+    client: httpx.AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path))
+    policy = FunctionPolicySpec(
+        name="worktree_guard",
+        on=None,
+        function=FunctionRef(path="omnigent.policies.builtins.orchestration.worktree_guard"),
+    )
+    _patch_allow_cache(monkeypatch, lambda: None, default_policies=[policy])
+    agent = await create_test_agent(client)
+    created = await client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "workspace": str(worktree)}
+    )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+
+    for path, verdict in (
+        (worktree / "tests" / "test_example.py", "POLICY_ACTION_ALLOW"),
+        (tmp_path / "outside.py", "POLICY_ACTION_DENY"),
+    ):
+        payload = _tool_call_request("Edit", {"file_path": str(path)})
+        payload["event"]["context"]["workspace"] = str(tmp_path)
+        response = await client.post(f"/v1/sessions/{session_id}/policies/evaluate", json=payload)
+        assert response.status_code == 200, response.text
+        assert response.json()["result"] == verdict
+
+
 async def test_tool_call_deny_with_default_policy(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
