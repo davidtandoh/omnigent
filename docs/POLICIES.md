@@ -435,18 +435,20 @@ github_access:
 Use a local file or environment variable to keep repo names out of a shared
 agent bundle. Set one source per list. It replaces the corresponding inline
 list. Both formats accept one `owner/repo` or GitHub URL per line, with blank
-lines and lines starting with `#` ignored. Configure the source in the policy
-evaluator's environment or filesystem. For native Claude Code policy hooks,
-the evaluator is the Omnigent server. A missing, unreadable, or empty write
-source denies remote writes, including writes with an undetermined repo.
-Set `read_all: false` to enforce the read list.
+lines and lines starting with `#` ignored. For native Claude Code policy
+hooks, set the environment variable on the Omnigent server. To use a file,
+list its path under `policies:` in the server configuration. The server reads
+each configured file at startup. Restart the server to load edits. A missing,
+unreadable, empty, or unregistered write list denies remote writes, including
+writes with an undetermined repo. Set `read_all: false` to enforce the read list.
 
 ```yaml
-github_access:
-  type: function
-  handler: omnigent.policies.builtins.github.github_policy
-  factory_params:
-    write_repos_file: ~/.config/omnigent/github-write-repos.txt
+policies:
+  github_access:
+    type: function
+    handler: omnigent.policies.builtins.github.github_policy
+    factory_params:
+      write_repos_file: ~/.config/omnigent/github-write-repos.txt
 ```
 
 ### Worker file writes
@@ -456,16 +458,17 @@ github_access:
 This policy checks file write and edit tools, including Claude Code's
 absolute `file_path` arguments. It resolves the target and permits writes
 inside the session workspace or an `extra_roots` directory. A relative
-target resolves from the workspace. The evaluator uses the recorded session
-workspace when present, then `OMNIGENT_RUNNER_WORKSPACE`, then its working
-directory. The evaluator needs local access to the worker's filesystem to
-resolve workspace paths and symlinks.
+target resolves from the recorded session workspace. If the workspace is
+missing or unavailable, the policy denies writes. The evaluator needs access
+to the worker's filesystem to resolve workspace paths and symlinks.
 
-Each extra root is an absolute directory. A final directory name ending
-in `*`, such as `/tmp/claude-*`, matches a directory with that prefix
-directly under the parent. Configure an exact session scratchpad path when
-the bundle can supply one. This policy covers file tools. Shell commands
-follow the applicable shell rules and policies.
+Configure each extra root as an exact canonical directory. For scratchpads,
+supply only the path of this session's scratchpad, if known. Use the real path
+if the platform provides aliases such as `/tmp` on macOS. The policy rejects
+wildcards, filesystem roots, the server home directory, and traversal
+components. A missing root or a symlink in any root component grants no
+access. This policy covers file tools. Shell commands follow the applicable
+shell rules and policies.
 
 ### Google Workspace
 

@@ -423,7 +423,7 @@ def test_headless_subagent_purpose_guard_ignores_non_session_tools() -> None:
         ("Ω:/x", "ALLOW"),
     ],
 )
-def test_worktree_guard_blocks_escapes(path: str, expected: str) -> None:
+def test_worktree_guard_blocks_escapes(tmp_path: Path, path: str, expected: str) -> None:
     """
     worktree_guard ALLOWS relative in-tree write paths and DENIES absolute or
     ``..``-escaping ones.
@@ -441,7 +441,9 @@ def test_worktree_guard_blocks_escapes(path: str, expected: str) -> None:
     their job.
     """
     evaluate = worktree_guard()
-    assert _result(evaluate(_tool_call("sys_os_write", path=path, content=""), {})) == expected
+    event = _tool_call("sys_os_write", path=path, content="")
+    event["context"] = {"workspace": str(tmp_path)}
+    assert _result(evaluate(event, {})) == expected
 
 
 @pytest.mark.parametrize(
@@ -489,6 +491,7 @@ def test_worktree_guard_blocks_escapes(path: str, expected: str) -> None:
     ],
 )
 def test_worktree_guard_gates_native_write_edit(
+    tmp_path: Path,
     tool: str,
     path_key: str,
     path: str,
@@ -509,7 +512,9 @@ def test_worktree_guard_gates_native_write_edit(
     :param expected: ``"ALLOW"`` or ``"DENY"``.
     """
     evaluate = worktree_guard()
-    assert _result(evaluate(_tool_call(tool, **{path_key: path, "content": ""}), {})) == expected
+    event = _tool_call(tool, **{path_key: path, "content": ""})
+    event["context"] = {"workspace": str(tmp_path)}
+    assert _result(evaluate(event, {})) == expected
 
 
 @pytest.mark.parametrize(
@@ -525,6 +530,7 @@ def test_worktree_guard_gates_native_write_edit(
     ids=["NotebookEdit-decoy-path", "Write-decoy-path", "MultiEdit-decoy-path"],
 )
 def test_worktree_guard_denies_escape_behind_decoy_path(
+    tmp_path: Path,
     tool: str,
     args: dict,
 ) -> None:
@@ -535,12 +541,12 @@ def test_worktree_guard_denies_escape_behind_decoy_path(
     ``notebook_path``/``file_path`` past the confinement.
     """
     evaluate = worktree_guard()
-    assert _result(evaluate(_tool_call(tool, **args), {})) == "DENY"
+    event = _tool_call(tool, **args)
+    event["context"] = {"workspace": str(tmp_path)}
+    assert _result(evaluate(event, {})) == "DENY"
 
 
-def test_worktree_guard_resolves_workspace_and_extra_roots(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_worktree_guard_resolves_workspace_and_extra_roots(tmp_path: Path) -> None:
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     scratchpad = tmp_path / "claude-1001" / "s" / "session" / "scratchpad"
@@ -550,25 +556,74 @@ def test_worktree_guard_resolves_workspace_and_extra_roots(
     outside = tmp_path / "checkout-other"
     outside.mkdir()
     (checkout / "link").symlink_to(outside, target_is_directory=True)
-    (tmp_path / "claude-link").symlink_to(outside, target_is_directory=True)
-    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(checkout))
-    evaluate = worktree_guard(extra_roots=[f"{tmp_path}/claude-*/", str(desk)])
+    sibling = scratchpad.parent.parent / "sibling" / "scratchpad"
+    sibling.mkdir(parents=True)
+    evaluate = worktree_guard(extra_roots=[str(scratchpad.resolve()), str(desk.resolve())])
 
     for tool, path in (
         ("Edit", checkout / "tests" / "test_example.py"),
         ("Write", scratchpad / "query.sql"),
         ("Write", desk / "report.txt"),
     ):
-        assert _result(evaluate(_tool_call(tool, file_path=str(path)), {})) == "ALLOW"
+        event = _tool_call(tool, file_path=str(path))
+        event["context"] = {"workspace": str(checkout)}
+        assert _result(evaluate(event, {})) == "ALLOW"
 
     for path in (
         outside / "file.py",
         checkout / ".." / "escape.py",
         checkout / "link" / "file.py",
-        tmp_path / "claude-link" / "query.sql",
+        sibling / "query.sql",
         Path("link/file.py"),
     ):
-        assert _result(evaluate(_tool_call("Write", file_path=str(path)), {})) == "DENY"
+        event = _tool_call("Write", file_path=str(path))
+        event["context"] = {"workspace": str(checkout)}
+        assert _result(evaluate(event, {})) == "DENY"
+
+
+@pytest.mark.parametrize("set_runner_workspace", [False, True])
+def test_worktree_guard_requires_recorded_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, set_runner_workspace: bool
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OMNIGENT_RUNNER_WORKSPACE", raising=False)
+    if set_runner_workspace:
+        monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path))
+    event = _tool_call("Write", file_path=str(tmp_path / "notes.txt"))
+    assert _result(worktree_guard()(event, {})) == "DENY"
+
+
+@pytest.mark.parametrize("entry", ["wildcard", "filesystem-root", "home", "traversal"])
+def test_worktree_guard_rejects_invalid_extra_roots(tmp_path: Path, entry: str) -> None:
+    roots = {
+        "wildcard": str(tmp_path / "claude-*"),
+        "filesystem-root": tmp_path.anchor,
+        "home": str(Path.home()),
+        "traversal": str(tmp_path / ".." / tmp_path.name),
+    }
+    with pytest.raises(ValueError, match="extra_roots"):
+        worktree_guard(extra_roots=[roots[entry]])
+
+
+@pytest.mark.parametrize("replaced_component", ["root", "parent"])
+def test_worktree_guard_revokes_replaced_extra_root(
+    tmp_path: Path, replaced_component: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    root = tmp_path.resolve() / "exports" / "reports"
+    root.mkdir(parents=True)
+    evaluate = worktree_guard(extra_roots=[str(root)])
+    event = _tool_call("Write", file_path=str(root / "notes.txt"))
+    event["context"] = {"workspace": str(workspace)}
+    assert _result(evaluate(event, {})) == "ALLOW"
+
+    original = root if replaced_component == "root" else root.parent
+    moved = original.with_name(f"{original.name}-moved")
+    original.rename(moved)
+    original.symlink_to(moved, target_is_directory=True)
+    assert _result(evaluate(event, {})) == "DENY"
+    assert _result(worktree_guard(extra_roots=[str(root)])(event, {})) == "DENY"
 
 
 def test_worktree_guard_only_guards_writes() -> None:

@@ -337,10 +337,12 @@ async def test_engine_allow_never_carries_cache_window(
     assert "allow_cache_seconds" not in body
 
 
+@pytest.mark.parametrize("bind_workspace", [True, False])
 async def test_worktree_guard_uses_recorded_workspace(
     client: httpx.AsyncClient,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    bind_workspace: bool,
 ) -> None:
     worktree = tmp_path / "worktree"
     worktree.mkdir()
@@ -352,14 +354,16 @@ async def test_worktree_guard_uses_recorded_workspace(
     )
     _patch_allow_cache(monkeypatch, lambda: None, default_policies=[policy])
     agent = await create_test_agent(client)
-    created = await client.post(
-        "/v1/sessions", json={"agent_id": agent["id"], "workspace": str(worktree)}
-    )
+    session = {"agent_id": agent["id"]}
+    if bind_workspace:
+        session["workspace"] = str(worktree)
+    created = await client.post("/v1/sessions", json=session)
     assert created.status_code == 201, created.text
     session_id = created.json()["id"]
 
+    in_tree_verdict = "POLICY_ACTION_ALLOW" if bind_workspace else "POLICY_ACTION_DENY"
     for path, verdict in (
-        (worktree / "tests" / "test_example.py", "POLICY_ACTION_ALLOW"),
+        (worktree / "tests" / "test_example.py", in_tree_verdict),
         (tmp_path / "outside.py", "POLICY_ACTION_DENY"),
     ):
         payload = _tool_call_request("Edit", {"file_path": str(path)})

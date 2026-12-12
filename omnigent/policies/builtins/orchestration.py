@@ -9,11 +9,12 @@ The evaluators run runner-side at tool dispatch
 
 from __future__ import annotations
 
-import os
 import posixpath
 import re
 import shlex
+import stat
 from collections.abc import Callable, Collection
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, TypeAlias
 
@@ -562,25 +563,48 @@ def headless_subagent_purpose_guard(
     return _evaluate
 
 
+@lru_cache(maxsize=256)
+def _canonical_extra_root(root: Path) -> Path:
+    # A rebuilt policy may reuse the canonical directory, never a symlink alias.
+    canonical = root.resolve(strict=True)
+    if canonical != root or not canonical.is_dir():
+        raise ValueError("extra_roots entries must be canonical directories")
+    return canonical
+
+
 def _worktree_extra_roots(values: list[str] | None) -> tuple[Path, ...]:
-    """Validate absolute paths and a single trailing component prefix wildcard."""
-    roots = tuple(Path(value) for value in values or ())
-    for root in roots:
-        literal = str(root).removesuffix("*") if root.name != "*" else str(root)
-        if not root.is_absolute() or any(char in literal for char in "*?[]\\"):
-            raise ValueError("extra_roots entries must be absolute directories or end in prefix*")
-    return roots
+    """Pin exact directories without accepting aliases, anchors, or broad roots."""
+    if not values:
+        return ()
+    home = Path.home().resolve()
+    roots: list[Path] = []
+    for value in values:
+        root = Path(value)
+        if (
+            not root.is_absolute()
+            or root == Path(root.anchor)
+            or root == home
+            or str(root) != value
+            or ".." in root.parts
+            or any(char in value for char in "*?[]\\")
+        ):
+            raise ValueError("extra_roots entries must be exact absolute subdirectories")
+        try:
+            roots.append(_canonical_extra_root(root))
+        except (OSError, RuntimeError, ValueError):
+            # An absent directory or a symlink grants no write access.
+            continue
+    return tuple(roots)
 
 
 def _worktree_contains_path(target: Path, root: Path) -> bool:
-    """Check containment of a canonical path using a literal root or prefix root."""
-    if not root.name.endswith("*"):
-        return target.is_relative_to(root.resolve())
-    parent = root.parent.resolve()
-    if not target.is_relative_to(parent):
+    """Confirm the pinned directory and its ancestors still exist without symlinks."""
+    if not target.is_relative_to(root):
         return False
-    parts = target.relative_to(parent).parts
-    return bool(parts and parts[0].startswith(root.name[:-1]) and (parent / parts[0]).is_dir())
+    try:
+        return all(stat.S_ISDIR(path.lstat().st_mode) for path in (*reversed(root.parents), root))
+    except OSError:
+        return False
 
 
 def _safe_worktree_path(path: str, workspace: Path, extra_roots: tuple[Path, ...]) -> bool:
@@ -609,8 +633,8 @@ def worktree_guard(
     Confine file-writing tools to the session workspace and extra directories.
 
     :param allowed_root: Label for the worktree in the denial message.
-    :param extra_roots: Absolute directories. A trailing directory name such
-        as ``/tmp/claude-*`` permits directories with that prefix under its parent.
+    :param extra_roots: Exact canonical directories for this session, such as
+        its scratchpad or a desk output directory.
     :param deny_reason: Reason text surfaced on a DENY decision.
     :returns: An evaluator ``fn(event, config)`` returning a V0 decision.
     """
@@ -622,13 +646,11 @@ def worktree_guard(
         args = _tool_call(event, write_tools)
         if args is None:
             return _ALLOW
-        location = (event.get("context") or {}).get("workspace") or os.environ.get(
-            "OMNIGENT_RUNNER_WORKSPACE"
-        )
+        location = (event.get("context") or {}).get("workspace")
         try:
-            if location and (not isinstance(location, str) or not Path(location).is_absolute()):
+            if not isinstance(location, str) or not Path(location).is_absolute():
                 raise ValueError("Workspace is not an absolute path")
-            workspace = (Path(location) if location else Path.cwd()).resolve(strict=True)
+            workspace = Path(location).resolve(strict=True)
             if not workspace.is_dir():
                 raise ValueError("Workspace is not a directory")
         except (OSError, RuntimeError, ValueError):
@@ -761,7 +783,7 @@ POLICY_REGISTRY: list[dict[str, object]] = [
                 "extra_roots": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Absolute directories, with an optional final prefix wildcard.",
+                    "description": "Exact absolute canonical directories for this session.",
                 },
                 "deny_reason": {"type": "string"},
             },

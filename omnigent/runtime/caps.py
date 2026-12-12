@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from omnigent.server.routing_backend import RoutingBackends
     from omnigent.server.smart_routing import RoutingClient, RoutingSettings
@@ -121,3 +122,11 @@ class RuntimeCaps:
     routing_settings: RoutingSettings = field(default_factory=_default_routing_settings)
     # Per-request so a managed deployment can resolve it per workspace.
     native_hook_allow_cache_seconds: Callable[[], float] | None = None
+    github_repo_list_files: Mapping[str, frozenset[str]] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        from omnigent.policies.builtins.github import load_github_repo_list_files
+
+        self.github_repo_list_files = MappingProxyType(
+            load_github_repo_list_files(self.default_policies)
+        )

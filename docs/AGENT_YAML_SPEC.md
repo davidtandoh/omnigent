@@ -127,8 +127,11 @@ directory for CLI rules. Use `//` for a filesystem-absolute path.
 Claude Code checks each segment of a shell chain or pipeline separately.
 For example, `git ls-files | grep -c .` can use `Bash(git ls-files)` and
 `Bash(grep -c .)`. Bash patterns match command text, so use exact
-arguments where practical. Bare shell rules such as `Bash` and wildcard-only
-shell rules such as `Bash(*)` require `executor.config.allow_unsafe_tools: true`.
+arguments where practical. Broad shell patterns, shell metacharacters, and
+interpreter or command wrapper rules require `executor.config.allow_unsafe_tools: true`.
+The same opt-in applies to unscoped write tools and wildcards for Omnigent MCP
+tools. Use `Edit(/**)` for the session worktree or a rule such as
+`Edit(//desk/data/**)` for a specific directory outside it.
 See [Claude Code permission rules](https://code.claude.com/docs/en/permissions)
 for matching, precedence, and additional safeguards.
 

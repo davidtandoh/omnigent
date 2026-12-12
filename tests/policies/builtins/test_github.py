@@ -42,6 +42,7 @@ from omnigent.policies.function import FunctionPolicy, resolve_function_policy
 from omnigent.policies.registry import get_registry, load_registry, validate_factory_params
 from omnigent.policies.schema import PolicyEvent, PolicyResponse
 from omnigent.policies.types import EvaluationContext
+from omnigent.runtime.caps import RuntimeCaps
 from omnigent.spec.types import FunctionPolicySpec, FunctionRef, Phase, PolicyAction
 from tests.policies.builtins.helpers import tool_call_event as tc
 
@@ -82,6 +83,13 @@ def test_repo_allowlists_load_from_local_sources(
 ) -> None:
     writes = tmp_path / "write-repos.txt"
     writes.write_text("# Publish targets\n\n octo/hello \n", encoding="utf-8")
+    spec = FunctionPolicySpec(
+        name="github",
+        on=None,
+        function=FunctionRef(path=_HANDLER, arguments={"write_repos_file": str(writes)}),
+    )
+    caps = RuntimeCaps(default_policies=[spec])
+    monkeypatch.setattr("omnigent.runtime.get_caps", lambda: caps)
     monkeypatch.setenv("WORKER_READ_REPOS", "octo/docs\nocto/other")
     policy = github_policy(
         read_all=False, read_repos_env="WORKER_READ_REPOS", write_repos_file=str(writes)
@@ -92,14 +100,52 @@ def test_repo_allowlists_load_from_local_sources(
     assert _action(policy(read)) == "ALLOW"
 
 
-@pytest.mark.parametrize("contents", [None, b"\xff"], ids=["missing", "invalid-utf8"])
-def test_write_allowlist_file_fails_closed(tmp_path: Path, contents: bytes | None) -> None:
+def test_write_repo_allowlist_is_fixed_at_runtime_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "write-repos.txt"
+    path.write_text("octo/hello\n", encoding="utf-8")
+    params = {"write_repos_file": str(path)}
+    spec = FunctionPolicySpec(
+        name="github", on=None, function=FunctionRef(path=_HANDLER, arguments=params)
+    )
+    caps = RuntimeCaps(default_policies=[spec])
+    monkeypatch.setattr("omnigent.runtime.get_caps", lambda: caps)
+    path.write_text("octo/other\n", encoding="utf-8")
+
+    policy = github_policy(write_repos_file=str(path))
+    assert _action(policy(_sh("git push https://github.com/octo/hello.git topic"))) == "ALLOW"
+    assert _action(policy(_sh("git push https://github.com/octo/other.git topic"))) == "DENY"
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [None, b"\xff", b"octo/hello\n" + b" " * 65_536],
+    ids=["missing", "invalid-utf8", "oversize"],
+)
+def test_write_allowlist_file_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contents: bytes | None
+) -> None:
     path = tmp_path / "write-repos.txt"
     if contents is not None:
         path.write_bytes(contents)
+    spec = FunctionPolicySpec(
+        name="github",
+        on=None,
+        function=FunctionRef(path=_HANDLER, arguments={"write_repos_file": str(path)}),
+    )
+    caps = RuntimeCaps(default_policies=[spec])
+    monkeypatch.setattr("omnigent.runtime.get_caps", lambda: caps)
     policy = github_policy(write_repos_file=str(path), write_repos=[_REPO])
     assert _action(policy(_sh("git push https://github.com/octo/hello.git topic"))) == "DENY"
     assert _action(policy(_sh("git push origin topic"))) == "DENY"
+
+
+def test_unregistered_write_allowlist_file_grants_no_access(tmp_path: Path) -> None:
+    path = tmp_path / "write-repos.txt"
+    path.write_text("octo/hello\n", encoding="utf-8")
+    policy = github_policy(write_repos_file=str(path))
+    assert _action(policy(_sh("git push https://github.com/octo/hello.git topic"))) == "DENY"
 
 
 def test_read_all_allows_any_read() -> None:

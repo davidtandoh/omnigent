@@ -57,8 +57,35 @@ def test_parse_minimal(agent_dir: Path) -> None:
     assert spec.model_egress is None
 
 
-@pytest.mark.parametrize("rule", ["Bash", "Bash(*)", "Bash( ** )", "Bash(:*)", "Bash(* * *)"])
-def test_parse_claude_native_rejects_blanket_shell_rules(tmp_path: Path, rule: str) -> None:
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "Bash",
+        "Bash(*)",
+        "Bash( ** )",
+        "Bash(:*)",
+        "Bash(* * *)",
+        "Bash(* status)",
+        "Bash(sh -c *)",
+        "Bash(/bin/bash -c *)",
+        "Bash(zsh -c *)",
+        "Bash(python3.12 *)",
+        "Bash(node *)",
+        "Bash(perl *)",
+        "Bash(ruby *)",
+        "Bash(env *)",
+        "Bash(git status; *)",
+        "Bash(git status && *)",
+        "Bash(git status | *)",
+        "Bash(echo $(date))",
+        "Bash(echo `date`)",
+        "Write",
+        "Edit",
+        "Edit(*)",
+        "mcp__omnigent__*",
+    ],
+)
+def test_parse_claude_native_rejects_unsafe_rules(tmp_path: Path, rule: str) -> None:
     executor_config = {"harness": "claude-native", "allowed_tools": [rule]}
     config = {"spec_version": 1, "executor": {"config": executor_config}}
     path = tmp_path / "config.yaml"
@@ -68,6 +95,14 @@ def test_parse_claude_native_rejects_blanket_shell_rules(tmp_path: Path, rule: s
     executor_config["allow_unsafe_tools"] = True
     path.write_text(yaml.safe_dump(config), encoding="utf-8")
     assert parse(tmp_path).executor.config["allowed_tools"] == [rule]
+
+
+def test_parse_claude_native_accepts_scoped_worker_rules(tmp_path: Path) -> None:
+    rules = ["Edit(/**)", "Edit(//worktree/**)", "Edit(//desk/data/**)", "Bash(git diff *)"]
+    executor_config = {"harness": "claude-native", "allowed_tools": rules}
+    config = {"spec_version": 1, "executor": {"config": executor_config}}
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    assert parse(tmp_path).executor.config["allowed_tools"] == rules
 
 
 def test_parse_model_egress_as_distinct_typed_grant(tmp_path: Path) -> None:
