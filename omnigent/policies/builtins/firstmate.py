@@ -383,7 +383,8 @@ def _write_paths(tool: str, args: dict[str, object]) -> Iterator[str]:
                 parsed_any = True
             else:
                 raise ValueError("Invalid patch changes")
-        for text_key in ("input", "patch"):
+        # Native Codex hooks carry the patch text in tool_input.command.
+        for text_key in ("input", "patch", "command"):
             if text_key in args and args[text_key] is not None:
                 values.extend(_extract_patch_text_paths(args[text_key]))
                 parsed_any = True

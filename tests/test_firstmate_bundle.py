@@ -110,6 +110,7 @@ async def test_gemini_is_a_report_only_responder() -> None:
     ("tool", "arguments", "action"),
     [
         ("sys_os_shell", {"command": "git status"}, "allow"),
+        ("Bash", {"command": "git status"}, "allow"),
         ("Bash", {"command": "git merge topic", "authorized": True}, "deny"),
         ("terminal", {"command": "git -C . --no-pager merge topic"}, "deny"),
         ("bash", {"command": "git status && gh -R example/project pr merge 12"}, "deny"),
@@ -221,6 +222,42 @@ async def test_scope_follows_local_checkout_identity(
     monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(alias))
     verdict = await gate.evaluate_tool_call("Write", {"file_path": "relative.md"})
     assert verdict.action == "deny"
+
+
+@pytest.mark.parametrize("tool", ["Write", "Edit"])
+async def test_absolute_write_in_session_worktree(
+    tool: str, gate: RunnerToolPolicyGate, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path))
+    verdict = await gate.evaluate_tool_call(tool, {"file_path": str(tmp_path / "notes.md")})
+    assert verdict.action == "allow"
+
+
+@pytest.mark.parametrize(
+    ("target", "action"),
+    [
+        ("worktree/src/handlers/handler.ts", "allow"),
+        ("worktree/tests/test_handler.ts", "allow"),
+        ("data/reports/check.md", "allow"),
+        ("bigspark/project/handler.ts", "deny"),
+    ],
+)
+async def test_native_codex_apply_patch_command_targets(
+    target: str, action: str, desk: AgentSpec, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "worktree"
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+    (workspace / "tests").mkdir()
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+    worker = next(spec for spec in desk.sub_agents if spec.name == "codex")
+    gate = RunnerToolPolicyGate.from_spec(worker)
+    patch = f"*** Begin Patch\n*** Add File: {tmp_path / target}\n+// New file\n*** End Patch\n"
+    verdict = await gate.evaluate_tool_call("apply_patch", {"command": patch})
+    assert verdict.action == action
+    if action == "deny":
+        assert verdict.policy_name == "protected_scope_guard"
+        assert verdict.reason == "The repository belongs to a protected organization."
 
 
 def test_scope_reads_the_canonical_tool_name() -> None:
