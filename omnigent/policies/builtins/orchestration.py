@@ -140,7 +140,7 @@ _PUSH_LONG_VALUE_OPTS = {
     "--recurse-submodules",
 }
 _PUSH_DENIED_LONG_OPTS = {"--mirror", "--prune", "--tags", "--follow-tags", "--force"}
-_DEFAULT_BRANCHES = {"main", "master", "dev"}
+_DEFAULT_PROTECTED_BRANCHES = ("main", "master", "dev", "develop", "trunk")
 _ENV_ASSIGNMENT_RE: re.Pattern[str] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 _SHELL_TOOLS: frozenset[str] = SHELL_TOOLS
 
@@ -298,18 +298,23 @@ def _rm_severity(argv: list[str]) -> str | None:
     return "DENY" if any(_rm_target_is_catastrophic(t) for t in targets) else "ASK"
 
 
-def _is_deletable_branch_ref(ref: str) -> bool:
+def _normalize_branch_name(branch: str) -> str:
+    return "/".join(part for part in branch.strip().casefold().split("/") if part not in {"", "."})
+
+
+def _is_deletable_branch_ref(ref: str, protected_branches: frozenset[str]) -> bool:
     # Unqualified refs can resolve to tags on the remote, even with --delete.
-    branch = ref.removeprefix("refs/heads/")
+    if not ref.startswith("refs/heads/"):
+        return False
+    branch = _normalize_branch_name(ref.removeprefix("refs/heads/"))
     return (
-        branch != ref
-        and bool(branch)
-        and branch not in _DEFAULT_BRANCHES
+        bool(branch)
+        and branch not in protected_branches
         and not any(char in branch for char in ":$*?[")
     )
 
 
-def _push_severity(argv: list[str]) -> str | None:
+def _push_severity(argv: list[str], protected_branches: frozenset[str]) -> str | None:
     """Classify a git push, including deletions that always need a decision."""
     i = _command_index_after_shell_prefixes(argv)
     if i >= len(argv) or argv[i] != "git":
@@ -357,12 +362,15 @@ def _push_severity(argv: list[str]) -> str | None:
     ):
         return "DENY"
     if delete:
-        if refspecs and all(map(_is_deletable_branch_ref, refspecs)):
+        if refspecs and all(_is_deletable_branch_ref(ref, protected_branches) for ref in refspecs):
             return "DELETE_BRANCH"
         return "DENY"
     if any(ref.startswith(":") and ref != ":" for ref in refspecs):
         # Keep mixed updates and deletions denied even if the deletes name branches.
-        if all(ref.startswith(":") and _is_deletable_branch_ref(ref[1:]) for ref in refspecs):
+        if all(
+            ref.startswith(":") and _is_deletable_branch_ref(ref[1:], protected_branches)
+            for ref in refspecs
+        ):
             return "DELETE_BRANCH"
         return "DENY"
     return "ASK"
@@ -373,6 +381,7 @@ def blast_radius(
     gate_pushes: bool = True,
     risky_action: str = "ASK",
     deny_reason: str = "Blocked by the blast-radius policy.",
+    protected_branches: Collection[str] = _DEFAULT_PROTECTED_BRANCHES,
 ) -> Callable[[_Json, _Json], _Json]:
     """
     Factory: gate high-blast-radius shell commands by reversibility.
@@ -391,9 +400,17 @@ def blast_radius(
     :param risky_action: Verdict for recoverable-but-outward commands:
         ``"ASK"`` (default) or ``"DENY"``.
     :param deny_reason: Reason text surfaced on a DENY decision.
+    :param protected_branches: Branch names whose remote deletion is always denied.
+        Defaults to main, master, dev, develop, and trunk. The comparison ignores
+        case, surrounding whitespace, duplicate or trailing slashes, and dot segments.
     :returns: An evaluator ``fn(event, config)`` returning a V0 decision.
     :raises ValueError: If ``risky_action`` is not ``"ASK"`` or ``"DENY"``.
     """
+    if isinstance(protected_branches, str):
+        raise ValueError("blast_radius: protected_branches must be a collection of branch names")
+    normalized_protected_branches = frozenset(
+        _normalize_branch_name(branch).removeprefix("refs/heads/") for branch in protected_branches
+    )
     normalized_risky_action = risky_action.strip().upper()
     if normalized_risky_action not in {"ASK", "DENY"}:
         raise ValueError(
@@ -425,7 +442,12 @@ def blast_radius(
         # the remaining regex patterns cover git-reset / gh / infra tools.
         statements = _shell_statements(command)
         severities = {
-            sev for stmt in statements for sev in (_rm_severity(stmt), _push_severity(stmt))
+            severity
+            for statement in statements
+            for severity in (
+                _rm_severity(statement),
+                _push_severity(statement, normalized_protected_branches),
+            )
         }
         if "DENY" in severities or any(p.search(command) for p in _DENY_PATTERNS):
             return _decision("DENY", f"{deny_reason} (irreversible: {command!r})")
@@ -730,10 +752,18 @@ POLICY_REGISTRY: list[dict[str, object]] = [
                 "risky_action": {
                     "type": "string",
                     "enum": ["ASK", "DENY"],
-                    "description": "Action when gate_pushes is true: ASK prompts the user before "
-                    "running the command; DENY blocks it immediately. This setting never "
-                    "weakens catastrophic-command denial.",
+                    "description": "Action for recoverable risky commands when gate_pushes is "
+                    "true, and for eligible remote branch deletions at either setting. "
+                    "ASK prompts the user before execution. DENY blocks the command.",
                     "default": "ASK",
+                },
+                "protected_branches": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Branch names whose remote deletion is always denied. "
+                    "Names are compared case-insensitively after normalizing slashes, "
+                    "dot segments, and surrounding whitespace.",
+                    "default": list(_DEFAULT_PROTECTED_BRANCHES),
                 },
                 "deny_reason": {
                     "type": "string",

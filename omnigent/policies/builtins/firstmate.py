@@ -408,7 +408,7 @@ _POSITIONAL_SCRIPT_ARGS = {
     "egrep": (_GREP_SWITCHES, {"-e", "--regexp"}, {"-f", "--file"}),
     "fgrep": (_GREP_SWITCHES, {"-e", "--regexp"}, {"-f", "--file"}),
     "rg": ("FHinNoqSsvwx", {"-e", "--regexp"}, {"-f", "--file"}),
-    "ag": ("FiIlLnoQsSuvwx", {"-e", "--regexp"}, {"-f", "--file"}),
+    "ag": ("fFiIlLnoQsSuvwx", set(), set()),
     "sed": ("Enr", {"-e", "--expression"}, {"-f", "--file"}),
     "awk": ("", {"-e", "--source"}, {"-f", "--file"}),
     "jq": ("acCeijMnRrSs", set(), {"-f", "--from-file"}),
@@ -429,19 +429,39 @@ _SCRIPT_LONG_SWITCHES = {
     "--null-input",
     "--raw-input",
 }
+# Admit only complete read-only sed commands. Slashes and escapes in patterns
+# and replacements are data, while substitution flags have their own allowlist.
+_SED_PATTERN = r"(?:\\[^\n]|[^/\\\n])*"
+_SED_ADDRESS = rf"(?:[0-9]+|\$|/{_SED_PATTERN}/)"
+_READ_ONLY_SED = re.compile(
+    rf"[ \t]*(?:{_SED_ADDRESS}(?:[ \t]*,[ \t]*{_SED_ADDRESS})?[ \t]*!?[ \t]*)?"
+    rf"(?:[=dDgGhHlnNpPqQxz]|s/{_SED_PATTERN}/{_SED_PATTERN}/[0-9gipIMm]*)[ \t]*"
+)
+_EFFECTFUL_AWK = re.compile(r"[>|]|\b(?:system\s*\(|getline\b)")
+
+_GH_TITLE = {"-t", "--title"}
+_GH_BODY = {"-b", "--body"}
+_GH_FORMAT = {"-q", "--jq", "-t", "--template"}
+_GH_SEARCH = {"-S", "--search"}
 _GH_TEXT_OPTIONS = {
-    "--title",
-    "-t",
-    "--body",
-    "-b",
-    "--jq",
-    "-q",
-    "--template",
-    "-T",
-    "--search",
-    "-S",
-    "--message",
-    "-m",
+    ("pr", "create"): _GH_TITLE | _GH_BODY,
+    ("pr", "edit"): _GH_TITLE | _GH_BODY,
+    ("pr", "comment"): _GH_BODY,
+    ("pr", "review"): _GH_BODY,
+    ("pr", "merge"): _GH_BODY | {"-t", "--subject"},
+    ("pr", "view"): _GH_FORMAT,
+    ("pr", "list"): _GH_FORMAT | _GH_SEARCH,
+    ("issue", "create"): _GH_TITLE | _GH_BODY,
+    ("issue", "edit"): _GH_TITLE | _GH_BODY,
+    ("issue", "comment"): _GH_BODY,
+    ("issue", "view"): _GH_FORMAT,
+    ("issue", "list"): _GH_FORMAT | _GH_SEARCH,
+    ("discussion", "comment"): {"--body"},
+    ("release", "create"): _GH_TITLE,
+    ("release", "edit"): _GH_TITLE,
+    ("secret", "set"): _GH_BODY,
+    ("variable", "set"): _GH_BODY,
+    ("attestation", "verify"): _GH_FORMAT,
 }
 
 
@@ -542,10 +562,19 @@ def _classify_segment_tokens(tokens: list[str]) -> tuple[list[str], list[str]]:
         paths, text = _classify_cli_arguments(
             rest, text_options, path_options, script_switches=switches
         )
+        if program == "sed" and any(not _READ_ONLY_SED.fullmatch(script) for script in text):
+            raise ValueError("Cannot verify a read-only sed script")
+        if program == "awk" and any(_EFFECTFUL_AWK.search(script) for script in text):
+            raise ValueError("Potential awk file access or command execution")
         return path_tokens + paths, text
-    if program in {"gh", "gh-axi"}:
-        paths, text = _classify_cli_arguments(rest, _GH_TEXT_OPTIONS, {"-F", "--body-file"})
-        return path_tokens + paths, text
+    if program in {"gh", "gh-axi"} and len(rest) >= 2:
+        subcommand = (rest[0], rest[1])
+        text_options = _GH_TEXT_OPTIONS.get(subcommand, set())
+        path_options = {"-F", "--body-file"} if "--body" in text_options else set()
+        if subcommand == ("attestation", "verify"):
+            path_options = {"-b", "--bundle"}
+        paths, text = _classify_cli_arguments(rest[2:], text_options, path_options)
+        return path_tokens + rest[:2] + paths, text
     if program == "git":
         git_argv = cmd_tokens[idx:]
         sub_idx = _git_subcommand_index(git_argv)

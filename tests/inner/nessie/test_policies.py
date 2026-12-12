@@ -190,6 +190,14 @@ _DENY_GAP_COMMANDS = [
     "git push origin :main",  # remote-branch deletion via :refspec
     "git push origin --delete refs/heads/master",
     "git push origin :refs/heads/dev",
+    "git push origin --delete refs/heads/develop",
+    "git push origin :refs/heads/trunk",
+    "git push origin :refs/heads/Main",
+    "git push origin --delete refs/heads/main/",
+    "git push origin :refs/heads//main",
+    "git push origin --delete refs/heads/./main",
+    "git push origin ':refs/heads/main '",
+    "git push origin --delete REFS/HEADS/topic",
     "git push origin --delete refs/tags/v1",
     "git push origin :refs/tags/v1",
     "git push origin --delete v1",  # an unqualified ref may be a tag
@@ -227,6 +235,15 @@ def test_blast_radius_denies_destructive_variants(command: str) -> None:
     assert (
         _result(blast_radius(gate_pushes=False)(_tool_call("Bash", command=command), {})) == "DENY"
     )
+
+
+def test_blast_radius_accepts_configured_protected_branches() -> None:
+    evaluate = blast_radius(gate_pushes=False, protected_branches=["Release/Stable"])
+    protected = _tool_call("Bash", command="git push origin :refs/heads/release//stable")
+    unprotected = _tool_call("Bash", command="git push origin :refs/heads/main")
+
+    assert _result(evaluate(protected, {})) == "DENY"
+    assert _result(evaluate(unprotected, {})) == "ASK"
 
 
 @pytest.mark.parametrize(
