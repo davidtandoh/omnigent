@@ -6357,6 +6357,7 @@ async function rehydrateWindowOnReconnect(
   id: string,
   session: Session,
   preGapIds: Set<string>,
+  pendingBeforeFetch: PendingUserMessage[],
   preGapElicitations: ReturnType<typeof captureElicitationIdsByStatus>,
   set: Setter,
   get: Getter,
@@ -6376,6 +6377,20 @@ async function rehydrateWindowOnReconnect(
   if (isConversationDisposed(id) || get().historyGeneration !== generation) return "skipped";
   const snapshotNativeMessageIds = nativeCompletedMessageIds(fresh.items);
   snapshotNativeMessageIds.forEach((messageId) => ignoredNativeMessageIds.add(messageId));
+  // A consumed follow-up can be older than the entire replacement window.
+  // As on a cold load, trust the server queue for accepted native sends.
+  // Freeze eligibility before the snapshot request so a racing POST survives.
+  const queuedIds = new Set(session.pendingInputs?.map((input) => input.pendingId));
+  const settledIds = new Set(
+    pendingBeforeFetch.flatMap((message) =>
+      message.sentMidTurn &&
+      message.posted &&
+      message.pendingId &&
+      !queuedIds.has(message.pendingId)
+        ? [message.pendingId]
+        : [],
+    ),
+  );
   const freshBlocks = itemsToBlocks(fresh.items);
   const snapshotPending = pendingElicitationBlocksFromSnapshot(session);
   const freshItemIds = new Set(fresh.items.map((it) => it.id));
@@ -6419,6 +6434,11 @@ async function rehydrateWindowOnReconnect(
       // Same persisted-item evidence as the reconnect path: a rehydrated item
       // can be a send whose POST died in the gap.
       ...reconcileSendDraftWithSnapshot(s, freshItemIds, session),
+      ...(settledIds.size > 0 && {
+        pendingUserMessages: s.pendingUserMessages.filter(
+          (message) => !message.pendingId || !settledIds.has(message.pendingId),
+        ),
+      }),
       blocks:
         snapshotCompactionSpinners(blocks, s.activeResponse, statusPatch.activeResponse) ?? blocks,
       hasMoreHistory: fresh.hasMore,
@@ -6561,6 +6581,7 @@ async function reconcileOnReconnect(
       id,
       session,
       preGapIds,
+      stateBeforeFetch.pendingUserMessages,
       preGapElicitations,
       set,
       get,

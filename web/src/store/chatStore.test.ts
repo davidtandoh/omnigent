@@ -16273,6 +16273,48 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await pump.stop();
   });
 
+  it("settles an off-window follow-up on a long reconnect without stealing another send", async () => {
+    const id = "conv_follow_up_long_gap";
+    const content = [{ type: "input_text" as const, text: "restore the old format" }];
+    let acceptDuringFetch: (() => void) | undefined;
+    const pump = await startMissedEventPump(id, "running", {
+      itemsDown: () => {
+        acceptDuringFetch?.();
+        acceptDuringFetch = undefined;
+        return false;
+      },
+      pendingInputs: [{ pending_id: "still_queued", content }],
+    });
+    const queued = {
+      tempId: "next",
+      pendingId: "still_queued",
+      posted: true,
+      sentMidTurn: true,
+      content,
+    };
+    const sending = { tempId: "sending", content };
+    pump.bound.set({
+      pendingUserMessages: [...pump.bound.get().pendingUserMessages, queued, sending],
+    });
+    // An acknowledgement after the snapshot request is too new for that snapshot.
+    const racing = { ...queued, tempId: "racing", pendingId: "just_accepted" };
+    acceptDuringFetch = () => {
+      pump.bound.set({
+        pendingUserMessages: [...pump.bound.get().pendingUserMessages, racing],
+      });
+    };
+    const consumed = userMessage("resp_live", "restore the old format");
+    const gap = Array.from({ length: 100 }, (_, i) => assistantMessage("reply_" + i, "reply"));
+    seedSessionItems(id, [pump.before, consumed, ...gap]);
+
+    pump.sinks[0]!.error();
+    await drainAsync();
+
+    expect(pump.bound.get().oldestItemId).toBe(gap.at(-INITIAL_WINDOW_ITEMS)!.id);
+    expect(pump.bound.get().pendingUserMessages).toEqual([queued, sending, racing]);
+    await pump.stop();
+  });
+
   it("recycles the stream once for a send the snapshot no longer lists", async () => {
     const pump = await startMissedEventPump("conv_forgotten_send", "running");
 
