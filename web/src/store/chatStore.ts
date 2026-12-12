@@ -749,6 +749,8 @@ export interface ConversationState {
   blocks: AnyBlock[];
   /** User messages POSTed but not yet acked via session.input.consumed. */
   pendingUserMessages: PendingUserMessage[];
+  /** Recently settled by a reconnect snapshot before the stream delivered their receipts. */
+  snapshotSettledPendingIds: string[];
   /**
    * Recent shell mirrors and the bubbles they settled. Retaining both client
    * and server ids protects later inputs from duplicate or legacy receipts.
@@ -2293,6 +2295,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   rewindPrefill: null,
   blocks: [],
   pendingUserMessages: [],
+  snapshotSettledPendingIds: [],
   settledShellInputs: [],
   btwSidechat: null,
   queuedMessages: [],
@@ -6435,6 +6438,9 @@ async function rehydrateWindowOnReconnect(
       // can be a send whose POST died in the gap.
       ...reconcileSendDraftWithSnapshot(s, freshItemIds, session),
       ...(settledIds.size > 0 && {
+        snapshotSettledPendingIds: [...s.snapshotSettledPendingIds, ...settledIds].slice(
+          -MAX_SNAPSHOT_SETTLED_INPUTS,
+        ),
         pendingUserMessages: s.pendingUserMessages.filter(
           (message) => !message.pendingId || !settledIds.has(message.pendingId),
         ),
@@ -8639,6 +8645,7 @@ function isShellCommandBubble(bubble: PendingUserMessage, command: string): bool
 
 /** Bound replay protection to the server's maximum pending queue size. */
 const MAX_SETTLED_SHELL_INPUTS = 64;
+const MAX_SNAPSHOT_SETTLED_INPUTS = 64;
 
 /**
  * Normalized texts of the committed user-message blocks in `blocks`,
@@ -9407,19 +9414,20 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           eventContent !== null &&
           isClaudeAgentMessageContent(eventContent) &&
           (!pendingHead || contentKeyOf(pendingHead.content) !== contentKeyOf(eventContent));
-        // An older server's skip receipt names a `!cmd` bubble its shell input already
-        // cleared: it owns no bubble, and the FIFO head belongs to a later message.
+        // A snapshot or shell mirror can settle an input before its receipt arrives.
+        // The FIFO head then belongs to a later message.
         const named = event.clearedPendingId;
-        const settledShell =
+        const alreadySettled =
           !!named &&
-          s.settledShellInputs.some(
-            (entry) =>
-              entry.pendingId === named ||
-              entry.tempId === named ||
-              (!entry.pendingId &&
-                eventContent !== null &&
-                entry.contentKey === contentKeyOf(eventContent)),
-          );
+          (s.snapshotSettledPendingIds.includes(named) ||
+            s.settledShellInputs.some(
+              (entry) =>
+                entry.pendingId === named ||
+                entry.tempId === named ||
+                (!entry.pendingId &&
+                  eventContent !== null &&
+                  entry.contentKey === contentKeyOf(eventContent)),
+            ));
         if (hasCommittedItem(s.blocks, event.itemId)) {
           // The committed copy is already in `blocks` — the forwarder-mirrored
           // item beat this event through the stream, or a snapshot merge
@@ -9441,7 +9449,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
               ],
             };
           }
-          if (settledShell) return {};
+          if (alreadySettled) return {};
           // FIFO-head fallback — same marker guard as the promote path below. A
           // mirrored system marker (the vendor CLI's own `[Request interrupted
           // by user]` record) is synthesized by the CLI, owns no pending entry,
@@ -9495,7 +9503,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         //    drains it and names it via `clearedPendingId`, so it lands on
         //    branch 1 and never reaches this fallback.
         const head =
-          settledShell ||
+          alreadySettled ||
           unmatchedEnvelope ||
           (eventContent !== null && isSystemUserContent(eventContent)) ||
           s.pendingUserMessages[0]?.initialDraft
