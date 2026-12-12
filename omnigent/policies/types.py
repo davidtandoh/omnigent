@@ -187,6 +187,8 @@ class EvaluationContext:
         (codex-native is terminal-only). Surfaced as
         ``event["context"]["harness"]``. ``None`` on web / API / unstamped
         paths.
+    :param working_directory: The directory reported by the native harness
+        for this tool call. Surfaced as ``event["context"]["working_directory"]``.
     :param labels: Read-only snapshot of the conversation's guardrails
         labels, e.g. ``{"cost_control.plan": "{...}"}``. Injected by the
         engine from its label hot cache (the same source ``condition:``
@@ -234,6 +236,7 @@ class EvaluationContext:
     conversation_id: str | None = None
     conversation_title: str | None = None
     turn_final: bool | None = None
+    working_directory: str | None = None
 
 
 @dataclass(frozen=True)

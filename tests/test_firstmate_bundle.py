@@ -10,7 +10,10 @@ from pathlib import Path
 
 import pytest
 
-from omnigent.policies.builtins.firstmate import protected_scope_guard
+from omnigent.policies.builtins.firstmate import (
+    _extract_patch_text_paths,
+    protected_scope_guard,
+)
 from omnigent.policies.registry import is_registered_handler, load_registry
 from omnigent.runner.policy import RunnerToolPolicyGate
 from omnigent.spec import AgentSpec, FunctionPolicySpec, load
@@ -132,7 +135,7 @@ async def test_gemini_is_a_report_only_responder() -> None:
         ("Edit", {"file_path": "agent-station:~/workspace/infra/file"}, "deny"),
         ("Write", {"file_path": "notes.md", "content": "bigspark/project"}, "allow"),
         ("NotebookEdit", {"notebook_path": None}, "deny"),
-        ("apply_patch", {"changes": [{"path": "notes.md", "kind": {"type": "add"}}]}, "allow"),
+        ("apply_patch", {"changes": [{"path": "notes.md", "kind": {"type": "add"}}]}, "deny"),
         (
             "apply_patch",
             {
@@ -260,6 +263,51 @@ async def test_native_codex_apply_patch_command_targets(
         assert verdict.reason == "The repository belongs to a protected organization."
 
 
+@pytest.mark.parametrize("indent", ["\u00a0", "\u2003", "\u3000"])
+def test_patch_targets_include_unicode_indented_headers(indent: str) -> None:
+    patch = (
+        "*** Begin Patch\n*** Add File: one.txt\n+one\n"
+        f"{indent}*** Add File: two.txt\n+two\n*** End Patch\n"
+    )
+    assert _extract_patch_text_paths(patch) == ["one.txt", "two.txt"]
+
+
+def test_patch_targets_include_indented_move_header() -> None:
+    patch = (
+        "*** Begin Patch\n*** Update File: old.txt\n"
+        "\u3000 *** Move to: new.txt\n@@\n-old\n+new\n*** End Patch\n"
+    )
+    assert _extract_patch_text_paths(patch) == ["old.txt", "new.txt"]
+
+
+@pytest.mark.parametrize(
+    "control",
+    ["\x00", "\t", "\x0b", "\x0c", "\r", "\x1c", "\x7f", "\x85", "\x9f", "\u2028", "\u2029"],
+)
+def test_patch_text_rejects_non_line_ending_controls(control: str) -> None:
+    patch = f"*** Begin Patch\n*** Add File: note{control}name.txt\n+note\n*** End Patch\n"
+    with pytest.raises(ValueError, match=r"control|separator"):
+        _extract_patch_text_paths(patch)
+
+
+@pytest.mark.parametrize(
+    ("wrapper", "expected"),
+    [
+        ("{patch}", "ALLOW"),
+        ("apply_patch <<'PATCH'\n{patch}\nPATCH\n", "ALLOW"),
+        ("cd . && apply_patch <<'PATCH'\n{patch}\nPATCH\n", "DENY"),
+        ("apply_patch <<'PATCH'\n{patch}\nPATCH\ntrue\n", "DENY"),
+    ],
+)
+def test_patch_command_requires_single_patch(wrapper: str, expected: str, tmp_path: Path) -> None:
+    patch = f"*** Begin Patch\r\n*** Add File: {tmp_path / 'note.txt'}\r\n+note\r\n*** End Patch"
+    arguments = {"command": wrapper.format(patch=patch)}
+    result = protected_scope_guard(
+        {"type": "tool_call", "data": {"name": "apply_patch", "arguments": arguments}}
+    )
+    assert result["result"] == expected
+
+
 def test_scope_reads_the_canonical_tool_name() -> None:
     result = protected_scope_guard(
         {
@@ -285,6 +333,12 @@ def test_scope_reads_the_canonical_tool_name() -> None:
         ("sed 's/old/new/g' file", "ALLOW"),
         ("awk '{print $1}' file", "ALLOW"),
         ("awk -e '{print $1}' file", "ALLOW"),
+        ("sed -u 'p' a.txt", "DENY"),
+        ("sed --posix 'p' a.txt", "DENY"),
+        ("sed -s 's/a/b/' a.txt", "DENY"),
+        ("sed -u 'd' a.txt", "DENY"),
+        ("awk -v label=1 '{ print }' a.txt", "DENY"),
+        ("awk -F, 'BEGIN { print }' a.txt", "DENY"),
         ('jq ".[0]" f.json', "ALLOW"),
         ('jq -r ".[0]" f.json', "ALLOW"),
         ('gh pr create --title "fix: thing [x]"', "ALLOW"),

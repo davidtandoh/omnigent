@@ -226,6 +226,7 @@ class EventContext(TypedDict, total=False):
     # unknown model (fail closed).
     model: str | None
     harness: str | None
+    working_directory: str | None
     labels: dict[str, str]
     # ``str | None``: the value is ``ctx.conversation_id``, injected by the
     # engine. ``None`` only in contexts with no engine.
