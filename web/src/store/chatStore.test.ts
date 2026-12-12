@@ -16274,6 +16274,50 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     await pump.stop();
   });
 
+  it.each(["!ls", "/clear"])(
+    "keeps the second %s queued when the first command receipt arrives after reconnect",
+    async (text) => {
+      const id = "conv_delayed_command";
+      const content = [{ type: "input_text" as const, text }];
+      const pump = await startMissedEventPump(id, "running", {
+        pendingInputs: [{ pending_id: "still_queued", content }],
+      });
+      const first = { ...pump.bound.get().pendingUserMessages[0]!, content };
+      const second = { ...first, tempId: "next", pendingId: "still_queued" };
+      pump.bound.set({ pendingUserMessages: [first, second] });
+      const gap = Array.from({ length: 100 }, (_, i) => assistantMessage("reply_" + i, "reply"));
+      seedSessionItems(id, [pump.before, ...gap]);
+      pump.sinks[0]!.error();
+      await drainAsync();
+
+      expect(pump.bound.get().oldestItemId).toBe(gap.at(-INITIAL_WINDOW_ITEMS)!.id);
+      const receipt = { itemId: "command_first", responseId: "resp_live" };
+      handleSessionEvent(
+        text === "!ls"
+          ? {
+              ...receipt,
+              type: "terminal_command",
+              kind: "input",
+              input: "ls",
+              stdout: null,
+              stderr: null,
+            }
+          : {
+              ...receipt,
+              type: "slash_command",
+              kind: "command",
+              name: "clear",
+              arguments: "",
+              output: null,
+              agentName: "claude-native-ui",
+            },
+        id,
+      );
+      expect(pump.bound.get().pendingUserMessages).toEqual([second]);
+      await pump.stop();
+    },
+  );
+
   it.each(["inside", "outside"])(
     "settles a follow-up %s the reconnect window without stealing another send",
     async (position) => {

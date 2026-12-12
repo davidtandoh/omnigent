@@ -6389,7 +6389,9 @@ async function rehydrateWindowOnReconnect(
       message.sentMidTurn &&
       message.posted &&
       message.pendingId &&
-      !queuedIds.has(message.pendingId)
+      !queuedIds.has(message.pendingId) &&
+      // Command receipts lack pending IDs and still need their original bubble.
+      !/^[!/]/.test(messageContentText(message.content))
         ? [message.pendingId]
         : [],
     ),
