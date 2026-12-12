@@ -10,6 +10,8 @@ _TOOL_RULE = re.compile(r"([A-Za-z][A-Za-z0-9_*-]*)(?:\((.*)\))?")
 _COMMAND_RUNNERS = frozenset(
     {
         "bun",
+        ".",
+        "bunx",
         "command",
         "deno",
         "env",
@@ -17,16 +19,33 @@ _COMMAND_RUNNERS = frozenset(
         "exec",
         "iex",
         "invoke-expression",
+        "invoke-command",
         "just",
         "node",
         "nohup",
         "npx",
         "osascript",
         "ssh",
+        "pwsh",
+        "screen",
+        "source",
         "sudo",
         "timeout",
+        "start-process",
+        "tmux",
+        "uvx",
     }
 )
+_RUNNER_SUBCOMMANDS = {
+    "cargo": {"run"},
+    "docker": {"exec", "run"},
+    "go": {"run"},
+    "npm": {"exec"},
+    "pnpm": {"dlx"},
+    "yarn": {"dlx"},
+}
+_GIT_READ_SUBCOMMANDS = {"diff", "log", "ls-files", "rev-parse", "show", "status"}
+_BROAD_WRITE_ROOTS = {"Users", "home", "private", "var"}
 
 
 def _balanced_scope(scope: str) -> bool:
@@ -45,10 +64,33 @@ def _broad_write_scope(scope: str | None) -> bool:
     if scope is None or not scope.strip(" *?:"):
         return True
     scope = scope.strip()
+    if ".." in scope:
+        return True
     if not scope.startswith(("//", "~/")):
         return scope == "~"
     segments = [segment for segment in scope[2:].split("/") if segment not in ("", ".")]
-    return not segments or ".." in segments or any(char in segments[0] for char in "*?[")
+    if not segments or any(char in segments[0] for char in "*?["):
+        return True
+    return (
+        scope.startswith("//")
+        and segments[0] in _BROAD_WRITE_ROOTS
+        and (len(segments) == 1 or any(char in segments[1] for char in "*?["))
+    )
+
+
+def _unsafe_git_scope(scope: str, arguments: list[str]) -> bool:
+    if any(arg.startswith(("-c", "--config-env")) for arg in arguments):
+        return True
+    if "*" not in scope:
+        return False
+
+    # A fixed -C directory can precede a read-only subcommand.
+    remaining = iter(arguments)
+    for argument in remaining:
+        if argument == "-C" and "*" not in next(remaining, "*"):
+            continue
+        return argument not in _GIT_READ_SUBCOMMANDS
+    return True
 
 
 def _unsafe_rule(tool: str, scope: str | None) -> bool:
@@ -64,7 +106,7 @@ def _unsafe_rule(tool: str, scope: str | None) -> bool:
         return True
     if tool not in {"bash", "powershell"}:
         return False
-    if scope is None or any(marker in scope for marker in (";", "&", "|", "$(", "`", ">")):
+    if scope is None or any(marker in scope for marker in (";", "&", "|", "$(", "`", "<(", ">")):
         return True
     try:
         command, *arguments = shlex.split(scope.strip().removesuffix(":*"))
@@ -77,9 +119,10 @@ def _unsafe_rule(tool: str, scope: str | None) -> bool:
         or executable in _COMMAND_RUNNERS
         or (executable == "uv" and (not arguments or "run" in arguments or arguments[0] == "*"))
         or (
-            executable == "git"
-            and any(arg.startswith(("-c", "--config-env")) for arg in arguments)
+            executable in _RUNNER_SUBCOMMANDS
+            and any(arg in _RUNNER_SUBCOMMANDS[executable] for arg in arguments)
         )
+        or (executable == "git" and _unsafe_git_scope(scope, arguments))
         or is_shell_interpreter([executable])
         or spawns_gated_command_as_child([executable])
     )
