@@ -4882,8 +4882,10 @@ def test_cascade_is_idle_reads_agys_own_run_status() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("working_child", [False, True])
 async def test_watch_for_rotation_signals_quiescence_only_after_consecutive_idle(
     monkeypatch: pytest.MonkeyPatch,
+    working_child: bool,
 ) -> None:
     """
     Quiescence is reported only after CONSECUTIVE idle observations.
@@ -4896,13 +4898,15 @@ async def test_watch_for_rotation_signals_quiescence_only_after_consecutive_idle
     calls: list[int] = []
 
     async def _on_quiescent() -> None:
-        calls.append(1)
+        calls.append(seen["n"])
 
     idle = {"trajectorySummaries": {_BOUND_CASCADE: {"status": "CASCADE_RUN_STATUS_IDLE"}}}
     busy = {"trajectorySummaries": {_BOUND_CASCADE: {"status": "CASCADE_RUN_STATUS_RUNNING"}}}
     # idle, busy (resets), idle, idle -> exactly one signal, on the 4th tick.
-    script = [idle, busy, idle, idle]
+    # The second reading is also a veto if only the child is still busy.
+    script = [idle, idle if working_child else busy, idle, idle]
     seen = {"n": 0}
+    pending: set[asyncio.Task[None]] = set()
 
     def _fetch(port: int) -> dict[str, object]:
         i = seen["n"]
@@ -4914,6 +4918,11 @@ async def test_watch_for_rotation_signals_quiescence_only_after_consecutive_idle
     monkeypatch.setattr(reader, "get_all_cascade_trajectories", _fetch)
 
     async def _noop_sleep(_seconds: float) -> None:
+        pending.clear()
+        if working_child and seen["n"] == 1:
+            current = asyncio.current_task()
+            assert current is not None
+            pending.add(current)
         await asyncio.sleep(0)
 
     monkeypatch.setattr(reader, "_sleep", _noop_sleep)
@@ -4926,9 +4935,10 @@ async def test_watch_for_rotation_signals_quiescence_only_after_consecutive_idle
             skip_cascade_ids=frozenset(),
             on_rotation=_fail_rotation,
             on_quiescent=_on_quiescent,
+            pending_subagents=pending,
         )
 
-    assert calls == [1], "expected exactly one quiescence signal, after two idle ticks"
+    assert calls == [4], "expected exactly one signal after both have been quiet twice"
 
 
 # ---------------------------------------------------------------------------
@@ -5031,6 +5041,76 @@ def test_subagent_pairs_skips_a_child_agy_has_not_named_yet() -> None:
 def test_subagent_pairs_ignores_a_non_subagent_step() -> None:
     """An ordinary tool step names no children."""
     assert reader._subagent_pairs(_load("run_command_done")) == []
+
+
+@pytest.mark.parametrize("failed", [False, True])
+async def test_delegated_turn_posts_both_results_before_idle(
+    monkeypatch: pytest.MonkeyPatch,
+    failed: bool,
+) -> None:
+    """The inbox reads the latest persisted text when the root reports idle."""
+    gates = {"child-aaa": asyncio.Event(), "child-bbb": asyncio.Event()}
+
+    async def mirror(*, child_cascade_id: str, **_kwargs: Any) -> None:
+        await gates[child_cascade_id].wait()
+
+    monkeypatch.setattr(reader, "_mirror_subagent_cascade", mirror)
+    sink = _PostSink()
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    client, captured = _subagent_client()
+    state = reader._ReaderState(seen=set(), interacted=set(), port=_PORT, model_catalog={})
+
+    async def unexpected_interaction(*_args: object) -> None:
+        pytest.fail("unexpected interaction")
+
+    async def post(step: dict[str, Any]) -> None:
+        await reader._process_committed_step(
+            step,
+            client=client,
+            session_id=_SESSION_ID,
+            cascade_id=_CASCADE_ID,
+            state=state,
+            on_pending_interaction=unexpected_interaction,
+        )
+
+    async with client:
+        try:
+            await post(_load("user_input"))
+            await post(_invoke_subagent_step(status="CORTEX_STEP_STATUS_DONE"))
+            assert len(_registrations(captured)) == 2
+            await post(_done_planner("Launched both workers.", step_index=37))
+            assert sink.message_roles() == ["user", "assistant"]
+            assert sink.statuses() == ["running"]
+            gates["child-bbb"].set()
+            await state.subagent_mirrors["child-bbb"]
+            await post(_done_planner("One answer received.", step_index=38))
+            assert sink.statuses() == ["running"]
+            if failed:
+                error = _done_planner("", step_index=39)
+                error["status"] = "CORTEX_STEP_STATUS_ERROR"
+                await post(error)
+                assert sink.statuses() == ["running", "failed"]
+                followup = _load("user_input")
+                followup["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 40
+                await post(followup)
+                await post(_done_planner("Independent answer.", step_index=41))
+                assert sink.statuses() == ["running", "failed", "running", "idle"]
+                return
+            gates["child-aaa"].set()
+            await state.subagent_mirrors["child-aaa"]
+            result = _done_planner("Both answers collected.", step_index=39)
+            await post(result)
+            await post(result)
+            assert sink.statuses() == ["running", "idle"]
+            assert sink.message_roles() == ["user", "assistant", "assistant", "assistant"]
+            events = [
+                kind
+                for kind, _ in sink.posts
+                if kind in {"external_conversation_item", "external_session_status"}
+            ]
+            assert events[-2:] == ["external_conversation_item", "external_session_status"]
+        finally:
+            await _cancel_mirrors(state)
 
 
 async def test_each_subagent_is_registered_once_across_repeated_frames(

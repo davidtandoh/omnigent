@@ -1024,6 +1024,7 @@ async def _watch_for_rotation(
     skip_cascade_ids: frozenset[str],
     on_rotation: Callable[[str], None],
     on_quiescent: Callable[[], Awaitable[None]] | None = None,
+    pending_subagents: set[asyncio.Task[None]] | None = None,
 ) -> None:
     """
     Poll ``GetAllCascadeTrajectories`` for a ``/clear`` rotation, then signal once.
@@ -1066,6 +1067,8 @@ async def _watch_for_rotation(
         a session can go idle and busy again many times over its life. It exists
         so a turn the step-based close missed cannot strand the session forever —
         the cost of a miss becomes one interval, not a permanent hang.
+    :param pending_subagents: Active direct mirrors. A quiet parent waiting for
+        their results cannot contribute an idle observation.
     :returns: None.
     """
     idle_ticks = 0
@@ -1100,7 +1103,7 @@ async def _watch_for_rotation(
         if not isinstance(summaries, dict):
             continue
         if on_quiescent is not None:
-            if _cascade_is_idle(summaries, bound_cascade_id):
+            if not pending_subagents and _cascade_is_idle(summaries, bound_cascade_id):
                 idle_ticks += 1
                 if idle_ticks == _QUIESCENT_TICKS_TO_CLOSE:
                     await on_quiescent()
@@ -1326,6 +1329,7 @@ async def supervise_reader(
             skip_cascade_ids=skip_cascade_ids,
             on_rotation=_on_rotation,
             on_quiescent=_close_turn_if_stranded,
+            pending_subagents=state.pending_subagents,
         ),
         name="antigravity-rotation-detector",
     )
@@ -1466,6 +1470,9 @@ class _ReaderState:
         held as a strong ref so it is not GC'd mid-run; cancelled on teardown.
         Doubles as the start-once guard — a re-sent step re-enters the handler
         every frame while the sub-agents work.
+    :param pending_subagents: Root mirrors still working. The registration
+        map retains completed tasks for replay. Nested mirrors use their own
+        transcript boundary and cancel descendants on exit.
     """
 
     seen: set[_StepKey]
@@ -1484,6 +1491,7 @@ class _ReaderState:
     surfaced_elicitations: dict[_StepKey, str] = field(default_factory=dict)
     interaction_rescans: set[asyncio.Task[None]] = field(default_factory=set)
     subagent_mirrors: dict[str, asyncio.Task[None]] = field(default_factory=dict)
+    pending_subagents: set[asyncio.Task[None]] | None = field(default_factory=set)
 
 
 async def _poll_loop(
@@ -1720,8 +1728,12 @@ async def _process_committed_step(
             session_id=session_id,
             cascade_id=cascade_id,
             turn_active=state.turn_active,
-            close_on_reply=close_on_reply,
+            close_on_reply=close_on_reply and not state.pending_subagents,
         )
+        if not state.turn_active and state.pending_subagents:
+            # A failed turn may leave mirrors draining. Keep their history,
+            # but don't let them hold an unrelated follow-up open.
+            state.pending_subagents.clear()
         # Telemetry: model-change detection on USER_INPUT (design §10.4).
         await _maybe_emit_model_change(
             step,
@@ -1963,7 +1975,7 @@ async def _mirror_subagent_cascade(
         """Only the parent session has an interaction bridge."""
         return
 
-    child_state = _ReaderState(seen=set(), interacted=set(), port=port)
+    child_state = _ReaderState(seen=set(), interacted=set(), port=port, pending_subagents=None)
     turn_opened = False
     quiet_polls = 0
     quiescent_window = _SUBAGENT_QUIESCENT_POLLS
@@ -2111,6 +2123,9 @@ async def _maybe_mirror_subagents(
             )
         )
         state.subagent_mirrors[child_cascade_id] = task
+        if state.pending_subagents is not None:
+            state.pending_subagents.add(task)
+            task.add_done_callback(state.pending_subagents.discard)
         _logger.info(
             "agy sub-agent mirroring started: parent=%s child_cascade=%s child_session=%s role=%r",
             session_id,
