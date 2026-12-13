@@ -4,7 +4,7 @@ An orchestrator can announce that it has launched helpers before the
 helpers reply. An early idle event gives the calling session that
 announcement as its result. Later answers appear only in history.
 
-## Acceptance
+## Acceptance · Criterion 2 remains open
 
 1. Mirror the user's request, two native children, a launch announcement,
    an interim reply and a final answer. Keep the announcement and interim
@@ -62,24 +62,63 @@ status reads. Keep the backoff for running work. Fail a direct mirror
 after two consecutive unknown checks without progress. Reset the count
 on new committed steps or a confirmed running status.
 
-Idle alone cannot distinguish an interim message from synthesis. Allow
-one additional detector interval beyond the ordinary two for delayed
-text. Require a committed parent answer whose native creation time is
-strictly later than every direct child's terminal answer completion time.
-Compare event times even if the mirrors report out of order. Keep only
-the latest child time and candidate parent time, without storing text.
-A new worker invalidates the previous candidate. The comparison assumes
-the same native clock and proves ordering only, not semantic correctness.
-
-If evidence is missing, ambiguous or failed at settlement, send one
-failed status with an explicit failure detail. This prevents the server
-from substituting a progress message. A distinct user input settles
+If a mirror fails, include explicit failure detail so the server cannot
+substitute progress for the error. A distinct user input settles
 the previous delegated turn before it opens the next one. A pending
 mirror makes the previous turn incomplete. Its eventual result still
 belongs to that old turn. Ignore replayed inputs.
 
 Exercise a frozen opening step, renewed activity, two idle samples
-before synthesis, missing final evidence and independent follow-ups.
+before synthesis, delayed progress and independent follow-ups.
 The parent status still has to be observable for idle recovery.
 Registration failure and messages delayed past the settling window
 remain limits. Roll back the reader change to restore prior behaviour.
+
+## Third-round reassessment · High review tier · HOLD
+
+Accepted the delayed-progress counterexample against 2a349dc. The reviewed
+spec, reader and tests match that revision byte for byte. Two rounds
+improved liveness and turn ownership. Finality remains unresolved because
+a progress update can start after the workers finish and then go quiet.
+Neither event ordering nor silence identifies the author's final answer.
+
+Require native protocol evidence and paired synthetic cases that differ
+only in authoritative finality evidence. Check both poll and stream paths
+and the server's terminal handling. Preserve ordinary successful replies.
+Separate liveness and ownership from any unsupported finality guarantee.
+Require independent review of the resulting revision before merge.
+
+### Protocol evidence and scope of the repair
+
+Static inspection of the installed agy protobuf descriptors (binary
+SHA-256 `7cd27f5a70f4ac8987f71f63bd46cea9be4eb02eb7782495dce665c7b37adc11`)
+and the repository fixtures found no verified binding between a final
+parent answer and a terminal turn.
+
+- Both poll and stream fixtures have DONE planner text with
+  `STOP_REASON_STOP_PATTERN`. Their tool dispatch fixtures share that
+  stop reason. `Step.plannerResponse` (20) has no final-answer flag.
+  `Step.finish` (12) has separate output fields. No checked-in trajectory
+  establishes it follows a delegated planner answer or identifies one.
+- `AgentStateUpdate.fullyIdle` (18) describes activity.
+  `CascadeTrajectorySummary.latestExecutorTerminationReason` (28)
+  describes an executor. `ExecutorMetadata` has an execution ID, last
+  step index and auto-continue information. An executor can stop without
+  ending the user turn. `TurnSummary.responsePreview` (3) carries no
+  terminal verdict. The computer viewer's subagent outcome is scoped
+  to a different service.
+- The reader consumes step lists and cascade status. On idle, the server
+  can attach the latest persisted assistant text in
+  `server/routes/_sessions/orchestration.py`. It may be progress.
+
+Withdraw the timestamp test for success or failure. Preserve the existing
+three samples and emit a diagnostic that delegated idle leaves finality
+unverified. Missing or equal times alone must never fail valid work.
+Retain explicit failures for lost mirrors, child errors and superseded
+pending work. Treat native BUSY as activity alongside RUNNING.
+
+The synthetic negative and positive both start at 23:57:39 UTC after
+the last worker at 23:57:38. Check the committed text in each case and
+show the same unverified idle boundary. These characterize the gap.
+Keep merge on hold until a paired native trace or documented contract
+binds a specific parent answer to turn completion in both reader paths.

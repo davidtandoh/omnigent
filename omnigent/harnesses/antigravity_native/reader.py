@@ -1369,38 +1369,12 @@ async def supervise_reader(
     return rotation_holder[0] if rotation_holder else None
 
 
-def _step_time(step: dict[str, object], key: str) -> datetime | None:
-    """Read a native step timestamp independent of mirror arrival order."""
-    metadata = step.get("metadata")
-    return _parse_activity_timestamp(metadata.get(key)) if isinstance(metadata, dict) else None
-
-
 @dataclass
 class _Delegation:
     """One root turn, including any gap between worker exit and synthesis."""
 
     pending: set[asyncio.Task[None]] = field(default_factory=set)
     failed: bool = False
-    latest_child_end: datetime | None = None
-    answer_started: datetime | None = None
-
-    def record_child(self, step: dict[str, object]) -> None:
-        """Require a dated answer from every direct child."""
-        end = _step_time(step, "completedAt")
-        if not _is_assistant_text_close_step(step) or end is None:
-            self.failed = True
-        elif self.latest_child_end is None or end > self.latest_child_end:
-            self.latest_child_end = end
-
-    def complete(self) -> bool:
-        """Only a later parent answer can account for all child results."""
-        return (
-            not self.failed
-            and not self.pending
-            and self.latest_child_end is not None
-            and self.answer_started is not None
-            and self.answer_started > self.latest_child_end
-        )
 
 
 @dataclass
@@ -1518,14 +1492,17 @@ class _ReaderState:
 
     async def finish_turn(self, client: httpx.AsyncClient, session_id: str) -> None:
         """Detach pending mirrors before publishing the owning turn's terminal event."""
-        incomplete = self.delegation is not None and not self.delegation.complete()
+        group = self.delegation
+        incomplete = group is not None and (group.failed or bool(group.pending))
         self.turn_active = False
         self.delegation = None
         event = _status_event(_STATUS_FAILED if incomplete else _STATUS_IDLE)
         if incomplete:
             event.data["failure_detail"] = (
-                "Delegated result incomplete. No verified answer after all child results."
+                "Delegated work failed or was still pending at turn end."
             )
+        elif group is not None:
+            _logger.warning("agy delegated answer finality unverified at turn boundary")
         await _post_event(client, session_id, event)
 
 
@@ -1770,8 +1747,6 @@ async def _process_committed_step(
         )
         if not state.turn_active:
             state.delegation = None
-        elif state.delegation is not None and _is_assistant_text_close_step(step):
-            state.delegation.answer_started = _step_time(step, "createdAt")
         # Telemetry: model-change detection on USER_INPUT (design §10.4).
         await _maybe_emit_model_change(
             step,
@@ -1924,7 +1899,10 @@ async def _subagent_cascade_is_idle(port: int, child_cascade_id: str) -> bool | 
     if _cascade_is_idle(summaries, child_cascade_id):
         return True
     summary = summaries.get(child_cascade_id)
-    if isinstance(summary, dict) and summary.get("status") == "CASCADE_RUN_STATUS_RUNNING":
+    if isinstance(summary, dict) and summary.get("status") in (
+        "CASCADE_RUN_STATUS_RUNNING",
+        "CASCADE_RUN_STATUS_BUSY",
+    ):
         return False
     return None
 
@@ -2059,8 +2037,8 @@ async def _mirror_subagent_cascade(
                 if child_state.turn_active:
                     turn_opened = True
                 elif turn_opened:
-                    if delegation is not None:
-                        delegation.record_child(step)
+                    if delegation is not None and _step_is_error_planner(step):
+                        delegation.failed = True
                     return
             if delegation is not None:
                 unreadable_polls = 0 if turn_opened and steps else unreadable_polls + 1
@@ -2080,8 +2058,6 @@ async def _mirror_subagent_cascade(
                 quiescent_window = 1 if check_idle else _SUBAGENT_QUIESCENT_POLLS
                 continue
             if idle and schedule_state != "running":
-                if delegation is not None and isinstance(last_step, dict):
-                    delegation.record_child(last_step)
                 _logger.info(
                     "agy sub-agent finished: child=%s session=%s",
                     child_cascade_id,
@@ -2174,8 +2150,6 @@ async def _maybe_mirror_subagents(
         # A running invocation can announce a child before the step settles.
         if state.turn_active and not state.is_child:
             state.idle_ticks = None
-            if state.delegation is not None:
-                state.delegation.answer_started = None
         child_session_id = await _register_subagent_child(
             client=client,
             session_id=session_id,
