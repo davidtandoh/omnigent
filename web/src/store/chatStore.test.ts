@@ -586,6 +586,7 @@ beforeEach(() => {
     conversationId: null,
     blocks: [],
     pendingUserMessages: [],
+    snapshotSettledPendingIds: [],
     settledShellInputs: [],
     queuedMessages: [],
     activeResponse: null,
@@ -16272,6 +16273,112 @@ describe("chatStore — startStreamPump reconnect loop", () => {
 
     await pump.stop();
   });
+
+  it.each(["!ls", "/clear"])(
+    "keeps the second %s queued when the first command receipt arrives after reconnect",
+    async (text) => {
+      const id = "conv_delayed_command";
+      const content = [{ type: "input_text" as const, text }];
+      const pump = await startMissedEventPump(id, "running", {
+        pendingInputs: [{ pending_id: "still_queued", content }],
+      });
+      const first = { ...pump.bound.get().pendingUserMessages[0]!, content };
+      const second = { ...first, tempId: "next", pendingId: "still_queued" };
+      pump.bound.set({ pendingUserMessages: [first, second] });
+      const gap = Array.from({ length: 100 }, (_, i) => assistantMessage("reply_" + i, "reply"));
+      seedSessionItems(id, [pump.before, ...gap]);
+      pump.sinks[0]!.error();
+      await drainAsync();
+
+      expect(pump.bound.get().oldestItemId).toBe(gap.at(-INITIAL_WINDOW_ITEMS)!.id);
+      const receipt = { itemId: "command_first", responseId: "resp_live" };
+      handleSessionEvent(
+        text === "!ls"
+          ? {
+              ...receipt,
+              type: "terminal_command",
+              kind: "input",
+              input: "ls",
+              stdout: null,
+              stderr: null,
+            }
+          : {
+              ...receipt,
+              type: "slash_command",
+              kind: "command",
+              name: "clear",
+              arguments: "",
+              output: null,
+              agentName: "claude-native-ui",
+            },
+        id,
+      );
+      expect(pump.bound.get().pendingUserMessages).toEqual([second]);
+      await pump.stop();
+    },
+  );
+
+  it.each(["inside", "outside"])(
+    "settles a follow-up %s the reconnect window without stealing another send",
+    async (position) => {
+      const id = "conv_follow_up_long_gap";
+      const content = [{ type: "input_text" as const, text: "restore the old format" }];
+      let acceptDuringFetch: (() => void) | undefined;
+      const pump = await startMissedEventPump(id, "running", {
+        itemsDown: () => {
+          acceptDuringFetch?.();
+          acceptDuringFetch = undefined;
+          return false;
+        },
+        pendingInputs: [{ pending_id: "still_queued", content }],
+      });
+      const queued = {
+        tempId: "next",
+        pendingId: "still_queued",
+        posted: true,
+        sentMidTurn: true,
+        content,
+      };
+      const sending = { tempId: "sending", content };
+      pump.bound.set({
+        pendingUserMessages: [...pump.bound.get().pendingUserMessages, queued, sending],
+      });
+      // An acknowledgement after the snapshot request is too new for that snapshot.
+      const racing = { ...queued, tempId: "racing", pendingId: "just_accepted" };
+      acceptDuringFetch = () => {
+        pump.bound.set({
+          pendingUserMessages: [...pump.bound.get().pendingUserMessages, racing],
+        });
+      };
+      const consumed = userMessage("resp_live", "restore the old format");
+      const gap = Array.from({ length: 100 }, (_, i) => assistantMessage("reply_" + i, "reply"));
+      const history = position === "inside" ? [...gap, consumed] : [consumed, ...gap];
+      seedSessionItems(id, [pump.before, ...history]);
+
+      pump.sinks[0]!.error();
+      await drainAsync();
+
+      expect(pump.bound.get().oldestItemId).toBe(history.at(-INITIAL_WINDOW_ITEMS)!.id);
+      expect(pump.bound.get().pendingUserMessages).toEqual([queued, sending, racing]);
+
+      pump.sinks[1]!.push(
+        sse("session.input.consumed", {
+          data: {
+            item_id: consumed.id,
+            type: "message",
+            data: { role: "user", content },
+            cleared_pending_id: "pending_mid_turn",
+          },
+        }),
+      );
+      await drainAsync();
+      expect(pump.bound.get().pendingUserMessages).toEqual([queued, sending, racing]);
+      expect(
+        pump.bound.get().blocks.filter((block) => block.ctx.itemId === consumed.id),
+      ).toHaveLength(1);
+      await pump.stop();
+    },
+  );
 
   it("recycles the stream once for a send the snapshot no longer lists", async () => {
     const pump = await startMissedEventPump("conv_forgotten_send", "running");

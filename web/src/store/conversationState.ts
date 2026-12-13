@@ -15,6 +15,7 @@ import type { ConversationState } from "./chatStore";
 const CONVERSATION_STATE_KEY_MAP: Record<keyof ConversationState, true> = {
   blocks: true,
   pendingUserMessages: true,
+  snapshotSettledPendingIds: true,
   settledShellInputs: true,
   activeResponse: true,
   interruptedResponseIds: true,
@@ -89,6 +90,7 @@ export function createInitialConversationState(): ConversationState {
   return {
     blocks: [],
     pendingUserMessages: [],
+    snapshotSettledPendingIds: [],
     settledShellInputs: [],
     activeResponse: null,
     interruptedResponseIds: [],
