@@ -26,7 +26,7 @@ the root's outstanding direct mirrors. The registration map also holds
 completed tasks for replay deduplication, so its size cannot indicate
 live work. Use one transient reference per active task and constant
 time for a completion check. Add no poll, timer or request. A delayed
-close may take two existing detector intervals after the last mirror.
+close may take two existing detector intervals after the last mirror and the last parent update.
 
 The server attaches persisted assistant text when it receives a terminal
 status. Deferring that status preserves the existing inbox contract.
@@ -34,7 +34,27 @@ Parsing acknowledgement text would make correctness depend on wording.
 Treating the invocation's done status as completion fails for asynchronous
 children. Changing the inbox contract would affect unrelated harnesses.
 
-The boundary covers registered mirrors. It cannot prove delivery after
-a failed registration or reader loss. Revisit if a native completion
-signal can replace mirror lifetime or a lost child strands the root.
-Revert the local reader change to restore the previous behaviour.
+## Amendment · Delayed text and lost children
+
+A mirror can finish before the parent posts an interim message. Remember
+delegation for the entire root turn. After the last mirror settles, require
+two consecutive idle observations from the parent. New committed steps
+restart that count. Keep the ordinary text close for independent turns.
+An explicit planner error still closes immediately.
+
+Use the existing 60-poll quiet window as the limit for consecutive child
+reads that fail, return no steps or never open a turn. A readable open
+turn resets that count. A long build with a readable transcript retains
+the existing idle checks and backoff. The limit counts completed polls,
+not elapsed seconds. No new timer or network request is required.
+
+If a mirror is lost, fail the child and report the delegated turn as
+failed when the parent settles. Do not report progress as a successful
+result. An old mirror cannot change a later turn. Exercise empty reads,
+repeated errors, recovery, late interim text, replay and a fresh turn in
+the synthetic reader tests.
+
+A missing parent status, a failed registration or reader loss still limits
+what the adapter can establish. Two idle observations cannot prove that
+the native host will never send more text. Revert the reader change to
+restore the previous behaviour.

@@ -750,7 +750,7 @@ def _is_turn_close_step(step: dict[str, object], *, close_on_reply: bool = True)
     A DONE planner with neither text nor a dispatch is therefore NOT treated as
     a close: that shape is indistinguishable from a streamed dispatch, and
     guessing wrong strands every streamed tool turn. The genuinely degenerate
-    turn is reconciled by the idle backstop (``_close_turn_if_stranded``), which
+    turn is reconciled by the idle backstop (``_ReaderState.observe_parent_idle``), which
     closes on agy's own cascade status one detector interval later.
 
     Non-planner steps never close a turn here (a tool result is followed by a
@@ -1023,8 +1023,7 @@ async def _watch_for_rotation(
     interval_s: float,
     skip_cascade_ids: frozenset[str],
     on_rotation: Callable[[str], None],
-    on_quiescent: Callable[[], Awaitable[None]] | None = None,
-    pending_subagents: set[asyncio.Task[None]] | None = None,
+    on_parent_status: Callable[[bool], Awaitable[None]] | None = None,
 ) -> None:
     """
     Poll ``GetAllCascadeTrajectories`` for a ``/clear`` rotation, then signal once.
@@ -1061,17 +1060,10 @@ async def _watch_for_rotation(
     :param skip_cascade_ids: Cascade ids a prior rotation attempt failed to bind;
         never re-signalled.
     :param on_rotation: Called once with the detected new cascade id.
-    :param on_quiescent: Optional turn-close BACKSTOP, awaited once the bound
-        cascade has reported idle on :data:`_QUIESCENT_TICKS_TO_CLOSE`
-        consecutive ticks. Unlike ``on_rotation`` this does NOT end the detector:
-        a session can go idle and busy again many times over its life. It exists
-        so a turn the step-based close missed cannot strand the session forever —
-        the cost of a miss becomes one interval, not a permanent hang.
-    :param pending_subagents: Active direct mirrors. A quiet parent waiting for
-        their results cannot contribute an idle observation.
+    :param on_parent_status: Pass each parent idle observation to the turn
+        tracker. The tracker also sees committed steps between samples.
     :returns: None.
     """
-    idle_ticks = 0
     while True:
         await _sleep(interval_s)
         try:
@@ -1102,13 +1094,8 @@ async def _watch_for_rotation(
         summaries = body.get("trajectorySummaries")
         if not isinstance(summaries, dict):
             continue
-        if on_quiescent is not None:
-            if not pending_subagents and _cascade_is_idle(summaries, bound_cascade_id):
-                idle_ticks += 1
-                if idle_ticks == _QUIESCENT_TICKS_TO_CLOSE:
-                    await on_quiescent()
-            else:
-                idle_ticks = 0
+        if on_parent_status is not None:
+            await on_parent_status(_cascade_is_idle(summaries, bound_cascade_id))
         new_cascade_id = _detect_rotated_cascade(summaries, bound_cascade_id)
         if new_cascade_id is None or new_cascade_id in skip_cascade_ids:
             continue
@@ -1253,22 +1240,8 @@ async def supervise_reader(
             if body_holder:
                 body_holder[0].cancel()
 
-    async def _close_turn_if_stranded() -> None:
-        # Turn-close BACKSTOP. The step-based close (``_is_turn_close_step``) is the
-        # fast path; this fires only when agy itself has reported the cascade idle
-        # and Omnigent still believes a turn is open — i.e. the close was missed.
-        # Reconciliation rather than edge detection, so a missed/unknown/reordered
-        # step costs one detector interval instead of stranding the session.
-        if not state.turn_active:
-            return
-        state.turn_active = False
-        _logger.info(
-            "agy reader closing a turn agy reports finished but Omnigent still had "
-            "open (step-based close was missed): session=%s cascade=%s",
-            session_id,
-            cascade_id,
-        )
-        await _post_event(client, session_id, _status_event(_STATUS_IDLE))
+    async def _on_parent_status(idle: bool) -> None:
+        await state.observe_parent_idle(idle, client, session_id)
 
     def _body_should_stop() -> bool:
         # The reader body stops either on the caller's stop OR once a rotation was
@@ -1328,8 +1301,7 @@ async def supervise_reader(
             interval_s=detect_rotation_interval_s,
             skip_cascade_ids=skip_cascade_ids,
             on_rotation=_on_rotation,
-            on_quiescent=_close_turn_if_stranded,
-            pending_subagents=state.pending_subagents,
+            on_parent_status=_on_parent_status,
         ),
         name="antigravity-rotation-detector",
     )
@@ -1395,6 +1367,14 @@ async def supervise_reader(
     if committed_steps_out is not None:
         committed_steps_out.append(len(state.seen))
     return rotation_holder[0] if rotation_holder else None
+
+
+@dataclass
+class _Delegation:
+    """One root turn, including any gap between worker exit and synthesis."""
+
+    pending: set[asyncio.Task[None]] = field(default_factory=set)
+    failed: bool = False
 
 
 @dataclass
@@ -1470,9 +1450,9 @@ class _ReaderState:
         held as a strong ref so it is not GC'd mid-run; cancelled on teardown.
         Doubles as the start-once guard — a re-sent step re-enters the handler
         every frame while the sub-agents work.
-    :param pending_subagents: Root mirrors still working. The registration
-        map retains completed tasks for replay. Nested mirrors use their own
-        transcript boundary and cancel descendants on exit.
+    :param delegation: Direct mirrors scoped to the current root turn.
+    :param is_child: Nested mirrors close on their own transcript boundary.
+    :param idle_ticks: Consecutive quiet samples, suspended during a commit.
     """
 
     seen: set[_StepKey]
@@ -1491,7 +1471,26 @@ class _ReaderState:
     surfaced_elicitations: dict[_StepKey, str] = field(default_factory=dict)
     interaction_rescans: set[asyncio.Task[None]] = field(default_factory=set)
     subagent_mirrors: dict[str, asyncio.Task[None]] = field(default_factory=dict)
-    pending_subagents: set[asyncio.Task[None]] | None = field(default_factory=set)
+    delegation: _Delegation | None = None
+    is_child: bool = False
+    idle_ticks: int | None = 0
+
+    async def observe_parent_idle(
+        self, idle: bool, client: httpx.AsyncClient, session_id: str
+    ) -> None:
+        """Close once after consecutive quiet samples outside any commit."""
+        if self.idle_ticks is None:
+            return
+        if not idle or not self.turn_active or (self.delegation and self.delegation.pending):
+            self.idle_ticks = 0
+            return
+        self.idle_ticks += 1
+        if self.idle_ticks < _QUIESCENT_TICKS_TO_CLOSE:
+            return
+        status = _STATUS_FAILED if self.delegation and self.delegation.failed else _STATUS_IDLE
+        self.turn_active = False
+        self.delegation = None
+        await _post_event(client, session_id, _status_event(status))
 
 
 async def _poll_loop(
@@ -1708,6 +1707,7 @@ async def _process_committed_step(
     key = _step_key(step)
     if key not in state.seen:
         if _is_settled(step):
+            state.idle_ticks = None
             state.seen.add(key)
         # Close any live block for this step BEFORE its committed item. Done
         # here rather than in the stream handler because the poll loop commits
@@ -1728,12 +1728,10 @@ async def _process_committed_step(
             session_id=session_id,
             cascade_id=cascade_id,
             turn_active=state.turn_active,
-            close_on_reply=close_on_reply and not state.pending_subagents,
+            close_on_reply=close_on_reply and state.delegation is None,
         )
-        if not state.turn_active and state.pending_subagents:
-            # A failed turn may leave mirrors draining. Keep their history,
-            # but don't let them hold an unrelated follow-up open.
-            state.pending_subagents.clear()
+        if not state.turn_active:
+            state.delegation = None
         # Telemetry: model-change detection on USER_INPUT (design §10.4).
         await _maybe_emit_model_change(
             step,
@@ -1779,6 +1777,8 @@ async def _process_committed_step(
         cascade_id=cascade_id,
         state=state,
     )
+    if state.idle_ticks is None:
+        state.idle_ticks = 0
 
 
 def _subagent_pairs(step: dict[str, object]) -> list[tuple[dict[str, object], str]]:
@@ -1949,6 +1949,7 @@ async def _mirror_subagent_cascade(
     child_cascade_id: str,
     client: httpx.AsyncClient,
     child_session_id: str,
+    delegation: _Delegation | None = None,
 ) -> None:
     """
     Mirror one sub-agent cascade into its Omnigent child session until it ends.
@@ -1963,11 +1964,14 @@ async def _mirror_subagent_cascade(
     and its scheduled work has finished. A terminal planner error still fails
     the turn. The caller cancels the mirror on teardown.
 
+    A direct mirror also fails after a full quiet window of unreadable polls.
+
     :param port: agy connect-RPC port (shared with the parent).
     :param parent_cascade_id: The cascade assigning work to this child.
     :param child_cascade_id: The sub-agent's agy conversation id.
     :param client: HTTP client for Omnigent event posts.
     :param child_session_id: The Omnigent child conversation to mirror into.
+    :param delegation: Owning root turn, detached on terminal failure.
     :returns: None.
     """
 
@@ -1975,7 +1979,8 @@ async def _mirror_subagent_cascade(
         """Only the parent session has an interaction bridge."""
         return
 
-    child_state = _ReaderState(seen=set(), interacted=set(), port=port, pending_subagents=None)
+    child_state = _ReaderState(seen=set(), interacted=set(), port=port, is_child=True)
+    unreadable_polls = 0
     turn_opened = False
     quiet_polls = 0
     quiescent_window = _SUBAGENT_QUIESCENT_POLLS
@@ -1992,8 +1997,7 @@ async def _mirror_subagent_cascade(
                     child_cascade_id,
                     exc,
                 )
-                await _sleep(_SUBAGENT_POLL_INTERVAL_S)
-                continue
+                steps = []
             mirrored_before = len(child_state.seen)
             last_step = steps[-1] if steps else None
             new_reply = (
@@ -2016,7 +2020,16 @@ async def _mirror_subagent_cascade(
                 if child_state.turn_active:
                     turn_opened = True
             if turn_opened and not child_state.turn_active:
-                return  # terminal planner error already posted
+                return
+            if delegation is not None:
+                unreadable_polls = 0 if turn_opened and steps else unreadable_polls + 1
+                if unreadable_polls >= _SUBAGENT_QUIESCENT_POLLS:
+                    delegation.failed = True
+                    await _post_event(client, child_session_id, _status_event(_STATUS_FAILED))
+                    return
+            if not steps:
+                await _sleep(_SUBAGENT_POLL_INTERVAL_S)
+                continue
             schedule_state = _subagent_schedule_state(steps)
             if len(child_state.seen) != mirrored_before:
                 quiet_polls = 0
@@ -2104,6 +2117,9 @@ async def _maybe_mirror_subagents(
     for spec, child_cascade_id in pairs:
         if child_cascade_id in state.subagent_mirrors:
             continue
+        # A running invocation can announce a child before the step settles.
+        if state.turn_active and not state.is_child:
+            state.idle_ticks = None
         child_session_id = await _register_subagent_child(
             client=client,
             session_id=session_id,
@@ -2113,8 +2129,11 @@ async def _maybe_mirror_subagents(
         )
         if child_session_id is None:
             continue
+        if state.turn_active and not state.is_child and state.delegation is None:
+            state.delegation = _Delegation()
         task = asyncio.create_task(
             _mirror_subagent_cascade(
+                delegation=state.delegation,
                 port=state.port,
                 parent_cascade_id=cascade_id,
                 child_cascade_id=child_cascade_id,
@@ -2123,9 +2142,9 @@ async def _maybe_mirror_subagents(
             )
         )
         state.subagent_mirrors[child_cascade_id] = task
-        if state.pending_subagents is not None:
-            state.pending_subagents.add(task)
-            task.add_done_callback(state.pending_subagents.discard)
+        if state.delegation is not None:
+            state.delegation.pending.add(task)
+            task.add_done_callback(state.delegation.pending.discard)
         _logger.info(
             "agy sub-agent mirroring started: parent=%s child_cascade=%s child_session=%s role=%r",
             session_id,
@@ -2192,6 +2211,8 @@ async def _process_stream_step(
     :returns: None.
     """
     if _is_generating_planner(step):
+        if state.delegation is not None:
+            state.idle_ticks = 0
         # Reasoning precedes the response (§10.2), so emit its delta first.
         await _emit_partial_reasoning_delta(
             step,
