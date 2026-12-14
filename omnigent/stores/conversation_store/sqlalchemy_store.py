@@ -1124,8 +1124,9 @@ def _fetch_search_snippets(
         .group_by(SqlConversationItem.conversation_id)
         .subquery()
     )
-    # Join back to pull exactly one search_text body per conversation. The
-    # workspace_id predicate keeps this on the composite index.
+    # Join back to pull exactly one search_text body per conversation. Scoping
+    # to both workspace_id and conversation_ids keeps this on the composite
+    # index so SQLite does not scan the entire workspace.
     rows = session.execute(
         select(
             SqlConversationItem.conversation_id,
@@ -1134,6 +1135,7 @@ def _fetch_search_snippets(
             earliest,
             and_(
                 SqlConversationItem.workspace_id == workspace_id,
+                SqlConversationItem.conversation_id.in_(conversation_ids),
                 SqlConversationItem.conversation_id == earliest.c.cid,
                 SqlConversationItem.position == earliest.c.pos,
             ),
@@ -1379,6 +1381,14 @@ def _latest_message_items_query(
         )
         .subquery("ranked_positions")
     )
+    # Filter row_num inside a tuple-IN subquery and scope the outer query to
+    # conversation_ids: joining outer conversation_items to the coroutine
+    # caused SQLite (without sqlite_stat1) to scan all workspace items and
+    # re-run the window sort per row.
+    top_positions = select(
+        ranked_positions.c.conversation_id,
+        ranked_positions.c.position,
+    ).where(ranked_positions.c.row_num <= per_conversation_limit)
     return (
         select(
             SqlConversationItem.conversation_id,
@@ -1391,17 +1401,14 @@ def _latest_message_items_query(
             SqlConversationItem.data,
             SqlConversationItem.created_by,
         )
-        .join(
-            ranked_positions,
-            and_(
-                SqlConversationItem.conversation_id == ranked_positions.c.conversation_id,
-                SqlConversationItem.position == ranked_positions.c.position,
-            ),
-        )
         .where(
-            ranked_positions.c.row_num <= per_conversation_limit,
             SqlConversationItem.workspace_id == workspace_id,
+            SqlConversationItem.conversation_id.in_(conversation_ids),
             SqlConversationItem.type == message_type,
+            tuple_(
+                SqlConversationItem.conversation_id,
+                SqlConversationItem.position,
+            ).in_(top_positions),
         )
         .order_by(SqlConversationItem.conversation_id, SqlConversationItem.position.desc())
     )

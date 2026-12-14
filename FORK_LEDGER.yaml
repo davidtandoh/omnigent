@@ -482,3 +482,20 @@ entries:
     retire_when: "Upstream parent reader handles worker reply and scheduled wake without premature idle or double wake"
     verification_tests:
       - "uv run --no-sync pytest tests/harnesses/antigravity_native/ tests/runner/test_native_subagent_inbox_delivery.py"
+
+  - id: sqlite-latest-message-query-plan
+    title: Scope latest-message and snippet join-backs to avoid SQLite full-workspace scans
+    bucket: upstream-candidate
+    fork_prs: []
+    seam_files: []
+    upstream_touchpoints:
+      - path: omnigent/stores/conversation_store/sqlalchemy_store.py
+        max_hunks: 3
+      - path: tests/stores/test_conversation_store.py
+        max_hunks: 2
+    upstream_issue: null
+    upstream_pr: null
+    upstream_status: not-started
+    retire_when: "Upstream adopts the tuple-IN / conversation_id-scoped join-back fix for #16867"
+    verification_tests:
+      - "uv run --no-sync pytest tests/stores/test_conversation_store.py -k latest_message_items"
