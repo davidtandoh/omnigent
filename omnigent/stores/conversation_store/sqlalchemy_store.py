@@ -1134,6 +1134,7 @@ def _fetch_search_snippets(
             earliest,
             and_(
                 SqlConversationItem.workspace_id == workspace_id,
+                SqlConversationItem.conversation_id.in_(conversation_ids),
                 SqlConversationItem.conversation_id == earliest.c.cid,
                 SqlConversationItem.position == earliest.c.pos,
             ),
@@ -1391,15 +1392,18 @@ def _latest_message_items_query(
             SqlConversationItem.data,
             SqlConversationItem.created_by,
         )
-        .join(
-            ranked_positions,
-            and_(
-                SqlConversationItem.conversation_id == ranked_positions.c.conversation_id,
-                SqlConversationItem.position == ranked_positions.c.position,
-            ),
-        )
         .where(
-            ranked_positions.c.row_num <= per_conversation_limit,
+            # Scope outer rows via tuple-IN so SQLite doesn't scan the workspace.
+            SqlConversationItem.conversation_id.in_(conversation_ids),
+            tuple_(
+                SqlConversationItem.conversation_id,
+                SqlConversationItem.position,
+            ).in_(
+                select(
+                    ranked_positions.c.conversation_id,
+                    ranked_positions.c.position,
+                ).where(ranked_positions.c.row_num <= per_conversation_limit)
+            ),
             SqlConversationItem.workspace_id == workspace_id,
             SqlConversationItem.type == message_type,
         )

@@ -1091,6 +1091,48 @@ def test_latest_message_ranking_reads_only_the_covering_index(
     ), plan
 
 
+def test_latest_message_items_query_sqlite_plan_avoids_workspace_scan(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Every ``conversation_items`` search in ``_latest_message_items_query`` must
+    bind ``conversation_id`` rather than scanning the entire workspace or
+    re-running ``ranked_positions`` in an outer loop."""
+    engine = conversation_store._conv_engine
+    if engine.dialect.name != "sqlite":
+        pytest.skip("asserts the SQLite query plan")
+    conv_a = conversation_store.create_conversation(title="alpha")
+    conv_b = conversation_store.create_conversation(title="beta")
+    conversation_store.append(conv_a.id, [_message(f"a {index}") for index in range(3)])
+    conversation_store.append(conv_b.id, [_message(f"b {index}") for index in range(3)])
+    executed: list[tuple[str, Any]] = []
+
+    def _record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+        if "row_number()" in statement:
+            executed.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", _record)
+    try:
+        conversation_store.list_latest_message_items_for_conversations([conv_a.id, conv_b.id], 2)
+    finally:
+        event.remove(engine, "before_cursor_execute", _record)
+    [(statement, parameters)] = executed
+    with engine.connect() as connection:
+        plan = [
+            row[-1]
+            for row in connection.exec_driver_sql(f"EXPLAIN QUERY PLAN {statement}", parameters)
+        ]
+
+    search_steps = [step for step in plan if "conversation_items" in step]
+    assert search_steps, plan
+    assert all("conversation_id=?" in step for step in search_steps), plan
+    assert not any(step.endswith("(workspace_id=?)") for step in plan), plan
+    expected_index = (
+        "ix_conversation_items_conv_type_position "
+        "(workspace_id=? AND conversation_id=? AND type=? AND position=?)"
+    )
+    assert any(expected_index in step for step in plan), plan
+
+
 def test_update_title(conversation_store: SqlAlchemyConversationStore) -> None:
     conv = conversation_store.create_conversation()
     updated = conversation_store.update_conversation(conv.id, title="Chat 1")
