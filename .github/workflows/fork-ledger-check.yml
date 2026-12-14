@@ -1,0 +1,45 @@
+name: Fork ledger check
+
+# Validates FORK_LEDGER.yaml schema, seam-file existence, and PR seam-budget
+# accounting using stdlib-only Python (zero venv or external deps).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-ledger-check-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fork-ledger-check:
+    name: Fork ledger check
+    if: >-
+      ${{ !contains(github.event.head_commit.message, '[skip ci]')
+      && !contains(github.event.pull_request.title, '[skip ci]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate FORK_LEDGER.yaml
+        if: github.event_name != 'pull_request'
+        run: python3 scripts/check_fork_ledger.py --json
+
+      - name: Validate FORK_LEDGER.yaml and PR seam budget
+        if: github.event_name == 'pull_request'
+        run: >-
+          python3 scripts/check_fork_ledger.py
+          --base "${{ github.event.pull_request.base.sha }}"
+          --head "${{ github.event.pull_request.head.sha }}"
+          --json
