@@ -1,0 +1,532 @@
+# FORK_LEDGER.yaml for davidtandoh/omnigent
+# Seeded 2026-12-14 from Workers 1-3 sustainability audit (strict YAML 1.2 subset).
+# Schema aligns with agent-kit fork-sync fork_ledger.py (Path 3C PR 1 -> PR 2).
+
+schema_version: 1
+fork: davidtandoh/omnigent
+upstream: omnigent-ai/omnigent
+default_seam_budget:
+  max_upstream_files: 3
+  max_hunks_per_file: 4
+  max_total_upstream_hunks: 8
+
+entries:
+  - id: release-scaffolding
+    title: Historical release integrations, matched pins, and test quarantine
+    bucket: retire-dead
+    fork_prs: [1, 3, 12, 32, 34, 41, 44]
+    seam_files: []
+    upstream_touchpoints:
+      - path: .github/workflows/ci.yml
+        max_hunks: 2
+      - path: uv.lock
+        max_hunks: 2
+      - path: tests/e2e_ui/mobile/test_android_shell.py
+        max_hunks: 1
+    upstream_issue: null
+    upstream_pr: null
+    upstream_status: not-started
+    retire_when: "On sync, drop matched dependency edits, old action pins, fork-only xfail, and stray mtime-test artifacts while keeping git ancestry and alembic migration chain"
+    verification_tests:
+      - "uv run --no-sync pytest tests/db/test_migration_scheduled_tasks.py"
+
+  - id: fork-ci-policy
+    title: Fork preview, organization, and scheduled workflow gates
+    bucket: keep-thin
+    fork_prs: [2, 37, 45]
+    seam_files: []
+    upstream_touchpoints:
+      - path: .github/workflows/maintainer-approval.yml
+        max_hunks: 1
+      - path: .github/workflows/ui-preview.yml
+        max_hunks: 1
+      - path: .github/workflows/e2e-ui.yml
+        max_hunks: 1
+      - path: tests/inner/test_pi_executor.py
+        max_hunks: 1
+    upstream_issue: null
+    upstream_pr: null
+    upstream_status: not-started
+    waiver:
+      approved_by: captain
+      reason: "Pre-ledger fork CI spending and organization gates across 4 files (1 hunk each)"
+      expires_at: "2027-02-01T00:00:00Z"
+    retire_when: "Repository settings or upstream workflow inputs can express fork schedule, preview, and org gating"
+    verification_tests:
+      - "uv run --no-sync pytest tests/inner/test_pi_executor.py"
+
+  - id: dependency-residuals
+    title: Remaining JavaScript and iOS transitive dependency updates
+    bucket: upstream-candidate
+    fork_prs: [19, 33]
+    seam_files: []
+    upstream_touchpoints:
+      - path: pnpm-workspace.yaml
+        max_hunks: 2
+      - path: pnpm-lock.yaml
+        max_hunks: 4
+      - path: web/ios/Gemfile.lock
+        max_hunks: 2
+    upstream_issue: null
+    upstream_pr: null
+    upstream_status: not-started
+    waiver:
+      approved_by: captain
+      reason: "Lockfile residuals awaiting advisory verification after 2026-12-13 upstream sync"
+      expires_at: "2027-01-31T00:00:00Z"
+    retire_when: "Upstream updates remaining affected JS and Ruby packages or clears advisories"
+    verification_tests:
+      - "uv run --no-sync pytest tests/scripts/test_dependency_ci.py"
+
+  - id: period-budget-windows
+    title: Isolate user cost approvals and spend by UTC calendar window
+    bucket: upstream-candidate
+    fork_prs: [11, 12]
+    seam_files:
+      - omnigent/db/migrations/versions/f023a5b6c7d8_merge_upstream_v023_and_fork_history.py
+    upstream_touchpoints:
+      - path: omnigent/policies/builtins/cost.py
+        max_hunks: 3
+      - path: omnigent/runtime/policies/builder.py
+        max_hunks: 2
+      - path: omnigent/runtime/policies/engine.py
+        max_hunks: 3
+      - path: omnigent/db/db_models.py
+        max_hunks: 2
+    upstream_issue: null
+    upstream_pr: null
+    upstream_status: not-started
+    waiver:
+      approved_by: captain
+      reason: "Pre-ledger feature overlapping 4 policy/db files; target for high-likelihood upstream-cut"
+      expires_at: "2027-02-01T00:00:00Z"
+    retire_when: "Upstream isolates week/month cost approvals by calendar window and preserves migration upgrades"
+    verification_tests:
+      - "uv run --no-sync pytest tests/db/test_migration_user_period_approvals.py"
+
+  - id: native-launch-inputs
+    title: Explicit native launch configuration and fixed-port / Origin transport fixes
+    bucket: upstream-candidate
+    fork_prs: [4, 5, 7, 8, 20]
+    seam_files: []
+    upstream_touchpoints:
+      - path: omnigent/cli.py
+        max_hunks: 2
+      - path: omnigent/host/connect.py
+        max_hunks: 4
+      - path: omnigent/host/local_server.py
+        max_hunks: 4
+      - path: omnigent/inner/os_env.py
+        max_hunks: 2
+      - path: omnigent/server/ws_origin.py
+        max_hunks: 1
+    upstream_issue: null
+    upstream_pr: null
+    upstream_status: not-started
+    waiver:
+      approved_by: captain
+      reason: "Pre-ledger Cluster 4 launch/transport changes; split into small upstream-cut PRs after sync"
+      expires_at: "2027-02-01T00:00:00Z"
+    retire_when: "Upstream carries explicit launch env, fixed local port option, case-insensitive Origin, and Codex arg parity"
+    verification_tests:
+      - "uv run --no-sync pytest tests/host/test_local_server.py tests/host/test_launch_contract.py"
+
+  - id: native-turn-recovery
+    title: Native Codex final results, bounded startup/tunnel waits, and launch errors
+    bucket: upstream-candidate
+    fork_prs: [6, 13, 17, 29, 49, 50, 51]
+    seam_files: []
+    upstream_touchpoints:
+      - path: omnigent/runner/transports/ws_tunnel/transport.py
+        max_hunks: 2
+      - path: omnigent/harnesses/codex_native/main.py
+        max_hunks: 3
+      - path: omnigent/harnesses/codex_native/forwarder.py
+        max_hunks: 3
+      - path: omnigent/inner/codex_native_executor.py
+        max_hunks: 3
+      - path: omnigent/runner/native/orchestration.py
+        max_hunks: 4
+    upstream_issue: null
+    upstream_pr: null
+    upstream_status: not-started
+    waiver:
+      approved_by: captain
+      reason: "Pre-ledger recovery bundle; extract ws_tunnel timeout (#51) first as clean upstream-cut"
+      expires_at: "2027-02-01T00:00:00Z"
+    retire_when: "Upstream covers tunnel response-head timeout, Codex final output, readiness retries, and launch error propagation"
+    verification_tests:
+      - "uv run --no-sync pytest tests/inner/test_codex_native_executor.py tests/test_tunnel_limits.py"
+
+  - id: session-owner-control
+    title: Exact-owner session stop and refusal-aware host maintenance
+    bucket: upstream-candidate
+    fork_prs: [14, 42, 52]
+    seam_files:
+      - omnigent/host/runner_owner.py
+      - omnigent/host/launch_contract.py
+      - omnigent/runner/custody.py
+    upstream_touchpoints:
+      - path: omnigent/host/connect.py
+        max_hunks: 4
+      - path: omnigent/host/frames.py
+        max_hunks: 3
+      - path: omnigent/runner/app.py
+        max_hunks: 3
+      - path: omnigent/terminals/registry.py
+        max_hunks: 3
+      - path: omnigent/server/routes/sessions/routes_core.py
+        max_hunks: 3
+    upstream_issue: null
+    upstream_pr: null
+    upstream_status: not-started
+    waiver:
+      approved_by: captain
+      reason: "Pre-ledger owner-stop protocol spanning host/runner/server frames; keep pure checks in seam_files"
+      expires_at: "2027-02-01T00:00:00Z"
+    retire_when: "Upstream proves process ownership before stop, returns refusal receipts, and preserves live daemon"
+    verification_tests:
+      - "uv run --no-sync pytest tests/host/test_runner_owner.py tests/runner/test_session_custody.py tests/terminals/test_registry_custody.py"
+
+  - id: named-claude-accounts
+    title: Host-scoped named Claude logins and session account selection
+    bucket: upstream-candidate
+    fork_prs: [18, 21, 22, 24, 57]
+    seam_files:
+      - omnigent/onboarding/claude_accounts.py
+    upstream_touchpoints:
+      - path: omnigent/host/connect.py
+        max_hunks: 4
+      - path: omnigent/host/harness_startup.py
+        max_hunks: 4
+      - path: omnigent/server/routes/_sessions/orchestration.py
+        max_hunks: 4
+      - path: omnigent/server/routes/sessions/routes_core.py
+        max_hunks: 3
+      - path: omnigent/tools/builtins/spawn.py
+        max_hunks: 2
+      - path: web/src/shell/NewChatDialog.tsx
+        max_hunks: 4
+    upstream_issue: null
+    upstream_pr: null
+    upstream_status: not-started
+    waiver:
+      approved_by: captain
+      reason: "Pre-ledger named-account contract; scrub private examples before upstream-cut"
+      expires_at: "2027-02-01T00:00:00Z"
+    retire_when: "Upstream persists and enforces host-validated named Claude config dir across create, resume, and spawn"
+    verification_tests:
+      - "uv run --no-sync pytest tests/server/integration/test_session_host_launch.py"
+
+  - id: native-quota
+    title: Read Claude and Codex subscription quota windows on owning host
+    bucket: upstream-candidate
+    fork_prs: [23, 25, 26, 27, 28, 30]
+    seam_files:
+      - omnigent/host/usage_limits.py
+    upstream_touchpoints:
+      - path: omnigent/host/connect.py
+        max_hunks: 3
+      - path: omnigent/host/frames.py
+        max_hunks: 2
+      - path: omnigent/server/host_registry.py
+        max_hunks: 2
+      - path: omnigent/server/routes/host_tunnel.py
+        max_hunks: 2
+      - path: omnigent/server/routes/usage.py
+        max_hunks: 2
+      - path: web/src/pages/settings/SettingsHarnessesSection.tsx
+        max_hunks: 3
+    upstream_issue: null
+    upstream_pr: null
+    upstream_status: not-started
+    waiver:
+      approved_by: captain
+      reason: "Pre-ledger host usage-limits reader; extract single-provider protocol first"
+      expires_at: "2027-02-01T00:00:00Z"
+    retire_when: "Upstream exposes bounded host/account-scoped CLI subscription quota windows"
+    verification_tests:
+      - "uv run --no-sync pytest tests/host/test_connect.py tests/host/test_frames.py"
+
+  - id: host-registration
+    title: Register host before advisory capability discovery
+    bucket: drop-on-sync
+    fork_prs: [31]
+    seam_files: []
+    upstream_touchpoints:
+      - path: omnigent/host/connect.py
+        max_hunks: 2
+    upstream_issue: null
+    upstream_pr: "omnigent-ai/omnigent#15820"
+    upstream_status: merged
+    retire_when: "Drop fork registration wait in favor of upstream cdfeeb65c (#15820) on 2026-12-13 sync"
+    verification_tests:
+      - "uv run --no-sync pytest tests/host/test_connect.py"
+
+  - id: model-options-backoff
+    title: Cool down failed session model-list reads
+    bucket: drop-on-sync
+    fork_prs: [47]
+    seam_files: []
+    upstream_touchpoints:
+      - path: omnigent/server/routes/_sessions/helpers.py
+        max_hunks: 2
+    upstream_issue: null
+    upstream_pr: "omnigent-ai/omnigent#17266"
+    upstream_status: merged
+    retire_when: "Drop fork cooldown ladder in favor of upstream 181383a5f (#17266) on 2026-12-13 sync"
+    verification_tests:
+      - "uv run --no-sync pytest tests/server/routes/test_sessions_snapshot.py"
+
+  - id: snapshot-isolation
+    title: Keep session snapshots responsive during runner recovery
+    bucket: upstream-candidate
+    fork_prs: [48]
+    seam_files:
+      - omnigent/util/dedicated_executor.py
+    upstream_touchpoints:
+      - path: omnigent/server/routes/_sessions/helpers.py
+        max_hunks: 3
+      - path: omnigent/server/routes/_sessions/orchestration.py
+        max_hunks: 3
+      - path: omnigent/server/routes/sessions/routes_core.py
+        max_hunks: 3
+      - path: omnigent/server/startup_inputs.py
+        max_hunks: 3
+    upstream_issue: null
+    upstream_pr: null
+    upstream_status: not-started
+    waiver:
+      approved_by: captain
+      reason: "Pre-ledger snapshot read isolation; benchmark against upstream #14948 after sync"
+      expires_at: "2027-01-31T00:00:00Z"
+    retire_when: "Upstream #14948 proves snapshot responsiveness under runner recovery contention"
+    verification_tests:
+      - "uv run --no-sync pytest tests/server/routes/test_sessions_snapshot.py tests/util/test_dedicated_executor.py"
+
+  - id: codex-skill-refresh
+    title: Background Codex plugin inventory and prune stale managed skill links
+    bucket: upstream-candidate
+    fork_prs: [35, 46]
+    seam_files: []
+    upstream_touchpoints:
+      - path: omnigent/spec/codex_plugin_skills.py
+        max_hunks: 2
+      - path: omnigent/spec/skill_sources.py
+        max_hunks: 2
+      - path: omnigent/inner/codex_executor.py
+        max_hunks: 2
+    upstream_issue: null
+    upstream_pr: null
+    upstream_status: not-started
+    retire_when: "Upstream prunes stale managed skill symlinks on reused homes and bounds plugin inventory latency"
+    verification_tests:
+      - "uv run --no-sync pytest tests/inner/"
+
+  - id: mobile-input
+    title: Mobile input floor and lossless dictation finalization
+    bucket: upstream-candidate
+    fork_prs: [15, 16, 36, 38, 39, 40]
+    seam_files: []
+    upstream_touchpoints:
+      - path: omnigent/server/dictation.py
+        max_hunks: 2
+      - path: omnigent/server/routes/dictation.py
+        max_hunks: 2
+      - path: web/src/components/ComposerMicButton.tsx
+        max_hunks: 4
+      - path: web/src/hooks/useDictationInsert.ts
+        max_hunks: 2
+      - path: web/src/index.css
+        max_hunks: 1
+    upstream_issue: null
+    upstream_pr: null
+    upstream_status: not-started
+    waiver:
+      approved_by: captain
+      reason: "Pre-ledger dictation cluster; extract #40 remote finish() tail fix first (zero web conflicts)"
+      expires_at: "2027-02-01T00:00:00Z"
+    retire_when: "Upstream remote finish() drains pending finals and composer flush-on-send preserves complete takes"
+    verification_tests:
+      - "uv run --no-sync pytest tests/server/routes/test_dictation.py tests/server/test_dictation_remote.py"
+
+  - id: delegated-startup
+    title: Deliver delegated startup input once in selected child workspace with idle timeout
+    bucket: upstream-candidate
+    fork_prs: [43, 53, 56]
+    seam_files:
+      - omnigent/harnesses/antigravity_native/launch.py
+    upstream_touchpoints:
+      - path: omnigent/harnesses/antigravity_native/main.py
+        max_hunks: 2
+      - path: omnigent/tools/builtins/spawn.py
+        max_hunks: 2
+      - path: omnigent/server/schemas.py
+        max_hunks: 2
+      - path: omnigent/server/startup_inputs.py
+        max_hunks: 3
+      - path: omnigent/server/routes/_sessions/orchestration.py
+        max_hunks: 3
+    upstream_issue: null
+    upstream_pr: null
+    upstream_status: not-started
+    waiver:
+      approved_by: captain
+      reason: "Pre-ledger 5-file startup/workspace cluster; scrub private arg names before upstream-cut"
+      expires_at: "2027-02-01T00:00:00Z"
+    retire_when: "Upstream supports one-time CLI brief, child workspace validation, and per-session idle_timeout_s"
+    verification_tests:
+      - "uv run --no-sync pytest tests/harnesses/antigravity_native/ tests/server/integration/test_managed_startup_inputs.py"
+
+  - id: firstmate-policy-bundle
+    title: Firstmate desk policy bundle and three-head Debby example
+    bucket: keep-thin
+    fork_prs: [54, 55, 70, 74]
+    seam_files:
+      - omnigent/policies/builtins/firstmate.py
+      - examples/firstmate/config.yaml
+      - tests/test_firstmate_bundle.py
+    upstream_touchpoints:
+      - path: omnigent/native/native_policy_hook.py
+        max_hunks: 2
+      - path: omnigent/policies/builtins/orchestration.py
+        max_hunks: 3
+      - path: examples/debby/config.yaml
+        max_hunks: 2
+      - path: omnigent/server/routes/_sessions/helpers.py
+        max_hunks: 3
+    upstream_issue: null
+    upstream_pr: null
+    upstream_status: not-started
+    waiver:
+      approved_by: captain
+      reason: "Legacy pre-ledger integration; route pure estate guards through POLICY_REGISTRY and policy_modules"
+      expires_at: "2027-01-31T00:00:00Z"
+    retire_when: "Never (estate policy); keep isolated behind POLICY_REGISTRY and external policy package"
+    verification_tests:
+      - "uv run --no-sync pytest tests/test_firstmate_bundle.py tests/test_native_policy_hook.py tests/server/integration/test_sessions_policy_evaluate.py"
+
+  - id: worker-permission-rules
+    title: Scoped Claude worker permission rules and canonical worktree root pinning
+    bucket: upstream-candidate
+    fork_prs: [73, 76]
+    seam_files:
+      - tests/harnesses/claude_native/test_permission_rules.py
+    upstream_touchpoints:
+      - path: omnigent/harnesses/claude_native/bridge.py
+        max_hunks: 3
+      - path: omnigent/runner/native/orchestration.py
+        max_hunks: 3
+      - path: omnigent/runtime/caps.py
+        max_hunks: 2
+      - path: omnigent/spec/parser.py
+        max_hunks: 2
+    upstream_issue: null
+    upstream_pr: null
+    upstream_status: not-started
+    waiver:
+      approved_by: captain
+      reason: "High-likelihood upstream-candidate touching 4 files until extracted after 2026-12-13 sync"
+      expires_at: "2027-01-31T00:00:00Z"
+    retire_when: "Upstream validates per-spec allowed_tools rules and pins canonical worktree roots"
+    verification_tests:
+      - "uv run --no-sync pytest tests/harnesses/claude_native/test_permission_rules.py tests/test_native_policy_hook.py"
+
+  - id: voice-io
+    title: Provider-neutral opt-in cloud dictation and read-aloud
+    bucket: upstream-candidate
+    fork_prs: [58, 59, 63, 64]
+    seam_files:
+      - omnigent/server/voice_stt.py
+      - omnigent/server/voice_tts.py
+      - omnigent/server/routes/voice.py
+      - web/src/pages/settings/voice/VoiceDictationSection.tsx
+    upstream_touchpoints:
+      - path: omnigent/server/app.py
+        max_hunks: 3
+      - path: omnigent/db/preference_rows.py
+        max_hunks: 2
+      - path: omnigent/server/schemas.py
+        max_hunks: 2
+      - path: web/src/components/ComposerMicButton.tsx
+        max_hunks: 3
+      - path: web/src/pages/SettingsPage.tsx
+        max_hunks: 2
+    upstream_issue: null
+    upstream_pr: null
+    upstream_status: not-started
+    waiver:
+      approved_by: captain
+      reason: "Multi-PR provider-neutral voice feature predating ledger; isolate behind omnigent/fork_ext/ registration"
+      expires_at: "2027-02-01T00:00:00Z"
+    retire_when: "Upstream adopts opt-in streaming STT/TTS adapter and user-scoped consent contracts"
+    verification_tests:
+      - "uv run --no-sync pytest tests/server/routes/test_voice.py tests/server/routes/test_voice_credentials.py tests/server/test_voice_stt.py"
+
+  - id: voice-live
+    title: Session-scoped cascaded and live voice conversations
+    bucket: upstream-candidate
+    fork_prs: [60, 61, 62, 65, 66, 67, 68, 69, 72]
+    seam_files:
+      - omnigent/server/voice_live.py
+      - omnigent/server/voice_live_delegate.py
+      - web/src/components/VoiceConversationPanel.tsx
+    upstream_touchpoints:
+      - path: omnigent/server/app.py
+        max_hunks: 3
+      - path: omnigent/server/schemas.py
+        max_hunks: 2
+      - path: web/src/pages/ChatPage.tsx
+        max_hunks: 4
+      - path: web/src/store/chatStore.ts
+        max_hunks: 2
+      - path: web/src/lib/identity.ts
+        max_hunks: 2
+    upstream_issue: null
+    upstream_pr: null
+    upstream_status: not-started
+    waiver:
+      approved_by: captain
+      reason: "9-PR live voice feature predating ledger; move behind web/src/fork_ext/ and omnigent/fork_ext/"
+      expires_at: "2027-02-01T00:00:00Z"
+    retire_when: "Upstream or supported browser extension surface provides equivalent session-scoped voice lifecycle"
+    verification_tests:
+      - "uv run --no-sync pytest tests/server/test_voice_live.py && pnpm --dir web run test src/components/VoiceConversationPanel.test.tsx src/lib/voiceLive.test.ts"
+
+  - id: queue-reconnect
+    title: Reconcile consumed native follow-ups and protect new queued sends after reconnect
+    bucket: upstream-candidate
+    fork_prs: [75]
+    seam_files: []
+    upstream_touchpoints:
+      - path: web/src/store/chatStore.ts
+        max_hunks: 4
+      - path: web/src/store/conversationState.ts
+        max_hunks: 2
+      - path: web/src/store/chatStore.test.ts
+        max_hunks: 3
+    upstream_issue: https://github.com/omnigent-ai/omnigent/issues/17473
+    upstream_pr: null
+    upstream_status: not-started
+    retire_when: "Upstream chatStore passes consumed-window + late-receipt + command-receipt regression tests"
+    verification_tests:
+      - "pnpm --dir web run test src/store/chatStore.test.ts"
+
+  - id: antigravity-parent-worker-reply
+    title: Keep delegated Antigravity parent turns open while awaiting worker replies
+    bucket: upstream-candidate
+    fork_prs: [77]
+    seam_files: []
+    upstream_touchpoints:
+      - path: omnigent/harnesses/antigravity_native/reader.py
+        max_hunks: 3
+      - path: omnigent/runner/subagent_work.py
+        max_hunks: 2
+      - path: omnigent/runner/app.py
+        max_hunks: 2
+    upstream_issue: null
+    upstream_pr: null
+    upstream_status: not-started
+    retire_when: "Upstream parent reader handles worker reply and scheduled wake without premature idle or double wake"
+    verification_tests:
+      - "uv run --no-sync pytest tests/harnesses/antigravity_native/ tests/runner/test_native_subagent_inbox_delivery.py"
