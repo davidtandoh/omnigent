@@ -545,8 +545,9 @@ async def test_cancellation_waits_for_host_binding_before_rollback(
     )
     try:
         # Synchronize on binding, not executor scheduling speed. Pytest bounds hangs.
-        await bind_started.wait()
+        assert await asyncio.wait_for(bind_started.wait(), timeout=budget(2.0))
         launch_task.cancel()
+        release_bind.set()
         with pytest.raises(asyncio.CancelledError):
             _ = await launch_task
         assert cap.remove == [], "rollback must wait for the binding write"

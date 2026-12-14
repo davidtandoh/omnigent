@@ -118,7 +118,6 @@ def _real_env_supports_long_split_string() -> bool:
     return probe.returncode == 0
 
 
-# The rows print with printenv because a wrapper that runs another env is not modeled.
 @pytest.mark.parametrize(
     "args",
     [
@@ -149,6 +148,9 @@ def _real_env_supports_long_split_string() -> bool:
         ["-S", "A=/tmp/a\u00a0b /usr/bin/printenv"],
         ["-S", "A=x\u00a0#y /usr/bin/printenv"],
         ["-S", "A=x\x1cB=y /usr/bin/printenv"],
+        ["A=1", "env", "-u", "A", "B=2", "/usr/bin/printenv"],
+        ["A=1", "/usr/bin/env", "-i", "B=2", "/usr/bin/printenv"],
+        ["A=outer", "env", "-S", "A=${A}/inner /usr/bin/printenv"],
     ],
 )
 def test_env_wrapper_environment_matches_real_env(args):
@@ -160,7 +162,8 @@ def test_env_wrapper_environment_matches_real_env(args):
     base = {"PATH": "/usr/bin:/bin", "KEEP": "kept", "A": "old"}
     wrapper = startup.env_wrapper_environment("/usr/bin/env", args, base)
     assert wrapper is not None
-    assert startup.env_wrapper_command("/usr/bin/env", args, base) == "/usr/bin/printenv"
+    command_result = startup.env_wrapper_command("/usr/bin/env", args, base)
+    assert command_result is not None and command_result[0] == "/usr/bin/printenv"
     expected = dict(base) if wrapper.inherit else {}
     for name in wrapper.unset:
         expected.pop(name, None)
@@ -186,6 +189,18 @@ def test_standalone_dash_ends_env_option_parsing():
     assert startup.env_wrapper_chdir("/usr/bin/env", ["-", "-C", "/", "claude"]) is None
 
 
+def test_unsupported_nested_env_wrapper_is_not_modeled():
+    """An unsupported inner wrapper is opaque while outer changes stay diagnostic."""
+    args = ["-C", "/", "A=1", "env", "-v", "CLAUDE_CONFIG_DIR=/srv/claude", "claude"]
+    assert startup.env_wrapper_environment("/usr/bin/env", args) is None
+    assert startup.env_wrapper_chdir("/usr/bin/env", args) is None
+    assert startup.env_wrapper_command("/usr/bin/env", args) is None
+    known = startup.env_wrapper_known_prefix("/usr/bin/env", args)
+    assert known is not None
+    known_env, known_chdir, known_command = known
+    assert known_env.variables == {"A": "1"}
+    assert known_chdir == "/"
+    assert known_command is None
 def test_env_split_string_keeps_a_word_only_for_set_variables():
     """
     A word made only of unset ``${NAME}`` references is dropped, as in ``env``.
@@ -227,31 +242,37 @@ def test_env_wrapper_chdir_composes_layers(args, expected):
 
 
 @pytest.mark.parametrize(
-    "args",
+    ("args", "expected_cwd"),
     [
-        ["-C", "sub", "/bin/pwd"],
-        ["-Csub", "/bin/pwd"],
-        ["--chdir=link", "/bin/pwd"],
-        ["-iC", "sub", "/bin/pwd"],
-        ["-S", "-C sub /bin/pwd"],
+        (["-C", "sub", "/bin/pwd"], "sub"),
+        (["-Csub", "/bin/pwd"], "sub"),
+        (["--chdir=link", "/bin/pwd"], "sub"),
+        (["-iC", "sub", "/bin/pwd"], "sub"),
+        (["-S", "-C sub /bin/pwd"], "sub"),
         # env applies only the last -C, relative to the starting directory.
-        ["-C", "link", "-C", "sub", "/bin/pwd"],
-        ["-C", "sub", "/usr/bin/env", "-C", "nested", "/bin/pwd"],
-        ["-C", "sub", "/usr/bin/env", "-C", "link", "-C", "nested", "/bin/pwd"],
+        (["-C", "link", "-C", "sub", "/bin/pwd"], "sub"),
+        (["-C", "sub", "/usr/bin/env", "-C", "nested", "/bin/pwd"], "sub/nested"),
+        (["-C", "sub", "/usr/bin/env", "-C", "link", "-C", "nested", "/bin/pwd"], "sub/nested"),
+        (["-C", "sub", "env", "-C", "nested", "/bin/pwd"], "sub/nested"),
+        (["-C", "nested-link", "env", "-C", "..", "/bin/pwd"], "sub"),
+        (["-C", "sub", "env", "-C", "/", "/bin/pwd"], "/"),
     ],
 )
-def test_env_wrapper_chdir_matches_real_env(tmp_path, args):
+def test_env_wrapper_chdir_matches_real_env(tmp_path, args, expected_cwd):
     """The modeled ``--chdir`` directory is where the real ``env`` runs the command."""
     if not _real_env_supports_chdir():
         pytest.skip("/usr/bin/env lacks -C/--chdir")
-    (tmp_path / "sub" / "nested").mkdir(parents=True)
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "nested").mkdir()
     (tmp_path / "link").symlink_to(tmp_path / "sub")
+    (tmp_path / "nested-link").symlink_to(tmp_path / "sub" / "nested")
     chdir = startup.env_wrapper_chdir("/usr/bin/env", args)
     assert chdir is not None
     process = subprocess.run(
         ["/usr/bin/env", *args], cwd=tmp_path, env={}, capture_output=True, text=True, check=True
     )
     assert process.stdout.strip() == str((tmp_path / chdir).resolve())
+    assert (tmp_path / chdir).resolve() == (tmp_path / expected_cwd).resolve()
 
 
 @pytest.mark.parametrize(

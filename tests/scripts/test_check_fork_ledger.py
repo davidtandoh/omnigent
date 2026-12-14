@@ -99,12 +99,12 @@ def test_repo_fork_ledger_is_valid() -> None:
     assert ledger["schema_version"] == 1
     assert ledger["fork"] == "davidtandoh/omnigent"
     assert ledger["upstream"] == "omnigent-ai/omnigent"
-    assert len(ledger["entries"]) == 21
+    assert len(ledger["entries"]) == 18
 
     result = check_ledger(REPO_ROOT)
     assert result["ok"] is True
     assert result["violations"] == []
-    assert result["entries"] == 21
+    assert result["entries"] == 18
 
 
 def test_cli_valid_repo_ledger_json(capsys: pytest.CaptureFixture[str]) -> None:
@@ -112,7 +112,7 @@ def test_cli_valid_repo_ledger_json(capsys: pytest.CaptureFixture[str]) -> None:
     assert exit_code == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
-    assert payload["entries"] == 21
+    assert payload["entries"] == 18
 
 
 @pytest.mark.parametrize(

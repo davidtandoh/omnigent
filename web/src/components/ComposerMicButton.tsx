@@ -1,9 +1,10 @@
 "use client";
 
 import { KeyboardShortcutTooltip } from "@/components/KeyboardShortcut";
+import type { ComposerTextTarget } from "@/components/composer/engine/composerInput";
 import { Button } from "@/components/ui/button";
 import { showToast } from "@/components/ui/toast";
-import { useIsCoarsePointer } from "@/hooks/useIsCoarsePointer";
+import { useTouchClient } from "@/hooks/useTouchClient";
 import { useVoiceDictationHotkey, VOICE_DICTATION_KEYS } from "@/hooks/useVoiceDictationHotkey";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { DictationBusyError, DictationProviderError, DictationSession } from "@/lib/dictation";
@@ -29,6 +30,7 @@ import {
   forwardRef,
   type MutableRefObject,
   type RefObject,
+  memo,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -136,7 +138,7 @@ export interface ComposerMicButtonProps {
   /** The composer's text box. macOS Dictation types into the focused field, so
    *  the desktop app's macOS fallback focuses this first; without it there is no
    *  fallback. */
-  inputRef?: RefObject<HTMLTextAreaElement | null>;
+  inputRef?: RefObject<ComposerTextTarget | null>;
   /** True while another voice surface (e.g. VoiceConversationPanel) owns the microphone. */
   externalMicActive?: boolean;
   /** Populated with a synchronous cancel handler so sibling voice surfaces can
@@ -226,8 +228,8 @@ function ComposerMicButtonImpl(
   // When the server can dictate, touch devices and the iOS app skip Web Speech:
   // Safari's engine there gives no partials or punctuation. (Electron never
   // uses Web Speech; see toggle.)
-  const coarsePointer = useIsCoarsePointer();
-  const prefersServer = isIOSShell() || coarsePointer;
+  const touchClient = useTouchClient();
+  const prefersServer = isIOSShell() || touchClient;
   const [isListening, setIsListening] = useState(false);
   // Server-path only: the take has started but audio isn't flowing yet (the
   // first take cold-loads the model, up to ~40s). Shows a spinner so the click
@@ -1029,7 +1031,7 @@ function ComposerMicButtonImpl(
   );
 }
 
-const ScopedComposerMicButton = forwardRef(ComposerMicButtonImpl);
+const ScopedComposerMicButton = memo(forwardRef(ComposerMicButtonImpl));
 export const ComposerMicButton = forwardRef<ComposerMicButtonHandle, ComposerMicButtonProps>(
   (props, ref) => <ScopedComposerMicButton key={useVoiceScope()} {...props} ref={ref} />,
 );

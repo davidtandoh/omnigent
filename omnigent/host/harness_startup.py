@@ -8,7 +8,7 @@ import re
 import shutil
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -34,6 +34,13 @@ class HarnessEnvironment(BaseModel):
     inherit: bool
     variables: dict[str, str]
     unset: list[str]
+
+
+class EnvWrapperLaunch(NamedTuple):
+    environment: HarnessEnvironment
+    chdir: str | None
+    command: str
+    args: list[str]
 
 
 class HarnessStartup(BaseModel):
@@ -117,11 +124,13 @@ def env_wrapper_environment(
         ``${NAME}`` in ``-S`` strings; ``None`` treats such strings as unparsed.
     :returns: The wrapper's ``-i``/``-``/``-u``/``-S``/assignment changes, or
         ``None`` when *command* is not a parseable ``env`` wrapper (e.g. it
-        uses ``-v``). Nested wrappers preserve known outer changes. The
-        ``-C``/``--chdir`` result is reported by :func:`env_wrapper_chdir`.
+    :returns: The wrapper's ``-i``/``-``/``-u``/``-S``/assignment changes, or
+        ``None`` when *command* is not a parseable ``env`` wrapper (e.g. it
+        uses ``-v``). Supported nested wrappers are combined. A ``-C``/``--chdir`` directory
+        is reported by :func:`env_wrapper_chdir`.
     """
-    parsed = _parse_env_wrapper(command, args, environ)
-    return parsed[0] if parsed is not None else None
+    parsed = env_wrapper_launch(command, args, environ)
+    return parsed.environment if parsed is not None else None
 
 
 def env_wrapper_chdir(
@@ -135,58 +144,92 @@ def env_wrapper_chdir(
         ``["--chdir=/srv/repo", "claude"]``.
     :param environ: Environment the wrapper starts from; see
         :func:`env_wrapper_environment`.
-    :returns: The directory composed from the final ``-C``/``--chdir`` in
-        each parsed layer, e.g. ``"/srv/repo"``. An absolute inner value
-        replaces the outer directory. Known outer changes survive an opaque
-        inner layer. Returns ``None`` when no parsed layer changes directory.
+    :returns: The combined directory of supported layers, e.g. ``"/srv/repo"``, or
+        ``None`` when there is none or the wrapper is not parseable.
     """
-    parsed = _parse_env_wrapper(command, args, environ)
-    return parsed[1] if parsed is not None else None
+    parsed = env_wrapper_launch(command, args, environ)
+    return parsed.chdir if parsed is not None else None
 
 
-def env_wrapper_command(
+def _parse_env_wrapper_layers(
     command: str, args: list[str], environ: Mapping[str, str] | None = None
-) -> str | None:
-    """Return the executable inside a modeled ``env`` wrapper, or ``None``."""
-    parsed = _parse_env_wrapper(command, args, environ)
-    return parsed[2] if parsed is not None else None
-
-
-def _parse_env_wrapper(
-    command: str, args: list[str], environ: Mapping[str, str] | None
-) -> tuple[HarnessEnvironment, str | None, str | None] | None:
-    """Parse nested wrappers, preserving known changes if an inner layer is opaque."""
+) -> tuple[HarnessEnvironment, str | None, str | None, list[str]] | None:
+    """Parse nested ``env`` layers, keeping known outer changes if an inner layer is opaque."""
+    if Path(command).name != "env":
+        return None
     environment = HarnessEnvironment(inherit=True, variables={}, unset=[])
     chdir: str | None = None
     parsed_any = False
-    while Path(command).name == "env":
+    for _ in range(32):
         chdirs: list[str] = []
         try:
             normalized = _normalize_env_wrapper_args(args, chdirs, environ)
         except ValueError:
-            break
+            return (environment, chdir, None, []) if parsed_any else None
         unwrapped = _unwrap_env(command, normalized, os.defpath)
         if unwrapped is None:
-            break
+            return (environment, chdir, None, []) if parsed_any else None
         command, args, _, layer = unwrapped
         parsed_any = True
         if not layer.inherit:
             environment = HarnessEnvironment(inherit=False, variables={}, unset=[])
-        for key in layer.unset:
-            environment.variables.pop(key, None)
-        environment.unset.extend(layer.unset)
+        for name in layer.unset:
+            environment.variables.pop(name, None)
+            if name not in environment.unset:
+                environment.unset.append(name)
         environment.variables.update(layer.variables)
-        if environ is not None:
-            environ = dict(environ) if layer.inherit else {}
-            for key in layer.unset:
-                environ.pop(key, None)
+        if environ is not None or not layer.inherit:
+            environ = dict(environ) if layer.inherit and environ is not None else {}
+            for name in layer.unset:
+                environ.pop(name, None)
             environ.update(layer.variables)
-        if chdirs:
-            chdir = os.path.join(chdir or "", chdirs[-1])
-    else:
-        if parsed_any:
-            return environment, chdir, command
-    return (environment, chdir, None) if parsed_any else None
+        if chdirs and chdir != "":
+            chdir = str(Path(chdir or ".") / chdirs[-1]) if chdirs[-1] else ""
+        if Path(command).name != "env":
+            return environment, chdir, command, args
+    return (environment, chdir, None, []) if parsed_any else None
+
+
+def env_wrapper_launch(
+    command: str, args: list[str], environ: Mapping[str, str] | None = None
+) -> EnvWrapperLaunch | None:
+    """
+    Parse supported ``env`` layers without resolving paths outside the terminal.
+
+    :param command: Configured harness command, e.g. ``"env"``.
+    :param args: Arguments passed to *command*.
+    :param environ: Environment the wrapper starts from, or ``None``.
+    :returns: Combined environment and directory changes, final command and arguments;
+        ``None`` for an unsupported wrapper or more than 32 nested layers.
+    """
+    parsed = _parse_env_wrapper_layers(command, args, environ)
+    if parsed is None or parsed[2] is None:
+        return None
+    return EnvWrapperLaunch(parsed[0], parsed[1], parsed[2], parsed[3])
+
+
+def env_wrapper_known_prefix(
+    command: str, args: list[str], environ: Mapping[str, str] | None = None
+) -> tuple[HarnessEnvironment, str | None, str | None] | None:
+    """
+    Parse nested ``env`` layers for account/launch diagnostics.
+
+    Preserves known outer environment and directory changes if an inner layer
+    is opaque, while returning ``None`` for the target command so unproved
+    inner executables are never reported or probed.
+    """
+    parsed = _parse_env_wrapper_layers(command, args, environ)
+    if parsed is None:
+        return None
+    return parsed[0], parsed[1], parsed[2]
+
+
+def env_wrapper_command(
+    command: str, args: list[str], environ: Mapping[str, str] | None = None
+) -> tuple[str, list[str]] | None:
+    """Return the final executable and arguments after supported env layers."""
+    parsed = env_wrapper_launch(command, args, environ)
+    return (parsed.command, parsed.args) if parsed is not None else None
 
 
 def _normalize_env_wrapper_args(

@@ -14,9 +14,12 @@ import type { ConversationState } from "./chatStore";
 // missing key and a stale one.
 const CONVERSATION_STATE_KEY_MAP: Record<keyof ConversationState, true> = {
   blocks: true,
+  loadedItemIds: true,
   pendingUserMessages: true,
   snapshotSettledPendingIds: true,
+  failedUploads: true,
   settledShellInputs: true,
+  settledCommandIds: true,
   activeResponse: true,
   interruptedResponseIds: true,
   status: true,
@@ -25,6 +28,8 @@ const CONVERSATION_STATE_KEY_MAP: Record<keyof ConversationState, true> = {
   backgroundTasks: true,
   backgroundAgents: true,
   blockedOn: true,
+  streamShowsRunning: true,
+  stopRequested: true,
   isNativeTerminalSession: true,
   nativeVendorOwnsModel: true,
   boundAgentId: true,
@@ -89,9 +94,12 @@ export function isConversationStateKey(key: string | symbol): key is keyof Conve
 export function createInitialConversationState(): ConversationState {
   return {
     blocks: [],
+    loadedItemIds: [],
     pendingUserMessages: [],
     snapshotSettledPendingIds: [],
+    failedUploads: [],
     settledShellInputs: [],
+    settledCommandIds: [],
     activeResponse: null,
     interruptedResponseIds: [],
     status: "idle",
@@ -100,6 +108,8 @@ export function createInitialConversationState(): ConversationState {
     backgroundTasks: [],
     backgroundAgents: [],
     blockedOn: null,
+    streamShowsRunning: false,
+    stopRequested: false,
     isNativeTerminalSession: false,
     nativeVendorOwnsModel: false,
     boundAgentId: null,
@@ -149,4 +159,25 @@ export function createInitialConversationState(): ConversationState {
     historyGeneration: 0,
     awaitingSideChatFor: null,
   };
+}
+
+/**
+ * The unsent work a conversation rebuild or rekey must carry over: sends the server has not
+ * acknowledged, and uploads parked on their bubbles. Every site that drops or rebuilds an entry
+ * uses this, so no path can carry one list and miss the other.
+ */
+export function unsentWorkOf(
+  state: Pick<ConversationState, "pendingUserMessages" | "failedUploads">,
+): Pick<ConversationState, "pendingUserMessages" | "failedUploads"> {
+  return {
+    pendingUserMessages: state.pendingUserMessages.filter((p) => p.posted !== true),
+    failedUploads: state.failedUploads,
+  };
+}
+
+/** Whether a carried set of unsent work holds anything. */
+export function hasUnsentWorkToCarry(
+  carried: Pick<ConversationState, "pendingUserMessages" | "failedUploads">,
+): boolean {
+  return carried.pendingUserMessages.length > 0 || carried.failedUploads.length > 0;
 }

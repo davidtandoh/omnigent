@@ -36,21 +36,29 @@ outside the lock.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import threading
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from urllib.parse import quote
 
 import psutil
 
-from omnigent.debug_logging import debug_event
+from omnigent.debug_logging import StageTimings, debug_event
 from omnigent.errors import OmnigentError
+from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+from omnigent.inner.claude_model_access import ClaudeModelAccess
 from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
 from omnigent.inner.os_env import OSEnvironment
-from omnigent.inner.terminal import TerminalInstance, create_terminal_instance
+from omnigent.inner.sandbox import _default_sandbox_for_platform
+from omnigent.inner.terminal import (
+    TerminalInstance,
+    build_terminal_os_env_spec,
+    create_terminal_instance,
+)
 
 # Per-instance close timeout. Bounds the cleanup window so a wedged
 # tmux session can't block Omnigent shutdown or workflow finalization
@@ -241,6 +249,9 @@ class TerminalRegistry:
             Callable[[TerminalInstance, TerminalCleanupRefused], None] | None
         ) = None
         self.environment_resolver: Callable[[str, OSEnvSpec], OSEnvironment] | None = None
+        self.model_access_resolver: (
+            Callable[[str, Path], Awaitable[ClaudeModelAccess | None]] | None
+        ) = None
 
     def conversation_link_for_id(self, conversation_id: str) -> str:
         """
@@ -267,6 +278,8 @@ class TerminalRegistry:
         cwd_override: str | None = None,
         sandbox_override: str | None = None,
         program_status_app: str | None = None,
+        prepare_terminal: Callable[[TerminalInstance], Awaitable[None]] | None = None,
+        model_access_factory: Callable[[], ClaudeModelAccess | None] | None = None,
     ) -> TerminalInstance:
         """Launch a terminal session, or return the existing one.
 
@@ -279,6 +292,8 @@ class TerminalRegistry:
         was created.
 
         :param program_status_app: Opt-in runtime PTY relay application identity.
+        :param prepare_terminal: Framework preparation after filesystem creation,
+            once per new instance, before its process starts.
         :param conversation_id: The owning conversation id, e.g.
             ``"conv_abc123"``.
         :param terminal_name: The terminal's spec name from
@@ -355,36 +370,88 @@ class TerminalRegistry:
                 except CustodyError as exc:
                     raise RuntimeError(f"Session custody refused: {exc}") from exc
 
+            # Lock-free section: ``create_terminal_instance`` and
+            # ``launch`` may take real time (tmux spawn). Holding the
+            # registry lock across them would serialize all conversations'
+            # terminal spawns globally.
+            timings = StageTimings()
+            environment_spec = build_terminal_os_env_spec(
+                spec,
+                parent_os_env_spec=parent_os_env,
+                cwd_override=cwd_override,
+                sandbox_override=sandbox_override,
+            )
+            model_access = None
+            if environment_spec.sandbox is None or environment_spec.sandbox.type != "none":
+                if self.model_access_resolver is not None:
+                    model_access = await self.model_access_resolver(
+                        conversation_id, Path(environment_spec.cwd or ".").resolve(strict=False)
+                    )
+                elif model_access_factory is not None:
+                    model_access = await asyncio.to_thread(model_access_factory)
+            if model_access is not None and environment_spec.sandbox is None:
+                # Only SDK-owned terminals inherit implicit process containment.
+                environment_spec.sandbox = _default_sandbox_for_platform()
+                spec = replace(spec, os_env=environment_spec)
+                # The effective environment already contains the cwd override.
+                cwd_override = None
+            timings.mark("model_access")
             parent_environment = None
-            environment_spec = spec.os_env if isinstance(spec.os_env, OSEnvSpec) else parent_os_env
-            if (
-                environment_spec is not None
-                and environment_spec.sandbox is not None
-                and any(p.copy_on_write for p in environment_spec.sandbox.write_path_specs)
+            if environment_spec.sandbox is not None and any(
+                p.copy_on_write for p in environment_spec.sandbox.write_path_specs
             ):
                 if self.environment_resolver is None:
                     raise RuntimeError(
                         "copy_on_write terminals require a session resource registry"
                     )
-                parent_environment = self.environment_resolver(
-                    conversation_id, parent_os_env or environment_spec
+                environment_task = asyncio.create_task(
+                    asyncio.to_thread(
+                        self.environment_resolver,
+                        conversation_id,
+                        parent_os_env or environment_spec,
+                    )
                 )
+                try:
+                    parent_environment = await asyncio.shield(environment_task)
+                except BaseException:
+                    with contextlib.suppress(BaseException):
+                        await await_cleanup_task(environment_task)
+                    raise
+            timings.mark("environment")
             shared_environment_args = (
                 {"parent_environment": parent_environment} if parent_environment else {}
             )
-            created = create_terminal_instance(
-                terminal_name,
-                session_key,
-                spec,
-                parent_os_env_spec=parent_os_env,
-                **shared_environment_args,
-                cwd_override=cwd_override,
-                sandbox_override=sandbox_override,
-                conversation_link=self.conversation_link_for_id(conversation_id),
+            build_task = asyncio.create_task(
+                asyncio.to_thread(
+                    create_terminal_instance,
+                    terminal_name,
+                    session_key,
+                    spec,
+                    parent_os_env_spec=parent_os_env,
+                    **shared_environment_args,
+                    cwd_override=cwd_override,
+                    sandbox_override=sandbox_override,
+                    conversation_link=self.conversation_link_for_id(conversation_id),
+                    model_access=model_access,
+                )
             )
+            try:
+                created = await asyncio.shield(build_task)
+            except BaseException:
+                with contextlib.suppress(BaseException):
+                    await await_cleanup_task(build_task)
+                if (
+                    build_task.done()
+                    and not build_task.cancelled()
+                    and build_task.exception() is None
+                ):
+                    await _close_unregistered_instance(build_task.result().instance)
+                raise
+            timings.mark("create")
             instance = created.instance
             instance.program_status_app = program_status_app
             instance.operation_lock = instance_lock
+            instance.lifecycle_trace.transfer_session(conversation_id)
             pending = None
             if custody is not None:
                 try:
@@ -394,14 +461,39 @@ class TerminalRegistry:
                 except (CustodyError, OSError) as exc:
                     category = str(exc) if isinstance(exc, CustodyError) else "unavailable_probe"
                     raise RuntimeError(f"Session custody refused: {category}") from exc
-            stage = "terminal_spawn"
+            stage = "terminal_model_access"
             try:
-                instance.lifecycle_trace.transfer_session(conversation_id)
+                policy = instance.sandbox_policy
+                if policy is not None and policy.active:
+                    instance.model_access = model_access
+                    if instance.model_access is not None:
+                        try:
+                            protection_task = asyncio.create_task(
+                                asyncio.to_thread(
+                                    instance.model_access.protect_sources, policy, created.cwd
+                                )
+                            )
+                            try:
+                                instance.sandbox_policy = await asyncio.shield(protection_task)
+                            except BaseException:
+                                with contextlib.suppress(BaseException):
+                                    await await_cleanup_task(protection_task)
+                                raise
+                        except ValueError as exc:
+                            raise RuntimeError(f"terminal model access rejected: {exc}") from exc
+                timings.mark("protect_sources")
+                if prepare_terminal is not None:
+                    stage = "terminal_prepare"
+                    await prepare_terminal(instance)
+                    timings.mark("prepare")
+                stage = "terminal_spawn"
                 await instance.launch(cwd=created.cwd)
+                timings.mark("spawn")
                 stage = "terminal_liveness"
                 if not await instance.is_alive():
                     instance.lifecycle_trace.note_exit()
                     raise TerminalExitedDuringLaunch(instance)
+                timings.mark("liveness")
                 if custody is not None:
 
                     def _publish_custody() -> None:
@@ -431,10 +523,9 @@ class TerminalRegistry:
                     cleanup = _UnregisteredCleanup("closed", None, False)
                 else:
                     cleanup = await _close_unregistered_instance(instance)
+                cancelled = isinstance(exc, asyncio.CancelledError)
                 _logger.log(
-                    logging.INFO
-                    if isinstance(exc, asyncio.CancelledError) and cleanup.outcome == "closed"
-                    else logging.WARNING,
+                    logging.INFO if cancelled and cleanup.outcome == "closed" else logging.WARNING,
                     "Terminal launch failed during %s; cleanup=%s",
                     stage,
                     cleanup.outcome,
@@ -446,9 +537,7 @@ class TerminalRegistry:
                         terminal_instance_id=instance.diagnostic_id,
                         terminal_launch_id=instance.lifecycle_trace.launch_id,
                         launch_stage=stage,
-                        launch_outcome="cancelled"
-                        if isinstance(exc, asyncio.CancelledError)
-                        else "error",
+                        launch_outcome="cancelled" if cancelled else "error",
                         exception_type=type(exc).__name__,
                         native_launch_os_errno=exc.errno if isinstance(exc, OSError) else None,
                         launch_cleanup_outcome=cleanup.outcome,
@@ -466,16 +555,46 @@ class TerminalRegistry:
                     if self.on_cleanup_refused is not None:
                         self.on_cleanup_refused(instance, refusal)
                     raise refusal from exc
-                if cleanup.caller_cancelled and not isinstance(exc, asyncio.CancelledError):
+                if cleanup.caller_cancelled and not cancelled:
                     raise asyncio.CancelledError() from exc
-                if custody is None or isinstance(exc, asyncio.CancelledError):
+                if custody is None or cancelled:
                     raise
                 category = str(exc) if isinstance(exc, CustodyError) else "unavailable_probe"
                 raise RuntimeError(f"Session custody refused: {category}") from exc
+
+            _logger.info(
+                "Terminal launched",
+                extra=debug_event(
+                    "terminal_launched",
+                    session_id=conversation_id,
+                    terminal_name=terminal_name,
+                    terminal_key=session_key,
+                    terminal_instance_id=instance.diagnostic_id,
+                    tmux_exec_ms=instance.tmux_exec_ms,
+                    **timings.attributes(),
+                ),
+            )
             with self._lock:
                 slot = self._by_conversation.setdefault(conversation_id, {})
-                slot[key] = instance
-            return instance
+                racer = slot.get(key)
+                if racer is not None and racer.running:
+                    instance_to_close: TerminalInstance | None = instance
+                    winning_instance = racer
+                else:
+                    slot[key] = instance
+                    instance_to_close = None
+                    winning_instance = instance
+            if instance_to_close is not None:
+                try:
+                    await asyncio.wait_for(instance_to_close.close(), timeout=_CLOSE_TIMEOUT_S)
+                except TimeoutError:
+                    _logger.warning(
+                        "Race-loser terminal close timed out for %s:%s in conv %s",
+                        terminal_name,
+                        session_key,
+                        conversation_id,
+                    )
+            return winning_instance
         finally:
             with self._lock:
                 instance_lock.release()

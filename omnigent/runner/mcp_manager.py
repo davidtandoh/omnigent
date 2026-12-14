@@ -12,13 +12,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
-from mcp.types import ElicitRequestParams, ElicitResult
+from mcp.types import INTERNAL_ERROR, ElicitRequestParams, ElicitResult, ErrorData
 from mcp.types import Tool as McpToolDef
 
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.runner.mcp_metrics import record_connection_outcome
 from omnigent.spec.types import AgentSpec, MCPServerConfig, RetryPolicy
 from omnigent.tools.base import is_valid_tool_name
 from omnigent.tools.mcp import McpServerConnection
+from omnigent.util.http_retry import wait_out_rate_limits
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
@@ -273,7 +275,7 @@ class RunnerMcpManager:
 
     def _build_elicitation_callback(
         self,
-    ) -> Callable[[str, ElicitRequestParams], Awaitable[ElicitResult]]:
+    ) -> Callable[[str, ElicitRequestParams], Awaitable[ElicitResult | ErrorData]]:
         """
         Build an inline elicitation callback for MCP connections.
 
@@ -291,7 +293,7 @@ class RunnerMcpManager:
         async def _elicit(
             session_id: str,
             params: ElicitRequestParams,
-        ) -> ElicitResult:
+        ) -> ElicitResult | ErrorData:
             """
             Handle an inline ``elicitation/create`` from the MCP
             server.
@@ -303,7 +305,8 @@ class RunnerMcpManager:
 
             :param session_id: Omnigent session id, e.g. ``"conv_abc123"``.
             :param params: MCP elicitation params from the gateway.
-            :returns: User verdict as an :class:`ElicitResult`.
+            :returns: User verdict as an :class:`ElicitResult`, or ``ErrorData``
+                when a rate limit outlasted the wait, so nobody was asked.
             """
             if server_client is None:
                 _logger.warning(
@@ -324,13 +327,27 @@ class RunnerMcpManager:
             if requested_schema is not None:
                 event_data["requestedSchema"] = requested_schema
 
+            client = server_client
             while True:
                 try:
-                    resp = await server_client.post(
-                        f"/v1/sessions/{session_id}/events",
-                        json=body,
-                        timeout=30.0,
+                    # A rate limiter refuses before the server takes the question,
+                    # so it is safe to wait the limit out and send it again.
+                    resp = await wait_out_rate_limits(
+                        lambda: client.post(
+                            f"/v1/sessions/{session_id}/events", json=body, timeout=30.0
+                        )
                     )
+                    if resp.status_code == 429:
+                        _logger.warning(
+                            "MCP elicitation callback: still rate limited after waiting — "
+                            "the question did not reach the user",
+                            extra={"session_id": session_id},
+                        )
+                        return ErrorData(
+                            code=INTERNAL_ERROR,
+                            message="Couldn't reach the user: rate limited. "
+                            "The question was not asked; try again later.",
+                        )
                     resp.raise_for_status()
                     data: object = resp.json()
                 except Exception as exc:  # noqa: BLE001
@@ -815,9 +832,11 @@ class RunnerMcpManager:
                 try:
                     tools = await conn.connect()
                 except asyncio.CancelledError:
+                    record_connection_outcome(server.config.transport, "cancelled")
                     await self._safe_close(conn, spec_hash, server.config.name)
                     raise
                 except Exception as exc:  # noqa: BLE001
+                    record_connection_outcome(server.config.transport, "error")
                     async with self._lock:
                         server.error = f"{type(exc).__name__}: {exc}"
                         server.connection = None
@@ -832,6 +851,7 @@ class RunnerMcpManager:
                     )
                     return
 
+                record_connection_outcome(server.config.transport, "success")
                 async with self._lock:
                     server.connection = conn
                     server.tools = tools
