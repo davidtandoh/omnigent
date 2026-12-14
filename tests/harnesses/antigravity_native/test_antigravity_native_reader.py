@@ -370,6 +370,12 @@ def patched_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def offline_model_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep synthetic planner and child steps offline. Telemetry tests supply a catalog."""
+    monkeypatch.setattr(reader, "get_available_models", lambda _port: {})
+
+
+@pytest.fixture(autouse=True)
 def no_rotation(monkeypatch: pytest.MonkeyPatch) -> None:
     """Default the Task T-G rotation detector to "no rotation" for every test.
 
@@ -3268,10 +3274,7 @@ def test_turn_close_false_for_done_planner_no_text_no_tools() -> None:
 
     This shape is byte-identical to a streamed tool dispatch, so it cannot be
     read as a close without stranding every streamed tool turn (see above). A
-    genuinely degenerate turn is instead reconciled by the idle backstop
-    (``_close_turn_if_stranded``), which closes on agy's OWN cascade status —
-    authoritative where this shape is ambiguous, at the cost of one detector
-    interval.
+    genuinely degenerate turn closes after consecutive idle observations.
     """
     empty_done = {
         "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
@@ -4882,8 +4885,10 @@ def test_cascade_is_idle_reads_agys_own_run_status() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("working_child", [False, True])
 async def test_watch_for_rotation_signals_quiescence_only_after_consecutive_idle(
     monkeypatch: pytest.MonkeyPatch,
+    working_child: bool,
 ) -> None:
     """
     Quiescence is reported only after CONSECUTIVE idle observations.
@@ -4895,14 +4900,27 @@ async def test_watch_for_rotation_signals_quiescence_only_after_consecutive_idle
     """
     calls: list[int] = []
 
-    async def _on_quiescent() -> None:
-        calls.append(1)
+    state = reader._ReaderState(seen=set(), interacted=set(), turn_active=True)
+    client, _ = _subagent_client()
+    sink = _PostSink()
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+
+    async def _on_status(idle_sample: bool) -> None:
+        await state.observe_parent_idle(idle_sample, client, _SESSION_ID)
+        if sink.statuses():
+            calls.append(seen["n"])
 
     idle = {"trajectorySummaries": {_BOUND_CASCADE: {"status": "CASCADE_RUN_STATUS_IDLE"}}}
     busy = {"trajectorySummaries": {_BOUND_CASCADE: {"status": "CASCADE_RUN_STATUS_RUNNING"}}}
     # idle, busy (resets), idle, idle -> exactly one signal, on the 4th tick.
-    script = [idle, busy, idle, idle]
+    # The second reading is also a veto if only the child is still busy.
+    script = [idle, idle if working_child else busy, idle, idle]
     seen = {"n": 0}
+    delegation = reader._Delegation()
+    pending = delegation.pending
+    if working_child:
+        state.delegation = delegation
+        script.append(idle)
 
     def _fetch(port: int) -> dict[str, object]:
         i = seen["n"]
@@ -4914,21 +4932,28 @@ async def test_watch_for_rotation_signals_quiescence_only_after_consecutive_idle
     monkeypatch.setattr(reader, "get_all_cascade_trajectories", _fetch)
 
     async def _noop_sleep(_seconds: float) -> None:
+        pending.clear()
+        if working_child and seen["n"] == 1:
+            current = asyncio.current_task()
+            assert current is not None
+            pending.add(current)
         await asyncio.sleep(0)
 
     monkeypatch.setattr(reader, "_sleep", _noop_sleep)
 
-    with pytest.raises(asyncio.CancelledError):
-        await reader._watch_for_rotation(
-            port=_PORT,
-            bound_cascade_id=_BOUND_CASCADE,
-            interval_s=0.0,
-            skip_cascade_ids=frozenset(),
-            on_rotation=_fail_rotation,
-            on_quiescent=_on_quiescent,
-        )
+    async with client:
+        with pytest.raises(asyncio.CancelledError):
+            await reader._watch_for_rotation(
+                port=_PORT,
+                bound_cascade_id=_BOUND_CASCADE,
+                interval_s=0.0,
+                skip_cascade_ids=frozenset(),
+                on_rotation=_fail_rotation,
+                on_parent_status=_on_status,
+            )
 
-    assert calls == [1], "expected exactly one quiescence signal, after two idle ticks"
+    assert sink.statuses() == ["idle"]
+    assert calls == [len(script)]
 
 
 # ---------------------------------------------------------------------------
@@ -4944,6 +4969,10 @@ async def _no_sleep(_seconds: float) -> None:
 async def _never_returns(**_kwargs: Any) -> None:
     """Stand in for the mirror loop: stays pending until cancelled."""
     await asyncio.Event().wait()
+
+
+async def _unexpected_interaction(*_args: object) -> None:
+    pytest.fail("unexpected interaction")
 
 
 async def _cancel_mirrors(state: reader._ReaderState) -> None:
@@ -5031,6 +5060,288 @@ def test_subagent_pairs_skips_a_child_agy_has_not_named_yet() -> None:
 def test_subagent_pairs_ignores_a_non_subagent_step() -> None:
     """An ordinary tool step names no children."""
     assert reader._subagent_pairs(_load("run_command_done")) == []
+
+
+@pytest.mark.parametrize(
+    "ordering",
+    [
+        "late_interim",
+        "early_answer",
+        "error",
+        "followup",
+        "answered_followup",
+        "delayed_progress",
+        "final_answer",
+        "stream_delayed_progress",
+        "stream_final_answer",
+        "missing_time",
+        "tied_time",
+    ],
+)
+async def test_delegated_turn_posts_both_results_before_idle(
+    monkeypatch: pytest.MonkeyPatch,
+    ordering: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The inbox reads the latest persisted text when the root reports idle."""
+    gates = {"child-aaa": asyncio.Event(), "child-bbb": asyncio.Event()}
+
+    original = reader._mirror_subagent_cascade
+    sink = _PostSink()
+    child_sink = _PostSink()
+
+    async def mirror(*, child_cascade_id: str, **kwargs: Any) -> None:
+        await gates[child_cascade_id].wait()
+        await original(child_cascade_id=child_cascade_id, **kwargs)
+
+    def transcript(_port: int, child: str) -> list[dict[str, Any]]:
+        steps = _child_transcript()
+        if child == "child-bbb":
+            steps[-1]["metadata"]["completedAt"] = "2026-06-22T23:57:38Z"
+        return steps
+
+    async def capture(**kwargs: Any) -> httpx.Response:
+        target = sink if _SESSION_ID in kwargs["url"] else child_sink
+        return await target(**kwargs)
+
+    monkeypatch.setattr(reader, "get_trajectory_steps", transcript)
+    monkeypatch.setattr(
+        reader,
+        "get_all_cascade_trajectories",
+        lambda _port: {
+            "trajectorySummaries": {
+                child: {"status": "CASCADE_RUN_STATUS_IDLE"} for child in gates
+            }
+        },
+    )
+    monkeypatch.setattr(reader, "_mirror_subagent_cascade", mirror)
+    monkeypatch.setattr(reader, "post_session_event_with_retry", capture)
+    client, captured = _subagent_client()
+    state = reader._ReaderState(seen=set(), interacted=set(), port=_PORT, model_catalog={})
+
+    async def post(step: dict[str, Any], *, stream: bool = False) -> None:
+        process = reader._process_stream_step if stream else reader._process_committed_step
+        await process(
+            step,
+            client=client,
+            session_id=_SESSION_ID,
+            cascade_id=_CASCADE_ID,
+            state=state,
+            on_pending_interaction=_unexpected_interaction,
+        )
+
+    async with client:
+        try:
+            await post(_load("user_input"))
+            await post(_invoke_subagent_step(status="CORTEX_STEP_STATUS_DONE"))
+            assert len(_registrations(captured)) == 2
+            await post(_done_planner("Launched both workers.", step_index=37))
+            assert sink.message_roles() == ["user", "assistant"]
+            assert sink.statuses() == ["running"]
+            gates["child-bbb"].set()
+            await state.subagent_mirrors["child-bbb"]
+            assert child_sink.statuses() == ["running", "idle"]
+            for _ in range(3):
+                await state.observe_parent_idle(True, client, _SESSION_ID)
+            assert sink.statuses() == ["running"]
+            if ordering not in {"early_answer", "error", "followup"}:
+                gates["child-aaa"].set()
+                await state.subagent_mirrors["child-aaa"]
+            stream = ordering.startswith("stream_")
+            case = ordering.removeprefix("stream_")
+            paired = case in {"delayed_progress", "final_answer"}
+            text = "Both answers collected." if case == "final_answer" else "One answer received."
+            if stream:
+                candidate = _load("stream_planner_text_done")
+                candidate["plannerResponse"]["modifiedResponse"] = text
+                candidate["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 38
+            else:
+                candidate = _done_planner(text, step_index=38)
+            if paired:
+                candidate["metadata"]["createdAt"] = "2026-06-22T23:57:39Z"
+                candidate["metadata"]["completedAt"] = "2026-06-22T23:57:40Z"
+            await post(candidate, stream=stream)
+            assert sink.statuses() == ["running"]
+            if ordering == "error":
+                error = _done_planner("", step_index=39)
+                error["status"] = "CORTEX_STEP_STATUS_ERROR"
+                await post(error)
+                assert sink.statuses() == ["running", "failed"]
+            if ordering == "answered_followup":
+                answer = _done_planner("Both answers collected.", step_index=39)
+                answer["metadata"]["createdAt"] = "2026-06-22T23:57:39Z"
+                answer["metadata"]["completedAt"] = "2026-06-22T23:57:40Z"
+                await post(answer)
+            if ordering in {"followup", "error", "answered_followup"}:
+                previous = "idle" if ordering == "answered_followup" else "failed"
+                followup = _load("user_input")
+                followup["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 40
+                await post(followup)
+                await post(followup)
+                assert sink.statuses() == ["running", previous, "running"]
+                gates["child-aaa"].set()
+                await state.subagent_mirrors["child-aaa"]
+                await post(_done_planner("Independent answer.", step_index=41))
+                assert sink.statuses() == ["running", previous, "running", "idle"]
+                return
+            await state.observe_parent_idle(True, client, _SESSION_ID)
+            await state.observe_parent_idle(True, client, _SESSION_ID)
+            assert sink.statuses() == ["running"]
+            if paired:
+                # Characterize the ambiguity, including the known false positive at the inbox.
+                await state.observe_parent_idle(True, client, _SESSION_ID)
+                assert sink.statuses() == ["running", "idle"]
+                items = [data for kind, data in sink.posts if kind == "external_conversation_item"]
+                item = cast(dict[str, Any], items[-1]["item_data"])
+                assert item["content"] == [{"type": "output_text", "text": text}]
+                assert caplog.text.count("delegated answer finality unverified") == 1
+                return
+            result = _done_planner("Both answers collected.", step_index=39)
+            result["metadata"]["completedAt"] = "2026-06-22T23:57:40Z"
+            if ordering == "tied_time":
+                result["metadata"]["createdAt"] = "2026-06-22T23:57:38Z"
+            elif ordering == "missing_time":
+                del result["metadata"]["createdAt"]
+            else:
+                result["metadata"]["createdAt"] = "2026-06-22T23:57:39Z"
+            await post(result)
+            if ordering == "early_answer":
+                await state.observe_parent_idle(True, client, _SESSION_ID)
+                gates["child-aaa"].set()
+                await state.subagent_mirrors["child-aaa"]
+            await state.observe_parent_idle(True, client, _SESSION_ID)
+            assert sink.statuses() == ["running"]
+            await post(result)
+            await state.observe_parent_idle(True, client, _SESSION_ID)
+            await state.observe_parent_idle(True, client, _SESSION_ID)
+            assert sink.statuses() == ["running", "idle"]
+            assert sink.message_roles() == ["user", "assistant", "assistant", "assistant"]
+            events = [
+                kind
+                for kind, _ in sink.posts
+                if kind in {"external_conversation_item", "external_session_status"}
+            ]
+            assert events[-2:] == ["external_conversation_item", "external_session_status"]
+        finally:
+            await _cancel_mirrors(state)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "empty",
+        "error",
+        "child_error",
+        "after_open",
+        "after_reply",
+        "no_prompt",
+        "recovery",
+        "frozen",
+        "unknown_after_reply",
+        "running",
+        "busy",
+        "canceling",
+        "renewed",
+    ],
+)
+async def test_unreadable_child_cannot_strand_parent(
+    monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """A lost transcript fails the turn. A transient gap preserves the answer."""
+    polls = 0
+    checks = 0
+    answer_poll = 3 if fault == "recovery" else 10
+    recovers = fault in {"recovery", "running", "busy", "canceling", "renewed"}
+    unreadable = fault in {"empty", "error", "after_open", "after_reply", "no_prompt"}
+
+    def steps(_port: int, _cascade: str) -> list[dict[str, Any]]:
+        nonlocal polls
+        polls += 1
+        if polls > (61 if unreadable else answer_poll + 1):
+            raise AssertionError("mirror exceeded the stalled poll budget")
+        if fault == "child_error":
+            transcript = _child_transcript()
+            transcript[-1]["status"] = "CORTEX_STEP_STATUS_ERROR"
+            return transcript
+        if recovers and polls >= answer_poll:
+            return _child_transcript()
+        if fault == "unknown_after_reply" or (fault == "after_reply" and polls == 1):
+            return _child_transcript()
+        if fault == "no_prompt":
+            return [_done_planner("No opening step.", step_index=9)]
+        if fault in {"frozen", "running", "busy", "canceling", "renewed"}:
+            return [_load("user_input")]
+        if fault == "after_open" and polls == 1:
+            return [_load("user_input")]
+        if fault in {"error", "after_open"}:
+            raise httpx.ReadError("child unavailable")
+        if fault == "recovery" and polls == 2:
+            return [_load("user_input")]
+        return []
+
+    def summary(_port: int) -> dict[str, Any]:
+        nonlocal checks
+        checks += 1
+        if recovers and polls >= answer_poll:
+            return {"trajectorySummaries": {"child-aaa": {"status": "CASCADE_RUN_STATUS_IDLE"}}}
+        if fault in {"running", "busy", "canceling"}:
+            status = f"CASCADE_RUN_STATUS_{fault.upper()}"
+            return {"trajectorySummaries": {"child-aaa": {"status": status}}}
+        if fault == "renewed" and checks == 2:
+            return {"trajectorySummaries": {"child-aaa": {"status": "CASCADE_RUN_STATUS_RUNNING"}}}
+        if fault == "unknown_after_reply":
+            raise httpx.ReadError("status unavailable")
+        return {"trajectorySummaries": {}}
+
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", summary)
+    monkeypatch.setattr(reader, "get_trajectory_steps", steps)
+    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+    if not unreadable:
+        monkeypatch.setattr(reader, "_SUBAGENT_QUIESCENT_POLLS", 2)
+    sink = _PostSink()
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    client, _ = _subagent_client()
+    state = reader._ReaderState(seen=set(), interacted=set(), port=_PORT, turn_active=True)
+
+    async with client:
+        await reader._process_committed_step(
+            _invoke_subagent_step(results=[{"conversationId": "child-aaa"}]),
+            on_pending_interaction=_unexpected_interaction,
+            client=client,
+            session_id=_SESSION_ID,
+            cascade_id=_CASCADE_ID,
+            state=state,
+        )
+        await asyncio.wait_for(state.subagent_mirrors["child-aaa"], timeout=_MIRROR_HANG_GUARD_S)
+        expected = "idle" if recovers else "failed"
+        if unreadable:
+            assert polls == (61 if fault in {"after_open", "after_reply"} else 60)
+            assert checks <= 1
+        if fault in {"frozen", "unknown_after_reply"}:
+            assert checks == 2
+        if recovers:
+            assert polls == answer_poll + 1  # Drain the snapshot after native idle.
+        assert sink.statuses()[-1] == expected
+        if expected == "idle":
+            result = _done_planner("Answer after recovery", step_index=37)
+            result["metadata"]["createdAt"] = "2026-06-22T23:57:39Z"
+            await reader._process_committed_step(
+                result,
+                on_pending_interaction=_unexpected_interaction,
+                client=client,
+                session_id=_SESSION_ID,
+                cascade_id=_CASCADE_ID,
+                state=state,
+            )
+        before = sink.statuses()
+        await state.observe_parent_idle(True, client, _SESSION_ID)
+        assert sink.statuses() == before
+        await state.observe_parent_idle(True, client, _SESSION_ID)
+        await state.observe_parent_idle(True, client, _SESSION_ID)
+        assert sink.statuses() == [*before, expected]
+        if expected == "failed":
+            assert sink.posts[-1][1]["failure_detail"]
+        assert not state.turn_active
 
 
 async def test_each_subagent_is_registered_once_across_repeated_frames(
@@ -5288,7 +5599,15 @@ def test_subagent_schedule_matches_each_fired_timer_to_its_notification(
 
 @pytest.mark.parametrize(
     "scenario",
-    ["scheduled-wake", "late-mirror", "missing-notification", "daemon-cron", "planner-failure"],
+    [
+        "scheduled-wake",
+        "late-mirror",
+        "missing-notification",
+        "cancelled-timer",
+        "daemon-cron",
+        "planner-failure",
+        "teardown",
+    ],
 )
 async def test_mirror_keeps_polling_while_the_child_is_still_working(
     monkeypatch: pytest.MonkeyPatch,
@@ -5334,6 +5653,14 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
         snapshots = [fired, fired, [*waking, final]]
     elif scenario == "missing-notification":
         snapshots = [fired]
+    elif scenario == "cancelled-timer":
+        cancelled = {
+            **fired_timer,
+            "generic": {"result": {"payload": {"mode": "timer", "outcome": "cancelled"}}},
+        }
+        snapshots = [[prompt, cancelled, final]]
+    elif scenario == "teardown":
+        snapshots = [sleeping]
     elif scenario == "daemon-cron":
         daemon = {
             **timer,
@@ -5356,12 +5683,25 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
 
     def _status(_port: int) -> dict[str, Any]:
         # Native IDLE before the wake and just before the final reply becomes visible.
+        if scenario in {"scheduled-wake", "planner-failure", "teardown"}:
+            assert script.calls > 4, "a running timer must veto status checks"
         status = "RUNNING" if script.calls in (7, 9) else "IDLE"
         return {"trajectorySummaries": {"child-aaa": {"status": f"CASCADE_RUN_STATUS_{status}"}}}
 
+    parent = reader._ReaderState(seen=set(), interacted=set(), port=_PORT, turn_active=True)
+    paused = asyncio.Event()
+
+    async def _observe_parent(_seconds: float) -> None:
+        for _ in range(3):
+            await parent.observe_parent_idle(True, client, _SESSION_ID)
+        assert parent.turn_active
+        if scenario == "teardown":
+            paused.set()
+            await _never_returns()
+
     monkeypatch.setattr(reader, "get_trajectory_steps", _steps)
     monkeypatch.setattr(reader, "get_all_cascade_trajectories", _status)
-    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+    monkeypatch.setattr(reader, "_sleep", _observe_parent)
     monkeypatch.setattr(
         reader, "_SUBAGENT_QUIESCENT_POLLS", 3 if scenario == "missing-notification" else 1
     )
@@ -5369,23 +5709,34 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
 
     client, _captured = _subagent_client()
     async with client:
-        await asyncio.wait_for(
-            reader._mirror_subagent_cascade(
-                port=4242,
-                parent_cascade_id="parent",
-                child_cascade_id="child-aaa",
-                client=client,
-                child_session_id="conv_child_a",
-            ),
-            timeout=_MIRROR_HANG_GUARD_S,
+        await reader._process_committed_step(
+            _invoke_subagent_step(results=[{"conversationId": "child-aaa"}]),
+            client=client,
+            session_id=_SESSION_ID,
+            cascade_id="parent",
+            state=parent,
+            on_pending_interaction=_unexpected_interaction,
         )
+        mirror = parent.subagent_mirrors["child-aaa"]
+        if scenario == "teardown":
+            try:
+                await asyncio.wait_for(paused.wait(), timeout=_MIRROR_HANG_GUARD_S)
+            finally:
+                await reader._cancel_subagent_mirrors(parent)
+            assert mirror.cancelled()
+            assert sink.statuses() == ["running"]
+            return
+        await asyncio.wait_for(mirror, timeout=_MIRROR_HANG_GUARD_S)
+        assert parent.turn_active
+        assert parent.delegation is not None and not parent.delegation.pending
+        assert parent.delegation.failed == (scenario == "planner-failure")
 
     if scenario == "planner-failure":
         assert script.calls == 5
         assert sink.statuses() == ["running", "failed"]
         return
 
-    if scenario in ("missing-notification", "daemon-cron"):
+    if scenario in ("missing-notification", "cancelled-timer", "daemon-cron"):
         # An unmatched fired timer gets the quiet backstop. A daemon can outlive its caller.
         assert script.calls == (5 if scenario == "missing-notification" else 2)
         assert sink.statuses() == ["running", "idle"]
@@ -5632,7 +5983,7 @@ async def test_a_finished_child_takes_its_own_grandchild_mirrors_down(
     )
 
 
-async def test_subagent_idle_check_failure_keeps_mirroring(
+async def test_subagent_idle_check_failure_reports_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
@@ -5646,4 +5997,4 @@ async def test_subagent_idle_check_failure_keeps_mirroring(
         raise httpx.ConnectError("agy went away")
 
     monkeypatch.setattr(reader, "get_all_cascade_trajectories", _raise)
-    assert await reader._subagent_cascade_is_idle(4242, "child-aaa") is False
+    assert await reader._subagent_cascade_is_idle(4242, "child-aaa") is None
