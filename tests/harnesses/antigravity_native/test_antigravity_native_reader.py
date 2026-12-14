@@ -3274,10 +3274,7 @@ def test_turn_close_false_for_done_planner_no_text_no_tools() -> None:
 
     This shape is byte-identical to a streamed tool dispatch, so it cannot be
     read as a close without stranding every streamed tool turn (see above). A
-    genuinely degenerate turn is instead reconciled by the idle backstop
-    (``_close_turn_if_stranded``), which closes on agy's OWN cascade status —
-    authoritative where this shape is ambiguous, at the cost of one detector
-    interval.
+    genuinely degenerate turn closes after consecutive idle observations.
     """
     empty_done = {
         "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
@@ -4974,6 +4971,10 @@ async def _never_returns(**_kwargs: Any) -> None:
     await asyncio.Event().wait()
 
 
+async def _unexpected_interaction(*_args: object) -> None:
+    pytest.fail("unexpected interaction")
+
+
 async def _cancel_mirrors(state: reader._ReaderState) -> None:
     """Cancel every mirror task a test started so none leaks past it."""
     for task in state.subagent_mirrors.values():
@@ -5118,9 +5119,6 @@ async def test_delegated_turn_posts_both_results_before_idle(
     client, captured = _subagent_client()
     state = reader._ReaderState(seen=set(), interacted=set(), port=_PORT, model_catalog={})
 
-    async def unexpected_interaction(*_args: object) -> None:
-        pytest.fail("unexpected interaction")
-
     async def post(step: dict[str, Any], *, stream: bool = False) -> None:
         process = reader._process_stream_step if stream else reader._process_committed_step
         await process(
@@ -5129,7 +5127,7 @@ async def test_delegated_turn_posts_both_results_before_idle(
             session_id=_SESSION_ID,
             cascade_id=_CASCADE_ID,
             state=state,
-            on_pending_interaction=unexpected_interaction,
+            on_pending_interaction=_unexpected_interaction,
         )
 
     async with client:
@@ -5142,6 +5140,10 @@ async def test_delegated_turn_posts_both_results_before_idle(
             assert sink.statuses() == ["running"]
             gates["child-bbb"].set()
             await state.subagent_mirrors["child-bbb"]
+            assert child_sink.statuses() == ["running", "idle"]
+            for _ in range(3):
+                await state.observe_parent_idle(True, client, _SESSION_ID)
+            assert sink.statuses() == ["running"]
             if ordering not in {"early_answer", "error", "followup"}:
                 gates["child-aaa"].set()
                 await state.subagent_mirrors["child-aaa"]
@@ -5231,10 +5233,14 @@ async def test_delegated_turn_posts_both_results_before_idle(
         "error",
         "child_error",
         "after_open",
+        "after_reply",
+        "no_prompt",
         "recovery",
         "frozen",
+        "unknown_after_reply",
         "running",
         "busy",
+        "canceling",
         "renewed",
     ],
 )
@@ -5243,13 +5249,15 @@ async def test_unreadable_child_cannot_strand_parent(
 ) -> None:
     """A lost transcript fails the turn. A transient gap preserves the answer."""
     polls = 0
+    checks = 0
     answer_poll = 3 if fault == "recovery" else 10
-    recovers = fault in {"recovery", "running", "busy", "renewed"}
+    recovers = fault in {"recovery", "running", "busy", "canceling", "renewed"}
+    unreadable = fault in {"empty", "error", "after_open", "after_reply", "no_prompt"}
 
     def steps(_port: int, _cascade: str) -> list[dict[str, Any]]:
         nonlocal polls
         polls += 1
-        if polls > answer_poll + 1:
+        if polls > (61 if unreadable else answer_poll + 1):
             raise AssertionError("mirror exceeded the stalled poll budget")
         if fault == "child_error":
             transcript = _child_transcript()
@@ -5257,7 +5265,11 @@ async def test_unreadable_child_cannot_strand_parent(
             return transcript
         if recovers and polls >= answer_poll:
             return _child_transcript()
-        if fault in {"frozen", "running", "busy", "renewed"}:
+        if fault == "unknown_after_reply" or (fault == "after_reply" and polls == 1):
+            return _child_transcript()
+        if fault == "no_prompt":
+            return [_done_planner("No opening step.", step_index=9)]
+        if fault in {"frozen", "running", "busy", "canceling", "renewed"}:
             return [_load("user_input")]
         if fault == "after_open" and polls == 1:
             return [_load("user_input")]
@@ -5268,30 +5280,33 @@ async def test_unreadable_child_cannot_strand_parent(
         return []
 
     def summary(_port: int) -> dict[str, Any]:
+        nonlocal checks
+        checks += 1
         if recovers and polls >= answer_poll:
             return {"trajectorySummaries": {"child-aaa": {"status": "CASCADE_RUN_STATUS_IDLE"}}}
-        if fault == "busy":
-            return {"trajectorySummaries": {"child-aaa": {"status": "CASCADE_RUN_STATUS_BUSY"}}}
-        if fault == "running" or (fault == "renewed" and polls == 5):
+        if fault in {"running", "busy", "canceling"}:
+            status = f"CASCADE_RUN_STATUS_{fault.upper()}"
+            return {"trajectorySummaries": {"child-aaa": {"status": status}}}
+        if fault == "renewed" and checks == 2:
             return {"trajectorySummaries": {"child-aaa": {"status": "CASCADE_RUN_STATUS_RUNNING"}}}
+        if fault == "unknown_after_reply":
+            raise httpx.ReadError("status unavailable")
         return {"trajectorySummaries": {}}
 
     monkeypatch.setattr(reader, "get_all_cascade_trajectories", summary)
     monkeypatch.setattr(reader, "get_trajectory_steps", steps)
     monkeypatch.setattr(reader, "_sleep", _no_sleep)
-    monkeypatch.setattr(reader, "_SUBAGENT_QUIESCENT_POLLS", 2)
+    if not unreadable:
+        monkeypatch.setattr(reader, "_SUBAGENT_QUIESCENT_POLLS", 2)
     sink = _PostSink()
     monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
     client, _ = _subagent_client()
     state = reader._ReaderState(seen=set(), interacted=set(), port=_PORT, turn_active=True)
 
-    async def unexpected_interaction(*_args: object) -> None:
-        pytest.fail("unexpected interaction")
-
     async with client:
         await reader._process_committed_step(
             _invoke_subagent_step(results=[{"conversationId": "child-aaa"}]),
-            on_pending_interaction=unexpected_interaction,
+            on_pending_interaction=_unexpected_interaction,
             client=client,
             session_id=_SESSION_ID,
             cascade_id=_CASCADE_ID,
@@ -5299,6 +5314,11 @@ async def test_unreadable_child_cannot_strand_parent(
         )
         await asyncio.wait_for(state.subagent_mirrors["child-aaa"], timeout=_MIRROR_HANG_GUARD_S)
         expected = "idle" if recovers else "failed"
+        if unreadable:
+            assert polls == (61 if fault in {"after_open", "after_reply"} else 60)
+            assert checks <= 1
+        if fault in {"frozen", "unknown_after_reply"}:
+            assert checks == 2
         if recovers:
             assert polls == answer_poll + 1  # Drain the snapshot after native idle.
         assert sink.statuses()[-1] == expected
@@ -5307,7 +5327,7 @@ async def test_unreadable_child_cannot_strand_parent(
             result["metadata"]["createdAt"] = "2026-06-22T23:57:39Z"
             await reader._process_committed_step(
                 result,
-                on_pending_interaction=unexpected_interaction,
+                on_pending_interaction=_unexpected_interaction,
                 client=client,
                 session_id=_SESSION_ID,
                 cascade_id=_CASCADE_ID,
@@ -5579,7 +5599,15 @@ def test_subagent_schedule_matches_each_fired_timer_to_its_notification(
 
 @pytest.mark.parametrize(
     "scenario",
-    ["scheduled-wake", "late-mirror", "missing-notification", "daemon-cron", "planner-failure"],
+    [
+        "scheduled-wake",
+        "late-mirror",
+        "missing-notification",
+        "cancelled-timer",
+        "daemon-cron",
+        "planner-failure",
+        "teardown",
+    ],
 )
 async def test_mirror_keeps_polling_while_the_child_is_still_working(
     monkeypatch: pytest.MonkeyPatch,
@@ -5625,6 +5653,14 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
         snapshots = [fired, fired, [*waking, final]]
     elif scenario == "missing-notification":
         snapshots = [fired]
+    elif scenario == "cancelled-timer":
+        cancelled = {
+            **fired_timer,
+            "generic": {"result": {"payload": {"mode": "timer", "outcome": "cancelled"}}},
+        }
+        snapshots = [[prompt, cancelled, final]]
+    elif scenario == "teardown":
+        snapshots = [sleeping]
     elif scenario == "daemon-cron":
         daemon = {
             **timer,
@@ -5647,12 +5683,25 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
 
     def _status(_port: int) -> dict[str, Any]:
         # Native IDLE before the wake and just before the final reply becomes visible.
+        if scenario in {"scheduled-wake", "planner-failure", "teardown"}:
+            assert script.calls > 4, "a running timer must veto status checks"
         status = "RUNNING" if script.calls in (7, 9) else "IDLE"
         return {"trajectorySummaries": {"child-aaa": {"status": f"CASCADE_RUN_STATUS_{status}"}}}
 
+    parent = reader._ReaderState(seen=set(), interacted=set(), port=_PORT, turn_active=True)
+    paused = asyncio.Event()
+
+    async def _observe_parent(_seconds: float) -> None:
+        for _ in range(3):
+            await parent.observe_parent_idle(True, client, _SESSION_ID)
+        assert parent.turn_active
+        if scenario == "teardown":
+            paused.set()
+            await _never_returns()
+
     monkeypatch.setattr(reader, "get_trajectory_steps", _steps)
     monkeypatch.setattr(reader, "get_all_cascade_trajectories", _status)
-    monkeypatch.setattr(reader, "_sleep", _no_sleep)
+    monkeypatch.setattr(reader, "_sleep", _observe_parent)
     monkeypatch.setattr(
         reader, "_SUBAGENT_QUIESCENT_POLLS", 3 if scenario == "missing-notification" else 1
     )
@@ -5660,23 +5709,34 @@ async def test_mirror_keeps_polling_while_the_child_is_still_working(
 
     client, _captured = _subagent_client()
     async with client:
-        await asyncio.wait_for(
-            reader._mirror_subagent_cascade(
-                port=4242,
-                parent_cascade_id="parent",
-                child_cascade_id="child-aaa",
-                client=client,
-                child_session_id="conv_child_a",
-            ),
-            timeout=_MIRROR_HANG_GUARD_S,
+        await reader._process_committed_step(
+            _invoke_subagent_step(results=[{"conversationId": "child-aaa"}]),
+            client=client,
+            session_id=_SESSION_ID,
+            cascade_id="parent",
+            state=parent,
+            on_pending_interaction=_unexpected_interaction,
         )
+        mirror = parent.subagent_mirrors["child-aaa"]
+        if scenario == "teardown":
+            try:
+                await asyncio.wait_for(paused.wait(), timeout=_MIRROR_HANG_GUARD_S)
+            finally:
+                await reader._cancel_subagent_mirrors(parent)
+            assert mirror.cancelled()
+            assert sink.statuses() == ["running"]
+            return
+        await asyncio.wait_for(mirror, timeout=_MIRROR_HANG_GUARD_S)
+        assert parent.turn_active
+        assert parent.delegation is not None and not parent.delegation.pending
+        assert parent.delegation.failed == (scenario == "planner-failure")
 
     if scenario == "planner-failure":
         assert script.calls == 5
         assert sink.statuses() == ["running", "failed"]
         return
 
-    if scenario in ("missing-notification", "daemon-cron"):
+    if scenario in ("missing-notification", "cancelled-timer", "daemon-cron"):
         # An unmatched fired timer gets the quiet backstop. A daemon can outlive its caller.
         assert script.calls == (5 if scenario == "missing-notification" else 2)
         assert sink.statuses() == ["running", "idle"]

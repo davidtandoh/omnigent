@@ -189,11 +189,8 @@ _POST_RETRY_STATUS_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 _STATUS_RUNNING = "running"
 _STATUS_IDLE = "idle"
 # agy's OWN per-cascade run status, published in every ``GetAllCascadeTrajectories``
-# summary. This is the authoritative "is this turn over" signal — the step-type
-# close detection below only INFERS it, and every agy step type it does not know
-# about is a turn that never closes. Live-verified against agy 1.1.8: RUNNING both
-# while working AND for the whole time a permission gate is parked (75s observed),
-# so IDLE never means "waiting for the human".
+# summary. Idle describes activity. A delegated parent can still have more
+# text to post, and a child can be waiting for a scheduled wake.
 _CASCADE_RUN_STATUS_IDLE = "CASCADE_RUN_STATUS_IDLE"
 # Consecutive idle observations required before the backstop closes a turn. One
 # reading can catch the gap between delivering a turn and agy starting it.
@@ -750,8 +747,8 @@ def _is_turn_close_step(step: dict[str, object], *, close_on_reply: bool = True)
     A DONE planner with neither text nor a dispatch is therefore NOT treated as
     a close: that shape is indistinguishable from a streamed dispatch, and
     guessing wrong strands every streamed tool turn. The genuinely degenerate
-    turn is reconciled by the idle backstop (``_ReaderState.observe_parent_idle``), which
-    closes on agy's own cascade status one detector interval later.
+    turn is reconciled by ``_ReaderState.observe_parent_idle`` after consecutive
+    idle observations.
 
     Non-planner steps never close a turn here (a tool result is followed by a
     recovery/answer planner; closing on it would pre-empt that planner).
@@ -1883,7 +1880,7 @@ async def _register_subagent_child(
 
 
 async def _subagent_cascade_is_idle(port: int, child_cascade_id: str) -> bool | None:
-    """Return idle, running or unknown for a quiet child."""
+    """Return True for idle, False for active work or cancellation, and None if unknown."""
     try:
         body = await asyncio.to_thread(get_all_cascade_trajectories, port)
     except (httpx.HTTPError, ValueError) as exc:
@@ -1902,6 +1899,7 @@ async def _subagent_cascade_is_idle(port: int, child_cascade_id: str) -> bool | 
     if isinstance(summary, dict) and summary.get("status") in (
         "CASCADE_RUN_STATUS_RUNNING",
         "CASCADE_RUN_STATUS_BUSY",
+        "CASCADE_RUN_STATUS_CANCELING",
     ):
         return False
     return None
@@ -2047,6 +2045,8 @@ async def _mirror_subagent_cascade(
                     await _post_event(client, child_session_id, _status_event(_STATUS_FAILED))
                     return
             if not steps:
+                # Wait for a readable snapshot before requesting another status.
+                check_idle = False
                 await _sleep(_SUBAGENT_POLL_INTERVAL_S)
                 continue
             schedule_state = _subagent_schedule_state(steps)
