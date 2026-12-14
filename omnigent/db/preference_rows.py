@@ -49,23 +49,30 @@ def upsert_preference_row(session: Session, *, user_id: str, key: str, value: st
     session.execute(stmt)
 
 
-def lock_preference_value(session: Session, *, user_id: str, key: str, initial: str) -> bytes:
-    """Lock a preference and return its stored bytes, initializing a missing row."""
+def insert_preference_row_if_missing(
+    session: Session, *, user_id: str, key: str, value: str
+) -> None:
+    """Insert a preference in one statement, keeping any value already stored."""
     values = {
         "workspace_id": current_workspace_id(),
         "user_id": user_id,
         "key": key,
-        "value": initial,
+        "value": value,
     }
     dialect = session.get_bind().dialect.name
-    statement: Insert
+    stmt: Insert
     if dialect == "mysql":
-        statement = mysql_insert(SqlPreference).values(**values).on_duplicate_key_update(key=key)
+        stmt = mysql_insert(SqlPreference).values(**values).on_duplicate_key_update(key=key)
     elif dialect == "sqlite":
-        statement = sqlite_insert(SqlPreference).values(**values).on_conflict_do_nothing()
+        stmt = sqlite_insert(SqlPreference).values(**values).on_conflict_do_nothing()
     else:
-        statement = pg_insert(SqlPreference).values(**values).on_conflict_do_nothing()
-    session.execute(statement)
+        stmt = pg_insert(SqlPreference).values(**values).on_conflict_do_nothing()
+    session.execute(stmt)
+
+
+def lock_preference_value(session: Session, *, user_id: str, key: str, initial: str) -> bytes:
+    """Lock a preference and return its stored bytes, initializing a missing row."""
+    insert_preference_row_if_missing(session, user_id=user_id, key=key, value=initial)
     return session.execute(
         select(type_coerce(SqlPreference.value, LargeBinary))
         .where(

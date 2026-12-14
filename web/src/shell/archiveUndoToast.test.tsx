@@ -82,12 +82,14 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  // Unmount before dismissing so Sonner doesn't schedule an uncancelled
+  // exit-animation setTimeout that can fire after jsdom teardown.
+  cleanup();
   resetArchiveUndoBatchForTests();
   await act(async () => {
     toast.dismiss();
     await vi.runOnlyPendingTimersAsync();
   });
-  cleanup();
   vi.clearAllTimers();
   vi.useRealTimers();
 });
@@ -173,6 +175,10 @@ describe("showArchiveUndoToast", () => {
       fireEvent.click(screen.getByRole("button", { name: "View archived" }));
     });
     expect(navigate).toHaveBeenCalledWith("/settings/archived");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(screen.queryByText(/^Archived/)).not.toBeInTheDocument();
   });
 
   it("bounds the merged pill by an absolute deadline instead of resetting it", async () => {

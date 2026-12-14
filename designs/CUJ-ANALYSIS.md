@@ -280,7 +280,7 @@ React app under `web/src/` (note: renamed from `ap-web/` upstream). TUI/REPL und
   inline (`InlineTerminalsSection.tsx`). [→ 2.C]
 - **Subagents rail** — `shell/SubagentsPanel.tsx`, `hooks/useChildSessions.ts`; tree by depth; click to navigate;
   manual create via `AddAgentDialog.tsx`. [→ 2.F]
-- **Change model / harness** — `/model` & `/effort` slash commands
+- **Switch agent / model / harness** — `SwitchAgentDialog.tsx`; `/model` & `/effort` slash commands
   (`SlashCommandMenu.tsx`); harness selector in NewChatDialog (localStorage per agent, `lib/modePreferences.ts`).
 - **Settings** — theme, keyboard shortcuts, account/password (`accounts_enabled`), archived sessions.
 - **Policies page** — `pages/PoliciesPage.tsx` (`/policies`, admin). [→ 2.D]

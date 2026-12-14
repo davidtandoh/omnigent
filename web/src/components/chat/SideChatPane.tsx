@@ -1,3 +1,5 @@
+import { isTempConvId } from "@/lib/tempConversationId";
+import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/ChatPullRequestReferenceScope";
 import { SelectionPopup } from "./SelectionPopup";
 import { EditSentMessageContext, useEditSentMessage } from "./editSentMessage";
 import { SideChatSettings } from "./SideChatSettings";
@@ -9,14 +11,21 @@ import {
   useReducer,
   useRef,
   useState,
-  type ClipboardEvent,
-  type KeyboardEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
 import { MessagesSquareIcon, TriangleAlertIcon } from "lucide-react";
 import { toast } from "sonner";
 import { useIsMutating, useQueryClient } from "@tanstack/react-query";
+import { orderedTranscriptItemIds } from "@/lib/blocks";
 import { getCurrentAuthorId } from "@/lib/identity";
+import type {
+  ComposerKeyboardEvent,
+  ComposerPasteEvent,
+  ComposerTextTarget,
+} from "@/components/composer/engine/composerInput";
+import { cn } from "@/lib/utils";
+import { LEVEL_OWNER } from "@/lib/permissionsApi";
 import {
   type Bubble,
   type BubbleCache,
@@ -33,6 +42,7 @@ import {
   reorderCommittedRequestElicitations,
   shouldShowWorkingIndicator,
   stripGatedSubagentRoutingChips,
+  buildRateLimitedBubbles,
   withUncommittedUserBubbles,
 } from "@/components/chat/chatBubbleParts";
 import {
@@ -42,7 +52,15 @@ import {
   type ComposerKeyIntent,
 } from "@/components/composer/ChatComposer";
 import { ComposerAddMenu } from "@/components/composer/ComposerAddMenu";
+import { ComposerContextRing, contextUsedPercent } from "@/components/composer/ComposerContextRing";
+import {
+  COMPOSER_TAIL_INPUT_ID,
+  composerTargetElement,
+  isComposerInput,
+} from "@/components/composer/engine/composerInput";
+import { useRequestedComposerEngine } from "@/components/composer/engine/composerEnginePolicy";
 import { ComposerMicButton, type ComposerMicButtonHandle } from "@/components/ComposerMicButton";
+import { FileMentionMenu } from "@/components/FileMentionMenu";
 import {
   BUILTIN_SLASH_COMMANDS,
   SlashCommandMenu,
@@ -70,21 +88,36 @@ import {
   useChatStore,
 } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
+import { RunnerStartingIndicator, SandboxActionBanner } from "@/pages/ChatIndicators";
 import { QueuedMessagesStrip } from "@/pages/QueuedMessagesStrip";
+import { DesignOutboxStrip } from "@/components/BrowserPane/designTools/LazyDesignOutboxStrip";
 import { readAlwaysSteer } from "@/lib/alwaysSteerPreferences";
-import { shouldQueueSend } from "@/lib/messageQueue";
+import { type ComposerSendOptions, shouldQueueSend } from "@/lib/messageQueue";
 import { attachmentAccept, clipboardFiles, validateAttachments } from "@/lib/attachments";
 import { insertPastedText } from "@/lib/composerText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
 import { useAutoGrowTextarea } from "@/hooks/useAutoGrowTextarea";
 import { useDictationInsert } from "@/hooks/useDictationInsert";
+import { useDismissOnEscape } from "@/hooks/useDismissOnEscape";
 import { useSession } from "@/hooks/useSession";
 import type { Session } from "@/lib/types";
+import { useChildSessions } from "@/hooks/useChildSessions";
+import { useMentionBrowser } from "@/hooks/useMentionBrowser";
+import { useMentionListings } from "@/hooks/useMentionListings";
+import { useWorkspaceEnvironment } from "@/hooks/useWorkspaceChangedFiles";
 import { useSkills } from "@/hooks/useSkills";
+import { useTypeToComposer } from "@/hooks/useTypeToComposer";
 import { useSlashCompletion } from "@/hooks/useSlashCompletion";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useSessionFileMentions } from "@/hooks/useSessionFileMentions";
 import { skillInvocationPrefix } from "@/lib/harnessSetup";
+import {
+  nativeShellHarness,
+  ownerOnlyShellHarness,
+  useComposerHighlight,
+  usePublishComposerCommands,
+} from "@/components/composer/composerHighlight";
 import { isNativeTerminalSession } from "@/lib/nativeCodingAgents";
 import { isPermissionModeCycleKey } from "@/lib/permissionModeCycle";
 import {
@@ -108,14 +141,17 @@ import {
 } from "@/lib/outgoingComposerMessage";
 import {
   composerInlineMentions,
+  detectMentionAt,
   mergeTaggedDrafts,
   presentTaggedMentions,
   recallFileMentions,
   recallSessionMentions,
+  type MentionState,
   type TaggedMentions,
 } from "@/lib/composerMentions";
 import { clearLocalReviewContexts } from "@/lib/localReviewContext";
 import {
+  getSessionDraft,
   setSessionMentions,
   useSessionMentions,
   useSessionReviewComments,
@@ -209,10 +245,12 @@ function recallGridQueuedDraft(message: Pick<QueuedMessage, "text" | "replyDraft
 const TEXT_INPUT_TYPES = new Set(["text", "search", "email", "url", "password", "number", "tel"]);
 
 /** A text field other than `own`: typing there must not be interrupted by a focus request. */
-function isOtherTextInput(target: EventTarget | null, own: HTMLElement | null): boolean {
-  if (!(target instanceof HTMLElement) || target === own) return false;
+function isOtherTextInput(target: EventTarget | null, own: ComposerTextTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (own !== null && target === composerTargetElement(own)) return false;
   if (target instanceof HTMLInputElement) return TEXT_INPUT_TYPES.has(target.type);
   return (
+    isComposerInput(target) ||
     target instanceof HTMLTextAreaElement ||
     target.matches('[contenteditable]:not([contenteditable="false"])')
   );
@@ -250,10 +288,23 @@ interface GridComposerSlots {
   cyclePermissionMode?: () => boolean;
 }
 
+const NO_TAGGED_MENTIONS: TaggedMentions = { files: [], sessions: [] };
+
 // Accurate for every harness: a side chat is a fork that stays out of the main
 // thread. It is NOT reliably ephemeral — a non-Codex side chat is a persisted
 // fork (hidden from the sidebar), so the copy doesn't promise it disappears.
 const EMPTY_STATE_BODY = "Ask a question here without affecting the main conversation.";
+
+/** A side chat's own session: its links and `#123` act for it, and its PR links read through its host. */
+function SideChatScopes({ childId, children }: { childId: string; children: ReactNode }) {
+  return (
+    <ConversationScopeContext.Provider value={childId}>
+      <ChatPullRequestReferenceScope sessionId={isTempConvId(childId) ? null : childId}>
+        {children}
+      </ChatPullRequestReferenceScope>
+    </ConversationScopeContext.Provider>
+  );
+}
 
 /**
  * A scoped chat surface for a side-chat, rendered as a Workspace-rail tab beside
@@ -276,17 +327,26 @@ export function SideChatPane({
   childId,
   selectionParentId,
   onStart,
+  pendingHarness,
   readOnly: restoredReadOnly = false,
   fullSession = false,
+  evenComposerPadding = false,
+  transcriptTopInset,
   gridComposer,
 }: {
   childId: string;
   selectionParentId?: string;
   onStart?: (text: string) => Promise<void>;
+  /** A pending tab's parent harness, which its fork runs. */
+  pendingHarness?: string | null;
   /** Show the transcript without a composer when the viewer cannot edit. */
   readOnly?: boolean;
   /** Display an existing session with its complete history and scoped composer. */
   fullSession?: boolean;
+  /** Space below the composer matches its sides, for a pane that frames it on all edges. */
+  evenComposerPadding?: boolean;
+  /** Extra room above the transcript, as a CSS length, for a header laid over it. */
+  transcriptTopInset?: string;
   /**
    * A grid cell's composer: one row tall, with the cell session's controls. It sends
    * the session's shared draft (tags, review comments) as the full-screen composer does.
@@ -329,9 +389,11 @@ export function SideChatPane({
   const state = useConversationEntryState(pending ? null : childId);
   const {
     blocks,
+    loadedItemIds,
     activeResponse,
     interruptedResponseIds,
     pendingUserMessages,
+    failedUploads,
     failedInputs,
     subagentRoutingOverride,
     sessionStatus,
@@ -443,6 +505,9 @@ export function SideChatPane({
   }, [blocks, inherited, filterHistory, copiedIdPrefix, awaitingRule]);
 
   const bubbleCacheRef = useRef<BubbleCache>(createBubbleCache());
+  const allQueuedMessages = useChatStore((s) => s.queuedMessages);
+  const steerQueuedMessage = useChatStore((s) => s.steerMessage);
+  const dequeueQueuedMessage = useChatStore((s) => s.dequeueMessage);
   const bubbles = useMemo<Bubble[]>(() => {
     const committed = stripGatedSubagentRoutingChips(
       reorderCommittedRequestElicitations(
@@ -457,18 +522,36 @@ export function SideChatPane({
       subagentRoutingOverride,
     );
     // A session opened in a grid shows its undelivered startup messages too.
-    return withUncommittedUserBubbles(
-      committed,
-      pendingUserMessages,
-      failedInputs,
-      getCurrentAuthorId(),
-    );
+    // Inherited items stay as invisible anchors even when their bubbles are hidden.
+    const author = getCurrentAuthorId();
+    return [
+      ...withUncommittedUserBubbles(
+        committed,
+        pendingUserMessages,
+        failedInputs,
+        author,
+        failedUploads,
+        failedInputs.length > 0 ? orderedTranscriptItemIds(loadedItemIds, visibleBlocks) : [],
+      ),
+      // Sends a rate limit refused wait to go again where they were sent, after the rest.
+      ...buildRateLimitedBubbles(
+        allQueuedMessages.filter((m) => m.conversationId === childId),
+        author,
+        { retry: steerQueuedMessage, remove: dequeueQueuedMessage },
+      ),
+    ];
   }, [
     visibleBlocks,
+    loadedItemIds,
     activeResponse,
     interruptedResponseIds,
     pendingUserMessages,
+    failedUploads,
     failedInputs,
+    allQueuedMessages,
+    childId,
+    steerQueuedMessage,
+    dequeueQueuedMessage,
     subagentRoutingOverride,
     sessionStatus,
   ]);
@@ -479,6 +562,16 @@ export function SideChatPane({
     (starting || computeIsTurnActive(sessionStatus, state.status === "streaming"));
   // Background shells can outlive the child's turn; the indicator shows them.
   const showsBackgroundTasks = (!readOnly || fullSession) && state.backgroundTaskCount > 0;
+  // A full session shows its sandbox launch as the session page does: the stage, not
+  // Working, shows a send waiting on the sandbox, and a failed launch replaces Working.
+  const launch = fullSession ? state.sandboxStatus : null;
+  const launchInFlight = launch !== null && launch.stage !== "failed";
+  const showsWorkingRow =
+    launch?.stage !== "failed" &&
+    shouldShowWorkingIndicator(
+      (launchInFlight ? computeIsWorking(sessionStatus) : showsWorking) || showsBackgroundTasks,
+      bubbles,
+    );
   // Native interruption needs an observed turn; local streaming can start before one exists.
   const interruptReady =
     !usesNativeSideChatFork(sessionHarness) || activeResponse?.state === "streaming";
@@ -487,6 +580,7 @@ export function SideChatPane({
   // follows the tail again. A side chat is short and non-virtualized, so a
   // bottom sentinel scrolled on each change is enough.
   const transcriptRef = useRef<HTMLDivElement>(null);
+  const paneRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
@@ -540,13 +634,25 @@ export function SideChatPane({
   };
 
   return (
-    <ConversationScopeContext.Provider value={childId}>
+    <SideChatScopes childId={childId}>
       {/* Keys pressed in here belong to the side chat, not the parent's question. */}
-      <div className="side-chat-backdrop flex h-full min-h-0 flex-col" data-side-chat-pane="">
+      {/* Focusable, so a click in a side chat's transcript keeps the keyboard in it. */}
+      <div
+        ref={paneRef}
+        tabIndex={fullSession ? undefined : -1}
+        className={cn(
+          "side-chat-backdrop flex h-full min-h-0 flex-col",
+          !fullSession && "outline-none",
+        )}
+        data-side-chat-pane=""
+      >
         {replaceDraftDialog}
         <div
           ref={transcriptRef}
           className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 py-4"
+          style={
+            transcriptTopInset ? { paddingTop: `calc(1rem + ${transcriptTopInset})` } : undefined
+          }
           onScroll={(event) => {
             const node = event.currentTarget;
             followTail.current = node.scrollHeight - node.scrollTop - node.clientHeight < 64;
@@ -588,6 +694,8 @@ export function SideChatPane({
             <p role="status" className="m-auto text-sm text-muted-foreground">
               Loading session…
             </p>
+          ) : isEmpty && launch !== null ? (
+            <RunnerStartingIndicator variant="hero" status={launch} />
           ) : isEmpty ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
               <MessagesSquareIcon className="size-6 text-muted-foreground" />
@@ -613,14 +721,21 @@ export function SideChatPane({
                   />
                 ))}
               </EditSentMessageContext.Provider>
-              <WorkingIndicatorRow
-                key={childId}
-                show={shouldShowWorkingIndicator(showsWorking || showsBackgroundTasks, bubbles)}
-              />
+              <WorkingIndicatorRow key={childId} show={showsWorkingRow} />
+              {!showsWorkingRow && launch !== null && (
+                <RunnerStartingIndicator variant="row" status={launch} />
+              )}
               <div ref={bottomRef} />
             </div>
           )}
         </div>
+        {launch !== null && (
+          // A full session's composer is hidden when read-only, so the banner keeps its own gap.
+          <SandboxActionBanner
+            conversationId={childId}
+            className={cn("mx-3 shrink-0", readOnly && "mb-3")}
+          />
+        )}
         {!readOnly && !starting && (
           <SelectionPopup
             containerRef={transcriptRef}
@@ -632,17 +747,27 @@ export function SideChatPane({
             }}
           />
         )}
+        {readOnly && !pending && (
+          <SideChatCommandsPublisher
+            childId={childId}
+            harness={sessionHarness}
+            session={session}
+            fullSession={fullSession}
+          />
+        )}
         {(!fullSession || !readOnly) && (
-          <div className="shrink-0 px-3 pt-3 pb-5">
+          <div className={cn("shrink-0 px-3 pt-3", evenComposerPadding ? "pb-3" : "pb-5")}>
             {readOnly ? (
               <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-center text-sm text-muted-foreground">
                 This side chat has ended and can’t be continued.
               </p>
             ) : (
               <SideChatComposer
+                paneRef={paneRef}
                 fullSession={fullSession}
                 childId={childId}
                 harness={sessionHarness}
+                pendingHarness={pendingHarness}
                 session={session}
                 settingsSession={pending ? draftSource : session}
                 agentId={boundAgentId}
@@ -659,8 +784,147 @@ export function SideChatPane({
           </div>
         )}
       </div>
-    </ConversationScopeContext.Provider>
+    </SideChatScopes>
   );
+}
+
+/**
+ * The side chat's own context ring, shown only when its usage differs from the
+ * main chat's ring beside it (a fresh fork shares the parent's context).
+ */
+function SideChatContextRing({ childId }: { childId: string }) {
+  const { contextWindow, tokensUsed } = useConversationEntryState(childId);
+  const mainUsedPercent = useChatStore((s) => contextUsedPercent(s.contextWindow, s.tokensUsed));
+  const usedPercent = contextUsedPercent(contextWindow, tokensUsed);
+  if (usedPercent === null || usedPercent === mainUsedPercent) return null;
+  return (
+    <ComposerContextRing contextWindow={contextWindow} tokensUsed={tokensUsed} className="mx-1" />
+  );
+}
+
+interface SideChatCommandCatalogOptions {
+  childId: string;
+  harness: string | null | undefined;
+  session: Session | null | undefined;
+  fullSession: boolean;
+  pending: boolean;
+  enabled: boolean;
+  starting: boolean;
+}
+
+/** The commands and skills a side chat offers, for its composer and its sent bubbles. */
+function useSideChatCommandCatalog({
+  childId,
+  harness,
+  session,
+  fullSession,
+  pending,
+  enabled,
+  starting,
+}: SideChatCommandCatalogOptions) {
+  const nativeSession = isNativeTerminalSession({ harness, labels: session?.labels });
+  // A generic side chat has no host/workspace of its own: it forks the parent and
+  // runs in the parent's workspace. Discover skills against the parent (the same
+  // catalog the main composer shows); the hostless child always reads unavailable.
+  const parentId = fullSession
+    ? childId
+    : nativeSession
+      ? null
+      : parentIdFromLabels(session?.labels);
+  const { session: parentSession, isLoading: parentLoading } = useSession(parentId);
+  const {
+    skills,
+    skillsStatus,
+    refetch: refreshSkills,
+  } = useSkills({
+    target:
+      !pending && parentId !== null && parentSession?.hostId && parentSession.workspace
+        ? {
+            sessionId: parentId,
+            scope: {
+              hostId: parentSession.hostId,
+              harness: parentSession.harness,
+              workspace: parentSession.workspace,
+              agentId: parentSession.agentId,
+              subAgentName: parentSession.subAgentName,
+            },
+          }
+        : null,
+    enabled,
+    // A still-loading parent lookup has no target yet; treat it as discovery in
+    // flight so a quickly typed /skill is held, not sent to the agent as plaintext.
+    starting: starting || (parentId !== null && parentLoading),
+  });
+  const skillPrefix = skillInvocationPrefix(harness);
+  const sideChatBuiltins = useMemo<Record<string, string>>(() => {
+    const builtins: Record<string, string> = {};
+    if (!nativeSession) builtins["/help"] = BUILTIN_SLASH_COMMANDS["/help"];
+    return builtins;
+  }, [nativeSession]);
+  // A skill whose command exactly matches a built-in can never run (the built-in
+  // wins), so drop it to keep the menu's labels aligned with what submitting runs.
+  const routableSkills = useMemo(
+    () => skills.filter((skill) => !Object.hasOwn(sideChatBuiltins, `${skillPrefix}${skill.name}`)),
+    [skills, skillPrefix, sideChatBuiltins],
+  );
+  const skillCommands = useMemo(
+    () =>
+      Object.fromEntries(
+        routableSkills.map((skill) => [`${skillPrefix}${skill.name}`, skillMenuDescription(skill)]),
+      ),
+    [routableSkills, skillPrefix],
+  );
+  const skillLabels = useMemo(
+    () => skillDisplayNames(routableSkills, skillPrefix),
+    [routableSkills, skillPrefix],
+  );
+  const menuCommands = useMemo(
+    () => ({ ...sideChatBuiltins, ...skillCommands }),
+    [sideChatBuiltins, skillCommands],
+  );
+  return {
+    nativeSession,
+    skillsStatus,
+    refreshSkills,
+    skillPrefix,
+    sideChatBuiltins,
+    skillCommands,
+    skillLabels,
+    menuCommands,
+  };
+}
+
+/**
+ * Publishes an ended side chat's catalog while its transcript shows, so its sent commands keep
+ * their tint after the composer that published it unmounts.
+ */
+function SideChatCommandsPublisher({
+  childId,
+  harness,
+  session,
+  fullSession,
+}: {
+  childId: string;
+  harness: string | null | undefined;
+  session: Session | null | undefined;
+  fullSession: boolean;
+}) {
+  const { menuCommands } = useSideChatCommandCatalog({
+    childId,
+    harness,
+    session,
+    fullSession,
+    pending: false,
+    enabled: true,
+    starting: false,
+  });
+  const menuCommandNames = useMemo(() => Object.keys(menuCommands), [menuCommands]);
+  usePublishComposerCommands(
+    childId,
+    menuCommandNames,
+    session ? nativeShellHarness(harness, session.permissionLevel ?? null) : null,
+  );
+  return null;
 }
 
 /**
@@ -671,9 +935,11 @@ export function SideChatPane({
  * The draft is kept if creation fails.
  */
 function SideChatComposer({
+  paneRef,
   fullSession,
   childId,
   harness,
+  pendingHarness = null,
   session,
   settingsSession,
   agentId,
@@ -686,9 +952,12 @@ function SideChatComposer({
   onSend,
   gridComposer,
 }: {
+  /** The side chat around this composer: typing there after a click comes here. */
+  paneRef: RefObject<HTMLElement | null>;
   fullSession: boolean;
   childId: string;
   harness: string | null | undefined;
+  pendingHarness?: string | null;
   session: Session | null | undefined;
   settingsSession: Session | null | undefined;
   agentId: string | null;
@@ -733,8 +1002,7 @@ function SideChatComposer({
     () => allQueuedMessages.filter((message) => message.conversationId === childId),
     [allQueuedMessages, childId],
   );
-  // Grid cells queue like the full-screen composer; other full sessions wait for the turn to end.
-  const queues = !pending && (!fullSession || gridCell);
+  const queues = !pending;
   useEffect(() => {
     if (queues && queuedMessages.length > 0 && !settingsSaving) maybeFlushQueuedHead(childId);
   }, [queues, queuedMessages, busy, agentId, childId, maybeFlushQueuedHead, settingsSaving]);
@@ -826,8 +1094,14 @@ function SideChatComposer({
   );
   const [interrupting, setInterrupting] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const tailTextareaRef = useRef<HTMLTextAreaElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const tailTextareaRef = useRef<ComposerTextTarget | null>(null);
+  // Held as state too, so an engine switch that replaces the input re-binds the highlight mirror.
+  const [tailTextareaNode, setTailTextareaNode] = useState<ComposerTextTarget | null>(null);
+  const bindTailTextarea = useCallback((element: ComposerTextTarget | null) => {
+    tailTextareaRef.current = element;
+    setTailTextareaNode(element);
+  }, []);
+  const textareaRef = useRef<ComposerTextTarget | null>(null);
   const voiceEditsRef = useRef(
     new Map<string | null, { before: string; after: string; quoteIds: Set<string> }>(),
   );
@@ -873,6 +1147,11 @@ function SideChatComposer({
   // busy, so sending alone never disables the mic to auto-stop it.
   const micRef = useRef<ComposerMicButtonHandle>(null);
   const dictation = useDictationInsert(activeText, setActiveText, textareaRef);
+  const composerEngine = useRequestedComposerEngine();
+  // An engine switch replaces every input; keep the active one current even without focus.
+  const rebindActiveInput = useCallback((target: ComposerTextTarget) => {
+    textareaRef.current = target;
+  }, []);
 
   // This tab's seeded text: on a pending tab the "Ask in side chat" selection
   // to QUOTE, on a live tab the `/side` question to SEND.
@@ -912,6 +1191,11 @@ function SideChatComposer({
   }, [autoSend, agentId, send, childId, clearSideChatDraft, refreshLabels, settingsSaving]);
 
   const ready = (pending ? !starting : agentId !== null) && !settingsSaving;
+  // A full session (a grid cell, a project or workflow panel) keeps its own keyboard handling.
+  useTypeToComposer(() => tailTextareaRef.current?.focus(), paneRef, {
+    enabled: ready && !fullSession,
+    whenNothingFocused: false,
+  });
   // A tab opened from a "+" is ready to type without a click. A live fork's
   // input stays disabled until the child's agent binding arrives, so wait for it.
   const autoFocus = composer?.autoFocus === true;
@@ -926,7 +1210,7 @@ function SideChatComposer({
     // this pane mounted; leave that field alone and just drop the request.
     const input = tailTextareaRef.current;
     const active = document.activeElement;
-    if (input && active !== input && !isOtherTextInput(active, input)) {
+    if (input && composerTargetElement(input) !== active && !isOtherTextInput(active, input)) {
       input.focus();
       // Continue a restored draft from its end, not before its first word.
       input.setSelectionRange(input.value.length, input.value.length);
@@ -953,11 +1237,7 @@ function SideChatComposer({
     ...quotes.map((replyQuote) => replyQuote.before),
   ]);
   const sendContext: ComposerSendContext = {
-    mentions: composerInlineMentions(
-      sharedTags?.files ?? [],
-      sharedTags?.sessions ?? [],
-      harness ?? null,
-    ),
+    mentions: composerInlineMentions(sharedTags ?? { files: [], sessions: [] }, harness ?? null),
     reviewComments,
   };
   const addFiles = (incoming: File[]) => {
@@ -965,7 +1245,7 @@ function SideChatComposer({
     errors.forEach((message) => toast.error(message));
     if (accepted.length) setFiles((current) => [...current, ...accepted]);
   };
-  const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+  const onPaste = (event: ComposerPasteEvent) => {
     const pasted = clipboardFiles(event.clipboardData);
     if (!pasted.length) {
       insertPastedText(event);
@@ -984,66 +1264,79 @@ function SideChatComposer({
   const isMobile = useIsMobileViewport();
   const [inputFocused, setInputFocused] = useState(false);
   const [commandNotice, setCommandNotice] = useState<string | null>(null);
-  const nativeSession = isNativeTerminalSession({ harness, labels: session?.labels });
-  // A generic side chat has no host/workspace of its own: it forks the parent and
-  // runs in the parent's workspace. Discover skills against the parent (the same
-  // catalog the main composer shows); the hostless child always reads unavailable.
-  const parentId = fullSession
-    ? childId
-    : nativeSession
-      ? null
-      : parentIdFromLabels(session?.labels);
-  const { session: parentSession, isLoading: parentLoading } = useSession(parentId);
-  const {
-    skills,
-    skillsStatus,
-    refetch: refreshSkills,
-  } = useSkills({
-    target:
-      !pending && parentId !== null && parentSession?.hostId && parentSession.workspace
-        ? {
-            sessionId: parentId,
-            scope: {
-              hostId: parentSession.hostId,
-              harness: parentSession.harness,
-              workspace: parentSession.workspace,
-              agentId: parentSession.agentId,
-              subAgentName: parentSession.subAgentName,
-            },
-          }
-        : null,
-    enabled: !pending && ready,
-    // A still-loading parent lookup has no target yet; treat it as discovery in
-    // flight so a quickly typed /skill is held, not sent to the agent as plaintext.
-    starting: starting || (parentId !== null && parentLoading),
+  useDismissOnEscape(commandNotice !== null, () => setCommandNotice(null));
+  // A grid cell's "@" picker: the full-screen composer's menu over the cell's session.
+  // Side chats never open it, so their listing queries stay off.
+  const [typedMention, setTypedMention] = useState<MentionState | null>(null);
+  // A send or an edit can change the text under an open "@", which then closes its menu.
+  const mention =
+    typedMention !== null &&
+    text.slice(typedMention.start, typedMention.end) === `@${typedMention.query}`
+      ? typedMention
+      : null;
+  const { children: cellChildren } = useChildSessions(gridCell ? childId : null);
+  const fileMentionsEnabled = useSessionFileMentions(childId, harness, session?.hostId, gridCell);
+  // A cell's root listing waits on the workspace environment, as the all-files query does.
+  const environment = useWorkspaceEnvironment(gridCell ? childId : undefined, {
+    enabled: fileMentionsEnabled,
   });
-  const skillPrefix = skillInvocationPrefix(harness);
-  const sideChatBuiltins = useMemo<Record<string, string>>(() => {
-    const builtins: Record<string, string> = {};
-    if (!nativeSession) builtins["/help"] = BUILTIN_SLASH_COMMANDS["/help"];
-    return builtins;
-  }, [nativeSession]);
-  // A skill whose command exactly matches a built-in can never run (the built-in
-  // wins), so drop it to keep the menu's labels aligned with what submitting runs.
-  const routableSkills = useMemo(
-    () => skills.filter((skill) => !Object.hasOwn(sideChatBuiltins, `${skillPrefix}${skill.name}`)),
-    [skills, skillPrefix, sideChatBuiltins],
-  );
-  const skillCommands = useMemo(
-    () =>
-      Object.fromEntries(
-        routableSkills.map((skill) => [`${skillPrefix}${skill.name}`, skillMenuDescription(skill)]),
-      ),
-    [routableSkills, skillPrefix],
-  );
-  const skillLabels = useMemo(
-    () => skillDisplayNames(routableSkills, skillPrefix),
-    [routableSkills, skillPrefix],
-  );
-  const menuCommands = useMemo(
-    () => ({ ...sideChatBuiltins, ...skillCommands }),
-    [sideChatBuiltins, skillCommands],
-  );
+  const { mentionDir, mentionFilter, mentionEntries, sessionEntries, mentionListingPending } =
+    useMentionListings({
+      conversationId: gridCell ? childId : null,
+      enabled: fileMentionsEnabled,
+      mention,
+      subagents: cellChildren,
+      environmentLoading: environment.isLoading,
+    });
+  const {
+    mentionIndex,
+    mentionOpen,
+    sessionMenu,
+    attachMention,
+    openMentionDir,
+    attachSession,
+    handleKeyDown: handleMentionKeyDown,
+    handleTokenBackspace,
+    dismiss: dismissMention,
+  } = useMentionBrowser({
+    mention,
+    setMention: setTypedMention,
+    mentionEntries,
+    sessionEntries,
+    text,
+    setText,
+    textareaRef,
+    isMobile,
+    tags: gridCell
+      ? {
+          mentions: sessionMentions ?? NO_TAGGED_MENTIONS,
+          updateMentions: (update) =>
+            setSessionMentions(
+              childId,
+              update(getSessionDraft(childId)?.mentions ?? NO_TAGGED_MENTIONS),
+            ),
+        }
+      : undefined,
+  });
+  const mentionMenuOpen = mentionOpen || mentionListingPending;
+  const {
+    nativeSession,
+    skillsStatus,
+    refreshSkills,
+    skillPrefix,
+    sideChatBuiltins,
+    skillCommands,
+    skillLabels,
+    menuCommands,
+  } = useSideChatCommandCatalog({
+    childId,
+    harness,
+    session,
+    fullSession,
+    pending,
+    enabled: !pending && ready,
+    starting,
+  });
   // /help lists what this side chat offers; shown locally, never sent as a turn.
   const showHelp = useCallback(() => {
     const lines = Object.entries(menuCommands).map(([name, desc]) => `${name} — ${desc}`);
@@ -1088,13 +1381,46 @@ function SideChatComposer({
       inputFocused &&
       !pending &&
       !nativeSession &&
+      !mentionMenuOpen &&
       !carriesMessageContext({ quotes, text }, files, sendContext),
     onSelect: applyMenuSelection,
     onTabComplete: completeMenuSelection,
     clearText: () => setText(""),
   });
-  // Like the main composer, a draft turns Interrupt into Send; a grid cell queues its draft.
-  const showInterrupt = !pending && busy && ((fullSession && !gridCell) || !canSend);
+  const menuCommandNames = useMemo(() => Object.keys(menuCommands), [menuCommands]);
+  // Codex forks from a `/side` message, so its pending text never reaches the shell; other
+  // forks send it as the child's first message. Only the root's owner starts a side chat.
+  // A live tab's null level means owner, so wait for the snapshot before codex's owner-only `!`.
+  const nativeShell = pending
+    ? usesNativeSideChatFork(pendingHarness)
+      ? null
+      : nativeShellHarness(pendingHarness, LEVEL_OWNER)
+    : session
+      ? nativeShellHarness(harness, session.permissionLevel ?? null)
+      : null;
+  const outgoingText = isSlashCommandText(text) ? text.trim() : text.trimEnd();
+  const highlight = useComposerHighlight({
+    value: text,
+    commandNames: menuCommandNames,
+    enabled: quotes.length === 0 && files.length === 0,
+    // Files go out as separate blocks, so the message is no longer a lone `!` text.
+    shellEnabled: files.length === 0,
+    nativeShell,
+    refusedNativeShell:
+      pending || !session ? null : ownerOnlyShellHarness(harness, session.permissionLevel ?? null),
+    // Classify what is sent: trimmed, and in a grid cell with review comments appended.
+    classifyValue: gridCell
+      ? buildOutgoingMessage({ quotes, text }, outgoingText, sendContext).text
+      : serializeReplyDraft({ quotes, text: outgoingText }),
+    // Tagged mentions aren't painted as pills here.
+    mentionTokens: [],
+    textareaRef: tailTextareaRef,
+    textareaNode: tailTextareaNode,
+    sendContext: { ...sendContext, quotes },
+  });
+  usePublishComposerCommands(childId, menuCommandNames, nativeShell);
+  // Like the main composer, a draft turns Interrupt into Send.
+  const showInterrupt = !pending && busy && !canSend;
 
   const interruptSideChat = () => {
     if (interrupting || !interruptReady) return;
@@ -1104,20 +1430,22 @@ function SideChatComposer({
       .finally(() => setInterrupting(false));
   };
 
-  const submit = ({ allowWhileBusy = false }: { allowWhileBusy?: boolean } = {}) => {
+  const submit = ({ queue = false }: ComposerSendOptions = {}) => {
     if (settingsSavePending()) return;
-    const trimmed = isSlashCommandText(text) ? text.trim() : text.trimEnd();
+    const trimmed = outgoingText;
+    const refused = () => {
+      if (highlight.refusal === null) return false;
+      setCommandNotice(highlight.refusal);
+      return true;
+    };
     if (pending) {
-      if (!canSend || starting || !onStart) return;
+      if (!canSend || starting || !onStart || refused()) return;
       endVoiceTake();
       // Keep the text so a failed fork can be retried without re-typing.
       void onStart(serializeReplyDraft({ quotes, text: trimmed }));
       return;
     }
-    // A grid cell queues or steers its send while the session works; other full sessions wait.
-    // A voice send (allowWhileBusy) never interrupts the running turn.
-    if ((busy && fullSession && !gridCell && !allowWhileBusy) || !canSend || agentId === null)
-      return;
+    if (!canSend || agentId === null || refused()) return;
     // On in-process harnesses /help and skills resolve locally; native TUIs
     // (claude-native, codex-native) read the text themselves, and a quote, attachment,
     // tag or review comment is always an ordinary message.
@@ -1172,7 +1500,7 @@ function SideChatComposer({
         child.status,
         child.sessionStatus,
         useChatStore.getState().queuedMessages,
-        readAlwaysSteer(),
+        readAlwaysSteer() && !queue,
         // A codex /side command posts now even mid-turn, as the full-screen composer does.
         gridCell && usesNativeSideChatFork(harness) && isSideChatCommand(message.trim()),
         holdsInitialDraft(child),
@@ -1187,6 +1515,7 @@ function SideChatComposer({
         outgoing,
         gridCell ? composed.replyDraft : snapshotReplyDraft({ quotes, text: trimmed }),
         childId,
+        { drainInStore: true },
       );
       return;
     }
@@ -1213,22 +1542,38 @@ function SideChatComposer({
   useEffect(() => {
     if (!voiceSendRef.current) return;
     voiceSendRef.current = false;
-    submit({ allowWhileBusy: true });
+    submit();
   });
 
-  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>, intent: ComposerKeyIntent) => {
-    // Mod+Enter submits any draft, then steers the whole queue into the running turn.
+  const handleKeyDown = (event: ComposerKeyboardEvent, intent: ComposerKeyIntent) => {
+    // Mod+Enter inverts Always steer mid-turn: with it on, the draft waits in the queue
+    // for the turn to end; otherwise it submits any draft, then steers the whole queue.
     if (queues && intent.shouldSteerAllFromKeyboard) {
       event.preventDefault();
-      if (settingsSavePending()) return;
+      // An open "@" menu keeps its draft unsent, so the queue waits with it.
+      if (settingsSavePending() || mentionMenuOpen) return;
+      if (canSend && busy && readAlwaysSteer()) {
+        submit({ queue: true });
+        return;
+      }
       submit();
       steerAllQueuedMessages(childId);
       return;
     }
+    // An open "@" menu takes its keys first; Shift+Tab stays with the permission cycle.
+    if (!isPermissionModeCycleKey(event) && handleMentionKeyDown(event)) return;
+    // Only the tail input's text holds tags, so only it removes a whole token.
+    if (event.currentTarget === tailTextareaRef.current && handleTokenBackspace(event)) return;
     if (slashCompletion.handleKey(event, intent)) return;
     // Only a grid cell has a permission chip; a side chat leaves Shift+Tab to the browser.
     if (isPermissionModeCycleKey(event) && gridComposer?.cyclePermissionMode?.()) {
       event.preventDefault();
+      return;
+    }
+    // Esc closes slash-command output before it can reach the turn.
+    if (event.key === "Escape" && commandNotice !== null) {
+      event.preventDefault();
+      setCommandNotice(null);
       return;
     }
     // A grid pane is a whole session, so only side chats let Escape stop the turn.
@@ -1239,10 +1584,12 @@ function SideChatComposer({
     }
     if (intent.shouldSubmitFromKeyboard) {
       event.preventDefault();
+      // Enter with the "@" menu open picks from it or waits for its listing; it never sends.
+      if (mentionMenuOpen) return;
       submit();
     }
   };
-  const focusText = (id: string | null, input: HTMLTextAreaElement) => {
+  const focusText = (id: string | null, input: ComposerTextTarget) => {
     setActiveTextId(id);
     textareaRef.current = input;
     dictation.noteFocus();
@@ -1266,10 +1613,12 @@ function SideChatComposer({
         />
       )}
       {commandNotice !== null && (
-        <ComposerFeedbackRow data-testid="side-chat-command-notice">
+        <ComposerFeedbackRow data-testid="side-chat-command-notice" data-escape-owner="">
           {commandNotice}
         </ComposerFeedbackRow>
       )}
+      {/* Its design tool requests still on their way (none yet for a chat not started). */}
+      {!pending && <DesignOutboxStrip conversationId={childId} widthClassName="mx-3 w-auto" />}
       {queues && (
         <TooltipProvider>
           <QueuedMessagesStrip
@@ -1305,16 +1654,30 @@ function SideChatComposer({
         </TooltipProvider>
       )}
       <ChatComposer
+        engine={composerEngine}
+        dictating={dictation.hasInterim}
+        draftKey={childId}
+        activeInputId={activeTextId ?? COMPOSER_TAIL_INPUT_ID}
+        onActiveInputChange={rebindActiveInput}
         hasContent={!pending && files.length > 0}
         data-side-chat="true"
         keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        className={highlight.cardClassName}
         input={{
-          ref: tailTextareaRef,
+          ref: bindTailTextarea,
           value: text,
           onChange: (event) => {
             if (commandNotice !== null) setCommandNotice(null);
-            slashCompletion.onSelectionChange(event.target);
-            setText(event.target.value);
+            slashCompletion.onSelectionChange(event.currentTarget);
+            setText(event.currentTarget.value);
+            if (gridCell)
+              setTypedMention(
+                detectMentionAt(
+                  event.currentTarget.value,
+                  event.currentTarget.selectionStart ?? event.currentTarget.value.length,
+                  sessionEntries.map((row) => row.title),
+                ),
+              );
           },
           onSelect: (event) => slashCompletion.onSelectionChange(event.currentTarget),
           onFocus: (event) => {
@@ -1322,14 +1685,19 @@ function SideChatComposer({
             focusText(null, event.currentTarget);
           },
           // Menu rows preventDefault on mousedown so selecting one keeps focus.
-          onBlur: () => setInputFocused(false),
+          onBlur: () => {
+            setInputFocused(false);
+            dismissMention();
+          },
           placeholder: fullSession ? "Reply to this session..." : "Ask a side question...",
           rows: gridComposer ? 1 : undefined,
+          heightMode: quotes.length ? "unbounded" : "compact",
           disabled: !ready,
           "data-testid": "side-chat-input",
           onKeyDown: handleKeyDown,
           onPaste,
-          className: quotes.length ? "max-h-none overflow-y-hidden" : undefined,
+          ...highlight.input,
+          className: cn(quotes.length && "max-h-none overflow-y-hidden", highlight.input.className),
         }}
         slots={{
           beforeInput: slashCompletion.open ? (
@@ -1343,6 +1711,19 @@ function SideChatComposer({
               skillsStatus={skillsStatus}
               onRetrySkills={() => void refreshSkills()}
             />
+          ) : mentionMenuOpen ? (
+            <FileMentionMenu
+              currentDir={mentionDir}
+              query={mention?.query ?? ""}
+              fileQuery={mentionFilter}
+              activeIndex={mentionIndex}
+              entries={mentionEntries}
+              loading={mentionListingPending}
+              onOpenDir={openMentionDir}
+              onAttach={attachMention}
+              sessionMenu={sessionMenu}
+              onAttachSession={attachSession}
+            />
           ) : undefined,
           inputPrefix:
             quotes.length === 0 ? undefined : (
@@ -1352,7 +1733,7 @@ function SideChatComposer({
                 keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
                 disabled={!ready}
                 inputFor={(replyQuote) => ({
-                  onChange: (event) => editText(replyQuote.id, event.target.value),
+                  onChange: (event) => editText(replyQuote.id, event.currentTarget.value),
                   onFocus: (event) => focusText(replyQuote.id, event.currentTarget),
                   onKeyDown: handleKeyDown,
                   onPaste,
@@ -1367,6 +1748,8 @@ function SideChatComposer({
                 }}
               />
             ),
+          inputBackdrop: highlight.backdrop,
+          inputHint: highlight.hint,
           attachments:
             (!pending && files.length > 0) || reviewComments.length > 0 ? (
               <>
@@ -1396,6 +1779,7 @@ function SideChatComposer({
           ),
           trailing: (
             <>
+              {!fullSession && !pending && <SideChatContextRing childId={childId} />}
               {!fullSession && settingsSession?.id && (
                 <SideChatSettings
                   key={childId}

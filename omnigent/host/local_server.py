@@ -186,7 +186,9 @@ def configured_local_server_port() -> int | None:
     return None
 
 
-def server_config_signature(*, include_features: bool = True, base_path: str | None = None) -> str:
+def server_config_signature(
+    *, include_features: bool = True, base_path: str | None = None, two_process: bool = False
+) -> str:
     """
     Compute a signature of the server-affecting config for one invocation.
 
@@ -261,6 +263,8 @@ def server_config_signature(*, include_features: bool = True, base_path: str | N
         },
         sort_keys=True,
     )
+    if include_features and two_process:
+        payload += "\nserver-two-process"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
@@ -775,6 +779,10 @@ def stop_local_omnigent_server() -> None:
     server rather than reusing the stopped one. Best-effort: a missing or
     dead server is a no-op.
 
+    A matching two-process record supplies a longer shutdown window for the
+    configured application drain and teardown. Stop also kills recorded
+    children whose process identities still match after that window.
+
     This is pidfile-scoped by design. An orphan whose pidfile was lost is
     NOT visible here — :func:`stop_untracked_local_server` covers that, and
     the off-switch (``omnigent stop`` / ``server stop``) calls both.
@@ -784,7 +792,17 @@ def stop_local_omnigent_server() -> None:
     existing = _read_local_server_pid_file()
     if existing is not None:
         pid, _port = existing
-        _terminate_pid(pid)
+        from omnigent.planes.supervisor import PairSurvivors, stop_recorded_pair
+
+        try:
+            pair_handled = stop_recorded_pair(
+                _local_data_dir(), pid, managed_signature=_read_local_server_sig()
+            )
+        except PairSurvivors as exc:
+            _logger.warning("%s", exc.format_message())
+            pair_handled = exc.managed_pair
+        if not pair_handled:
+            _terminate_pid(pid)
     with contextlib.suppress(OSError):
         _LOCAL_SERVER_PID_PATH.unlink()
     with contextlib.suppress(OSError):
@@ -866,7 +884,21 @@ class LocalServerStartup:
     log_path: Path | None = None
 
 
-def ensure_local_omnigent_server() -> LocalServerStartup:
+def _local_server_endpoint(url: str) -> str:
+    """Compare the supported IPv4 loopback hostname aliases as the same endpoint."""
+    from urllib.parse import urlsplit
+
+    from omnigent.util.server_url import format_host_port
+
+    parsed = urlsplit(url)
+    host = "127.0.0.1" if parsed.hostname == "localhost" else parsed.hostname
+    authority = f"{host}:{parsed.port}"
+    if host is not None and parsed.port is not None:
+        authority = format_host_port(host, parsed.port)
+    return parsed._replace(netloc=authority).geturl()
+
+
+def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerStartup:
     """Ensure a persistent background local Omnigent server is running.
 
     Reuses a healthy recorded server when its config signature and any
@@ -892,11 +924,41 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
         or unavailable, or fixed-port listener ownership cannot be confirmed.
     """
     fixed_port = configured_local_server_port()
-    desired_sig = server_config_signature()
+    desired_sig = server_config_signature(two_process=two_process)
     desired_base_path = _resolve_effective_base_path()
     reused = local_server_url_if_healthy()
     if reused is not None:
-        if _read_local_server_sig() == desired_sig and (
+        current_sig = _read_local_server_sig()
+        reuse_pair = False
+        pair_record = current_sig == server_config_signature(two_process=True)
+        if not pair_record and current_sig != desired_sig:
+            from omnigent.planes.supervisor import recorded_local_pair
+
+            existing = _read_local_server_pid_file()
+            pair_record = existing is not None and recorded_local_pair(
+                _local_data_dir(), signature=current_sig, pid=existing[0]
+            )
+        if pair_record:
+            from omnigent.planes.supervisor import adoptable
+
+            if not (_local_data_dir() / "plane-pair.json").exists():
+                raise click.ClickException(
+                    "Cannot verify the running two-process server: its pair record is missing. "
+                    "Restore the record or stop the server explicitly before starting another."
+                )
+
+            # Reusing a live pair does not select pair mode for a later fresh start.
+            pair_url = adoptable(_local_data_dir())
+            reuse_pair = pair_url is not None and _local_server_endpoint(
+                pair_url
+            ) == _local_server_endpoint(reused)
+            if not reuse_pair:
+                raise click.ClickException(
+                    "A two-process server is already running with different settings or an "
+                    "unverifiable record. Stop it with `omnigent server stop` "
+                    "before starting another."
+                )
+        if ((current_sig == desired_sig and not pair_record) or reuse_pair) and (
             fixed_port is None or reused == f"http://127.0.0.1:{fixed_port}"
         ):
             return LocalServerStartup(
@@ -915,14 +977,20 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
     port = fixed_port if fixed_port is not None else pick_local_port()
     retried = False
     while True:
-        spawned = _spawn_local_server(port, desired_base_path)
+        spawned = _spawn_local_server(port, desired_base_path, two_process=two_process)
         startup_error: click.ClickException | None = None
         try:
-            _wait_for_local_omnigent_server(spawned.base_url, spawned.proc, spawned.log_path)
+            if two_process:
+                _wait_for_local_omnigent_server(
+                    spawned.base_url, spawned.proc, spawned.log_path, pair_signature=desired_sig
+                )
+            else:
+                _wait_for_local_omnigent_server(spawned.base_url, spawned.proc, spawned.log_path)
         except click.ClickException as exc:
             startup_error = exc
         owner = _pid_listening_on_port(port)
-        if fixed_port is not None and owner != spawned.proc.pid:
+        foreign_owner = _classify_port_owner(owner, spawned.proc.pid, two_process=two_process)
+        if fixed_port is not None and (owner is None or foreign_owner is not None):
             _await_doomed_child_exit(spawned.proc)
             _record_server_startup_failure(spawned.log_path)
             raise LocalServerStartupError(
@@ -930,7 +998,7 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
                 f"listener ownership by pid {spawned.proc.pid} could not be confirmed "
                 f"(observed owner: {owner}). Server log: {spawned.log_path}"
             )
-        if owner is None or owner == spawned.proc.pid:
+        if foreign_owner is None:
             if startup_error is not None:
                 raise startup_error
             # Publish only after health and ownership checks to avoid adoption
@@ -961,7 +1029,7 @@ def ensure_local_omnigent_server() -> LocalServerStartup:
             _record_server_startup_failure(spawned.log_path)
             raise LocalServerStartupError(
                 f"Local server port contention persists: port {port} is owned by "
-                f"pid {owner} even after a free-port respawn. "
+                f"pid {foreign_owner} even after a free-port respawn. "
                 f"Server log: {spawned.log_path}"
             )
         retried = True
@@ -1006,8 +1074,39 @@ def _await_doomed_child_exit(proc: subprocess.Popen[bytes]) -> None:
     _terminate_pid(proc.pid)
 
 
+def _classify_port_owner(
+    owner: int | None, own_pid: int, *, two_process: bool = False
+) -> int | None:
+    if owner is None or owner == own_pid:
+        return None
+    if two_process:
+        with contextlib.suppress(psutil.Error):
+            if psutil.Process(owner).ppid() == own_pid:
+                return None
+    return owner
+
+
+def _foreign_port_owner(port: int, own_pid: int, *, two_process: bool = False) -> int | None:
+    """Return the pid of a foreign process listening on *port*, if any.
+
+    Best-effort via ``lsof`` (:func:`_pid_listening_on_port`): when ``lsof``
+    is missing or reports nothing, ownership cannot be disproven and the
+    caller proceeds, matching the pre-existing degraded behavior of
+    :func:`stop_untracked_local_server`.
+
+    :param port: Loopback TCP port the child was asked to bind, e.g. ``6767``.
+    :param own_pid: Our spawned child's pid.
+    :returns: The listening pid when it is NOT *own_pid*, else ``None``.
+    """
+    return _classify_port_owner(_pid_listening_on_port(port), own_pid, two_process=two_process)
+
+
 def _spawn_local_server(
-    port: int, base_path: str, *, recipe: ServerRestartRecipe | None = None
+    port: int,
+    base_path: str,
+    *,
+    recipe: ServerRestartRecipe | None = None,
+    two_process: bool = False,
 ) -> _SpawnedLocalServer:
     """Spawn the detached background server subprocess on *port*.
 
@@ -1069,6 +1168,8 @@ def _spawn_local_server(
         PROCESS_LOG_FILE_ENV_VAR: str(log_path),
         "OMNIGENT_WEB_BASE_PATH": base_path,
     }
+    if two_process:
+        child_env["OMNIGENT_PLANE_LOCAL_PAIR"] = "1"
     # Mirror create_auth_provider's resolution via the shared helper so the
     # daemon-owned server agrees with the server's own auth wiring: header is
     # the env-unset default; OMNIGENT_AUTH_ENABLED=1 opts into accounts (or
@@ -1107,6 +1208,7 @@ def _spawn_local_server(
                     "omnigent.cli",
                     "server",
                     "--managed-local",
+                    *(["--two-process"] if two_process else []),
                     "--host",
                     "127.0.0.1",
                     "--port",
@@ -1310,7 +1412,9 @@ def stop_untracked_local_server(port: int = _DEFAULT_LOCAL_PORT) -> int | None:
     return pid
 
 
-def register_local_server(port: int, *, recipe: ServerRestartRecipe | None = None) -> None:
+def register_local_server(
+    port: int, *, recipe: ServerRestartRecipe | None = None, two_process: bool = False
+) -> None:
     """Record THIS process as the canonical local server in the pidfile.
 
     Lets a foreground ``omnigent server`` advertise itself in the same
@@ -1326,7 +1430,11 @@ def register_local_server(port: int, *, recipe: ServerRestartRecipe | None = Non
     :param port: The port this server bound, e.g. ``6767``.
     """
     _write_local_server_record(
-        os.getpid(), port, server_config_signature(), _resolve_effective_base_path(), recipe=recipe
+        os.getpid(),
+        port,
+        server_config_signature(two_process=two_process),
+        _resolve_effective_base_path(),
+        recipe=recipe,
     )
 
 
@@ -1359,6 +1467,8 @@ def _wait_for_local_omnigent_server(
     log_path: Path,
     timeout: float = _LOCAL_SERVER_READY_TIMEOUT_SECONDS,
     boot_ceiling: float = _LOCAL_SERVER_BOOT_CEILING_SECONDS,
+    *,
+    pair_signature: str | None = None,
 ) -> None:
     """Poll the background local server's ``/health`` until ready.
 
@@ -1377,6 +1487,7 @@ def _wait_for_local_omnigent_server(
         is visible.
     :param timeout: Seconds to wait before considering the boot slow.
     :param boot_ceiling: Cap on the total wait for a slow-but-alive boot.
+    :param pair_signature: Captured launch settings for a pair, requiring adoption readiness too.
     :raises click.ClickException: If the server exits or never answers.
     """
     import time
@@ -1406,7 +1517,18 @@ def _wait_for_local_omnigent_server(
                 trust_env=False,
             )
             if resp.status_code == 200:
-                return
+                if pair_signature is None:
+                    return
+                from omnigent.planes.supervisor import adoptable
+
+                # Public health can precede the ready record; publish only an adoptable pair.
+                pair_url = adoptable(
+                    _local_data_dir(), expected_pid=proc.pid, expected_signature=pair_signature
+                )
+                if pair_url is not None and _local_server_endpoint(
+                    pair_url
+                ) == _local_server_endpoint(base_url):
+                    return
         except httpx.TransportError:
             # Catch the whole transport family, not just ConnectError: a
             # slow-starting server also surfaces ConnectTimeout / ReadTimeout

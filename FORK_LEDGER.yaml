@@ -11,25 +11,6 @@ default_seam_budget:
   max_total_upstream_hunks: 8
 
 entries:
-  - id: release-scaffolding
-    title: Historical release integrations, matched pins, and test quarantine
-    bucket: retire-dead
-    fork_prs: [1, 3, 12, 32, 34, 41, 44]
-    seam_files: []
-    upstream_touchpoints:
-      - path: .github/workflows/ci.yml
-        max_hunks: 2
-      - path: uv.lock
-        max_hunks: 2
-      - path: tests/e2e_ui/mobile/test_android_shell.py
-        max_hunks: 1
-    upstream_issue: null
-    upstream_pr: null
-    upstream_status: not-started
-    retire_when: "On sync, drop matched dependency edits, old action pins, fork-only xfail, and stray mtime-test artifacts while keeping git ancestry and alembic migration chain"
-    verification_tests:
-      - "uv run --no-sync pytest tests/db/test_migration_scheduled_tasks.py"
-
   - id: fork-ci-policy
     title: Fork preview, organization, and scheduled workflow gates
     bucket: keep-thin
@@ -84,6 +65,7 @@ entries:
     fork_prs: [11, 12]
     seam_files:
       - omnigent/db/migrations/versions/f023a5b6c7d8_merge_upstream_v023_and_fork_history.py
+      - omnigent/db/migrations/versions/g026a6b7c8d9_merge_upstream_v026_and_fork_history.py
     upstream_touchpoints:
       - path: omnigent/policies/builtins/cost.py
         max_hunks: 3
@@ -247,36 +229,6 @@ entries:
     retire_when: "Upstream exposes bounded host/account-scoped CLI subscription quota windows"
     verification_tests:
       - "uv run --no-sync pytest tests/host/test_connect.py tests/host/test_frames.py"
-
-  - id: host-registration
-    title: Register host before advisory capability discovery
-    bucket: drop-on-sync
-    fork_prs: [31]
-    seam_files: []
-    upstream_touchpoints:
-      - path: omnigent/host/connect.py
-        max_hunks: 2
-    upstream_issue: null
-    upstream_pr: "omnigent-ai/omnigent#15820"
-    upstream_status: merged
-    retire_when: "Drop fork registration wait in favor of upstream cdfeeb65c (#15820) on 2026-12-13 sync"
-    verification_tests:
-      - "uv run --no-sync pytest tests/host/test_connect.py"
-
-  - id: model-options-backoff
-    title: Cool down failed session model-list reads
-    bucket: drop-on-sync
-    fork_prs: [47]
-    seam_files: []
-    upstream_touchpoints:
-      - path: omnigent/server/routes/_sessions/helpers.py
-        max_hunks: 2
-    upstream_issue: null
-    upstream_pr: "omnigent-ai/omnigent#17266"
-    upstream_status: merged
-    retire_when: "Drop fork cooldown ladder in favor of upstream 181383a5f (#17266) on 2026-12-13 sync"
-    verification_tests:
-      - "uv run --no-sync pytest tests/server/routes/test_sessions_snapshot.py"
 
   - id: snapshot-isolation
     title: Keep session snapshots responsive during runner recovery

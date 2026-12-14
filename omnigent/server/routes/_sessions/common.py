@@ -13,7 +13,9 @@ import math
 import re
 import time
 import weakref
+from collections import deque
 from dataclasses import dataclass
+from itertools import count
 from typing import Any
 
 import cachetools
@@ -54,6 +56,7 @@ from omnigent.server.schemas import (
     SandboxStatus,
     ServerStreamEvent,
 )
+from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL as _TURN_LEVEL_CAP_LABEL
 from omnigent.spec.types import (
     StateUpdate,
 )
@@ -90,6 +93,10 @@ _STOP_SESSION_TYPE: str = "stop_session"
 
 
 _RETRY_SESSION_TYPE: str = "retry_session"
+
+
+# Moves a native session's running tasks to the background (Claude Code's Ctrl+B).
+_RUN_IN_BACKGROUND_TYPE: str = "run_in_background"
 
 
 _EXTERNAL_ASSISTANT_MESSAGE_TYPE: str = "external_assistant_message"
@@ -309,6 +316,9 @@ _LAST_CONTEXT_TOKENS_LABEL_KEY: str = "omnigent.last_context_tokens"
 _LAST_CONTEXT_WINDOW_LABEL_KEY: str = "omnigent.last_context_window"
 
 
+_LAST_TASK_ERROR_AT_LABEL_KEY: str = "omnigent.last_task_error_at"
+
+
 _LAST_TASK_ERROR_CODE_LABEL_KEY: str = "omnigent.last_task_error_code"
 
 
@@ -440,6 +450,16 @@ _HOST_RECONNECT_GRACE_S = 30.0
 
 
 _HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S = 30.0
+
+
+# A host that confirmed the spawn has a runner process that may still be
+# booting (slow imports on a busy machine), so it earns a longer connect wait.
+_ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR = 2.0
+
+
+# A launch stops following runners that messages relaunch after this long, so a
+# host that keeps failing to start one still settles the launch and its rollback.
+_MANAGED_RUNNER_REPLACEMENT_WAIT_S = 15 * 60.0
 
 
 _HOST_RUNNER_STATUS_TIMEOUT_S = 3.0
@@ -580,6 +600,7 @@ CLIENT_SESSION_EVENT_TYPES: frozenset[str] = frozenset(ITEM_TYPE_TO_DATA_CLS.key
     _CLEAR_TYPE,
     _STOP_SESSION_TYPE,
     _RETRY_SESSION_TYPE,
+    _RUN_IN_BACKGROUND_TYPE,
     # The web posts this when the user closes its /btw side chat.
     _EXTERNAL_BTW_DISMISS_TYPE,
 }
@@ -631,7 +652,25 @@ _SERVER_STREAM_EVENT_ADAPTER: TypeAdapter[ServerStreamEvent] = TypeAdapter(Serve
 _WATCHER_TASKS: set[asyncio.Task[None]] = set()
 
 
+_SESSION_TURN_END_HISTORY_LIMIT = 8
+_status_intake_sequence = count(1)
+
+
 _session_status_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+_session_last_applied_intake: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+_session_turn_end_notifications: WorkspaceScopedCache[str, tuple[int, deque[str]]] = (
+    WorkspaceScopedCache()
+)
+
+
+def running_session_ids() -> list[tuple[int, str]]:
+    """Snapshot this replica's running sessions across workspaces without SQL."""
+    return [key for key, status in _session_status_cache.all_items() if status == "running"]
+
+
+def _next_status_intake() -> int:
+    """Order status intake across all sessions without reusing numbers after cleanup."""
+    return next(_status_intake_sequence)
 
 
 @dataclass
@@ -767,21 +806,15 @@ _model_options_stale: WorkspaceScopedSet[str] = WorkspaceScopedSet()
 _MODEL_OPTIONS_RETRY_DELAYS_S = (0.25, 0.5, 1.0, 2.0, 2.0)
 
 
-@dataclass
-class _ModelOptionsRecovery:
-    """Catalog binding and failed-batch eligibility, using monotonic time."""
-
-    runner_client: httpx.AsyncClient
-    endpoint: str
-    failures: int = 0
-    next_eligible: float = 0.0
-
-
-_model_options_recovery: WorkspaceScopedCache[str, _ModelOptionsRecovery] = WorkspaceScopedCache()
-
-
-# Recovery uses one probe per window, with 0.01–10% positive jitter (330s maximum).
-_MODEL_OPTIONS_RECOVERY_DELAYS_S = (60.0, 120.0, 240.0, 300.0)
+# Failure holds on runner-backed catalog fetches (see
+# ``_hold_model_options_after_failure``): session id -> (hold in seconds, monotonic
+# time it ends). Snapshot invalidation leaves them alone, because the web invalidates
+# on every snapshot read.
+_model_options_failure_hold: WorkspaceScopedCache[str, tuple[float, float]] = (
+    WorkspaceScopedCache()
+)
+_MODEL_OPTIONS_FAILURE_HOLD_S = 15.0
+_MODEL_OPTIONS_FAILURE_HOLD_MAX_S = 120.0
 
 
 # Strong references to fire-and-forget catalog prefetches, so a task cannot be
@@ -974,6 +1007,11 @@ _managed_launch_tasks: set[asyncio.Task[None]] = set()
 # session is bound, whichever replica its host tunnels to finishes the launch.
 # custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
 _unbound_managed_launch_tasks: set[asyncio.Task[Any]] = set()
+# The subset server shutdown cancelled. Only these may hand their session to a host
+# they started; another caller's cancel (a scheduled run's registration timeout)
+# settles the launch itself.
+# custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
+_shutdown_cancelled_managed_launch_tasks: set[asyncio.Task[Any]] = set()
 _MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S = 5.0
 
 
@@ -1011,6 +1049,13 @@ _CURSOR_FORK_HISTORY_HARNESSES: frozenset[str] = _fork_history_harness_ids(ForkH
 
 
 _DENY_SENTINEL_PREFIX = "[Denied by policy: "
+
+
+def deny_sentinel(reason: str) -> str:
+    """Bracket denial text without repeating an existing policy prefix."""
+    if reason.startswith("Denied by policy '"):
+        return f"[{reason}]"
+    return f"{_DENY_SENTINEL_PREFIX}{reason}]"
 
 
 _MAX_TERMINAL_LAUNCH_ARGS = 256
@@ -1128,6 +1173,7 @@ __all__ = [
     "CLIENT_SESSION_EVENT_TYPES",
     "COST_CONTROL_OVERRIDE_VALUES",
     "SUBAGENT_ROUTING_OVERRIDE_VALUES",
+    "_ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR",
     "_ALLOWED_EVENT_TYPES",
     "_ANTIGRAVITY_NATIVE_ELICITATION_HOOK_TIMEOUT_S",
     "_ANTIGRAVITY_NATIVE_HARNESS",
@@ -1245,10 +1291,13 @@ __all__ = [
     "_LAST_TASK_ERROR_TITLE_LABEL_KEY",
     "_MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S",
     "_MANAGED_RESUMABLE_TUNNEL_STALE_S",
+    "_MANAGED_RUNNER_REPLACEMENT_WAIT_S",
     "_MAX_TERMINAL_LAUNCH_ARGS",
     "_MAX_TERMINAL_LAUNCH_ARG_LEN",
     "_MCP_ELICITATION_TYPE",
     "_MODEL_OPTIONS_ENDPOINT_BY_WRAPPER",
+    "_MODEL_OPTIONS_FAILURE_HOLD_MAX_S",
+    "_MODEL_OPTIONS_FAILURE_HOLD_S",
     "_MODEL_OPTIONS_RETRY_DELAYS_S",
     "_MODEL_TOKEN_KEYS",
     "_NATIVE_PERMISSION_HOOK_TIMEOUT_S",
@@ -1265,8 +1314,10 @@ __all__ = [
     "_RUNNER_CONVICTION_POLL_S",
     "_RUNNER_FORWARD_TIMEOUT",
     "_RUNNER_RELAY_READY_TIMEOUT_S",
+    "_RUN_IN_BACKGROUND_TYPE",
     "_SERVER_STREAM_EVENT_ADAPTER",
     "_SESSION_STREAM_HEARTBEAT_INTERVAL_S",
+    "_SESSION_TURN_END_HISTORY_LIMIT",
     "_SESSION_UPDATES_HEARTBEAT_INTERVAL_S",
     "_SESSION_UPDATES_MAX_WATCHED",
     "_SESSION_UPDATES_RESCAN_INTERVAL_S",
@@ -1279,6 +1330,7 @@ __all__ = [
     "_SUBAGENT_STATUS_TYPE",
     "_TERMINAL_RESPONSE_EVENT_TYPES",
     "_TURN_ACTOR_LABEL",
+    "_TURN_LEVEL_CAP_LABEL",
     "_UI_ADDED_AGENT_TITLE_PREFIX",
     "_UPLOAD_READ_CHUNK_BYTES",
     "_WATCHER_TASKS",
@@ -1300,10 +1352,12 @@ __all__ = [
     "_logger",
     "_managed_launch_tasks",
     "_model_options_cache",
+    "_model_options_failure_hold",
     "_model_options_inflight",
     "_model_options_stale",
     "_native_ask_gate_locks",
     "_native_popup_forward_tasks",
+    "_next_status_intake",
     "_pending_policy_ask_writes",
     "_pushed_model_options_cache",
     "_read_explicit_unread",
@@ -1319,14 +1373,19 @@ __all__ = [
     "_session_background_task_count_cache",
     "_session_background_tasks_cache",
     "_session_blocked_on_cache",
+    "_session_last_applied_intake",
     "_session_mcp_startup_cache",
     "_session_sandbox_status_cache",
     "_session_status_cache",
     "_session_terminal_pending_cache",
+    "_session_turn_end_notifications",
+    "_shutdown_cancelled_managed_launch_tasks",
     "_unbound_managed_launch_tasks",
+    "deny_sentinel",
     "get_server_host_registry",
     "get_server_runner_router",
     "host_interactive_shells_for_request",
+    "running_session_ids",
     "set_server_host_registry",
     "set_server_runner_router",
 ]
