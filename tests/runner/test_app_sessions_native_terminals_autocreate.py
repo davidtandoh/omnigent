@@ -9689,18 +9689,22 @@ async def _claude_launch_with_request(
         return httpx.Response(200, json={"labels": labels})
 
     captured: dict[str, Any] = {}
-    fake_client = httpx.AsyncClient(
+    async with httpx.AsyncClient(
         base_url="http://test-server", transport=httpx.MockTransport(answer)
-    )
-    await _auto_create_claude_terminal(
-        "13efa494411f3ae60211e6be5635062a",
-        _RecordingClaudeRegistry(captured),
-        lambda _sid, _evt: None,
-        server_client=fake_client,
-        record_launch_config=lambda *_args: None,
-        **request,
-    )
-    await fake_client.aclose()
+    ) as fake_client:
+        try:
+            await _auto_create_claude_terminal(
+                "13efa494411f3ae60211e6be5635062a",
+                _RecordingClaudeRegistry(captured),
+                lambda _sid, _evt: None,
+                server_client=fake_client,
+                record_launch_config=lambda *_args: None,
+                **request,
+            )
+        finally:
+            if status != 200:
+                assert reads == 1
+                assert "spec" not in captured
     return captured["spec"].env, reads
 
 
@@ -9764,18 +9768,18 @@ async def test_a_window_request_wins_over_the_stored_window_from_one_read(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_session_read_launches_without_a_window(
+async def test_a_failed_session_read_refuses_an_unverified_account(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """When the session can't be read, the pane still launches, with no window."""
+    """An error response cannot authorize a pane or its requested window."""
+    from omnigent.onboarding.claude_accounts import AccountUnavailableError
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
-    env, reads = await _claude_launch_with_request(
-        tmp_path,
-        monkeypatch,
-        labels={PROJECT_IDENTITY_LABEL_KEY: "role-id"},
-        status=404,
-        auto_compact_window=120_000,
-    )
-    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in env
-    assert reads == 1
+    with pytest.raises(AccountUnavailableError, match="Could not confirm"):
+        await _claude_launch_with_request(
+            tmp_path,
+            monkeypatch,
+            labels={PROJECT_IDENTITY_LABEL_KEY: "role-id"},
+            status=404,
+            auto_compact_window=120_000,
+        )
