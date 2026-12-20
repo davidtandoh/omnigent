@@ -251,6 +251,8 @@ def session_account_for_viewer(
     conversation_store: ConversationStore,
 ) -> str | None:
     """Show the account only to owners of its top-level session."""
+    if conversation.account is None:
+        return None
     if permission_store is None or check_session_access(
         user_id,
         conversation.id,

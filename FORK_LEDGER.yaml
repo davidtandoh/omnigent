@@ -183,6 +183,8 @@ entries:
         max_hunks: 4
       - path: omnigent/host/harness_startup.py
         max_hunks: 4
+      - path: omnigent/server/permissions.py
+        max_hunks: 3
       - path: omnigent/server/routes/_sessions/orchestration.py
         max_hunks: 4
       - path: omnigent/server/routes/sessions/routes_core.py
@@ -200,6 +202,7 @@ entries:
       expires_at: "2027-02-01T00:00:00Z"
     retire_when: "Upstream persists and enforces host-validated named Claude config dir across create, resume, and spawn"
     verification_tests:
+      - "uv run --no-sync pytest tests/server/test_permissions.py tests/server/routes/test_factory_identity_sessions.py"
       - "uv run --no-sync pytest tests/server/integration/test_session_host_launch.py"
 
   - id: native-quota
