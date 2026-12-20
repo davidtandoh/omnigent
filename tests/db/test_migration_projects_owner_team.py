@@ -188,8 +188,10 @@ def test_downgrade_retries_after_a_failed_or_lost_stamp(
     engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     table = SqlProject.__table__
-    # Later migrations sit above this one, so step down to it first.
+    # Stepping below the merge leaves the fork branch stamped alongside upstream.
+    fork_revision = "g026a6b7c8d9"
     _migrate_on_one_connection(engine, _REVISION, downgrade=True)
+    assert _get_current_db_revision(engine) == (_REVISION, fork_revision)
     with engine.begin() as connection:
         connection.execute(table.insert(), {**_PROJECT, "user_id": "alice"})
         connection.execute(table.update().values(owner_team="platform"))
@@ -197,12 +199,12 @@ def test_downgrade_retries_after_a_failed_or_lost_stamp(
         patch.setattr(HeadMaintainer, "update_to_step", _fail_stamp)
         with pytest.raises(RuntimeError, match="version stamp interrupted"):
             _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-    assert _get_current_db_revision(engine) == _REVISION
+    assert _get_current_db_revision(engine) == (_REVISION, fork_revision)
     _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-    assert _get_current_db_revision(engine) == _PREVIOUS
+    assert _get_current_db_revision(engine) == (_PREVIOUS, fork_revision)
     _lose_stamp(engine, _REVISION, _PREVIOUS)
     _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-    assert _get_current_db_revision(engine) == _PREVIOUS
+    assert _get_current_db_revision(engine) == (_PREVIOUS, fork_revision)
     assert _columns(engine).count("owner_team") == 1
     assert _owner_teams(engine) == ["platform"]
     assert _project_fields(engine) == ("Platform", "alice", 1)

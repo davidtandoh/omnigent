@@ -66,6 +66,7 @@ entries:
     seam_files:
       - omnigent/db/migrations/versions/f023a5b6c7d8_merge_upstream_v023_and_fork_history.py
       - omnigent/db/migrations/versions/g026a6b7c8d9_merge_upstream_v026_and_fork_history.py
+      - omnigent/db/migrations/versions/h026b7c8d9e0_merge_upstream_and_fork_history.py
     upstream_touchpoints:
       - path: omnigent/policies/builtins/cost.py
         max_hunks: 3
@@ -85,6 +86,7 @@ entries:
     retire_when: "Upstream isolates week/month cost approvals by calendar window and preserves migration upgrades"
     verification_tests:
       - "uv run --no-sync pytest tests/db/test_migration_user_period_approvals.py"
+      - "uv run --no-sync pytest tests/db/test_migration_projects_owner_team.py"
 
   - id: native-launch-inputs
     title: Explicit native launch configuration and fixed-port / Origin transport fixes
