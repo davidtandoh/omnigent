@@ -201,6 +201,8 @@ def test_unsupported_nested_env_wrapper_is_not_modeled():
     assert known_env.variables == {"A": "1"}
     assert known_chdir == "/"
     assert known_command is None
+
+
 def test_env_split_string_keeps_a_word_only_for_set_variables():
     """
     A word made only of unset ``${NAME}`` references is dropped, as in ``env``.

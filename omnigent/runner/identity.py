@@ -19,6 +19,8 @@ from omnigent.process_logging import DATA_DIR_ENV_VAR, PROCESS_LOG_FILE_ENV_VAR
 RUNNER_ID_ENV_VAR = "OMNIGENT_RUNNER_ID"
 RUNNER_IDLE_TIMEOUT_S_ENV_VAR = "OMNIGENT_RUNNER_IDLE_TIMEOUT_S"
 ORCHESTRATION_SOURCE_HEADER = "X-Omnigent-Orchestration-Source"
+# Names the conversation whose turn runs sys_agent_download, so the server can judge its actor.
+AGENT_DOWNLOAD_TOOL_HEADER = "X-Omnigent-Agent-Download"
 RUNNER_PARENT_PID_ENV_VAR = "OMNIGENT_RUNNER_PARENT_PID"
 # Host-launched runners delegate machine-global stale-process cleanup to the
 # host daemon. CLI-local runners leave this unset and retain standalone cleanup.

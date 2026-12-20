@@ -9,9 +9,11 @@
 import { type ReactNode, useEffect } from "react";
 import {
   ArchiveIcon,
+  BellIcon,
   ArrowLeftIcon,
   BlocksIcon,
   BotIcon,
+  BrainIcon,
   DownloadIcon,
   GitBranchIcon,
   KeyboardIcon,
@@ -36,11 +38,12 @@ import {
   isSingleUserMode,
 } from "@/lib/capabilities";
 import { useIsAdmin } from "@/hooks/useIsAdmin";
-import { isElectronShell } from "@/lib/nativeBridge";
+import { isElectronShell, isMacElectronShell } from "@/lib/nativeBridge";
 import { cn } from "@/lib/utils";
 import { SIDEBAR_ROW } from "./sidebarStyles";
 
 export type SettingsSectionId =
+  | "notifications"
   | "appearance"
   | "harnesses"
   | "custom-agents"
@@ -51,6 +54,7 @@ export type SettingsSectionId =
   | "mcp"
   | "shortcuts"
   | "import"
+  | "managed-memory"
   | "account"
   | "admin"
   | "members"
@@ -61,6 +65,7 @@ export type SettingsSectionId =
   | "updates";
 
 const SECTION_IDS: readonly SettingsSectionId[] = [
+  "notifications",
   "appearance",
   "harnesses",
   "custom-agents",
@@ -71,6 +76,7 @@ const SECTION_IDS: readonly SettingsSectionId[] = [
   "mcp",
   "shortcuts",
   "import",
+  "managed-memory",
   "account",
   "admin",
   "members",
@@ -119,6 +125,8 @@ export function settingsNavGroups(
   mcpEnabled = false,
   adminGeneralEnabled = false,
   harnessesOffered = true,
+  isMacDesktop = false,
+  memoryEnabled = false,
 ): SettingsNavGroup[] {
   const harnesses: SettingsNavItem = {
     id: "harnesses",
@@ -132,6 +140,9 @@ export function settingsNavGroups(
     { id: "voice", label: "Voice", icon: MicIcon },
     { id: "shortcuts", label: "Keyboard shortcuts", icon: KeyboardIcon, hideOnMobile: true },
     { id: "import", label: "Import sessions", icon: DownloadIcon },
+    ...(memoryEnabled
+      ? [{ id: "managed-memory" as const, label: "Manage memory", icon: BrainIcon }]
+      : []),
   ];
   if (!customAgentsEnabled && harnessesOffered) general.splice(2, 0, harnesses);
   // Provider credentials and MCP accounts have separate settings pages.
@@ -165,6 +176,9 @@ export function settingsNavGroups(
     groups.push({
       title: "Desktop",
       items: [
+        ...(isMacDesktop
+          ? [{ id: "notifications" as const, label: "Notifications", icon: BellIcon }]
+          : []),
         { id: "cli", label: "Local CLI", icon: TerminalIcon },
         { id: "updates", label: "Updates", icon: DownloadIcon },
       ],
@@ -223,7 +237,8 @@ export function useSettingsRoute(): {
     (SECTION_IDS as readonly string[]).includes(next) &&
     !(singleUser && (next === "members" || next === "sharing")) &&
     !(next === "admin" && !adminGeneralSettingsAvailable(info)) &&
-    !(next === "custom-agents" && !customAgentsSettingsEnabled(info));
+    !(next === "custom-agents" && !customAgentsSettingsEnabled(info)) &&
+    !(next === "managed-memory" && (info === "loading" || info.memory !== true));
   const section = isValidSection ? (next as SettingsSectionId) : defaultSection;
   const harness = section === "harnesses" ? segments[idx + 2] : undefined;
   if (section === "custom-agents" && segments[idx + 2]) {
@@ -284,6 +299,8 @@ export function useSettingsNavGroups(harnessesOffered = true): SettingsNavGroup[
     mcpEnabled,
     adminGeneralSettingsAvailable(info),
     harnessesOffered,
+    isMacElectronShell(),
+    info !== "loading" && info.memory === true,
   );
 }
 

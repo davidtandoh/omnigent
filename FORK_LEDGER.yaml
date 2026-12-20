@@ -2,6 +2,8 @@
 # Seeded 2026-12-14 from Workers 1-3 sustainability audit (strict YAML 1.2 subset).
 # Schema aligns with agent-kit fork-sync fork_ledger.py (Path 3C PR 1 -> PR 2).
 
+# Sync 2026-12-20: upstream 3ef44b8561 into fork base 79230e0f6b.
+# Upstream addressable 2.10.0 supersedes the fork pin at 2.9.1.
 schema_version: 1
 fork: davidtandoh/omnigent
 upstream: omnigent-ai/omnigent
@@ -37,7 +39,7 @@ entries:
       - "uv run --no-sync pytest tests/inner/test_pi_executor.py"
 
   - id: dependency-residuals
-    title: Remaining JavaScript and iOS transitive dependency updates
+    title: Remaining JavaScript transitive dependency updates
     bucket: upstream-candidate
     fork_prs: [19, 33]
     seam_files: []
@@ -46,8 +48,6 @@ entries:
         max_hunks: 2
       - path: pnpm-lock.yaml
         max_hunks: 4
-      - path: web/ios/Gemfile.lock
-        max_hunks: 2
     upstream_issue: null
     upstream_pr: null
     upstream_status: not-started
@@ -55,7 +55,7 @@ entries:
       approved_by: captain
       reason: "Lockfile residuals awaiting advisory verification after 2026-12-13 upstream sync"
       expires_at: "2027-01-31T00:00:00Z"
-    retire_when: "Upstream updates remaining affected JS and Ruby packages or clears advisories"
+    retire_when: "Upstream updates remaining affected JS packages or clears advisories"
     verification_tests:
       - "uv run --no-sync pytest tests/scripts/test_dependency_ci.py"
 

@@ -10,3 +10,12 @@ runs:
     - uses: davidtandoh/omnigent/.github/actions/setup-harness-cli@d8d91b3bec17d04bc2b8efa29a3efd3a7f4f390b
       with:
         harness: agy
+    # AGY_CLI_DISABLE_AUTO_UPDATE does not cover every agy launch: on Dec 16 the
+    # background updater replaced this binary with agy 1.5.32 mid-job, and later
+    # tests ran the unpinned build. A read-only install keeps every launch on the pin.
+    - name: Keep the pinned agy read-only
+      shell: bash
+      run: |
+        agy_bin="$(readlink -f "$(command -v agy)")"
+        chmod a-w "$agy_bin" "$(dirname "$agy_bin")"
+        agy --version

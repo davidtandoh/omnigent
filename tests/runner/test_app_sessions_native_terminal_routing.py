@@ -930,10 +930,16 @@ async def test_create_session_repl_terminal_dispatch(
     # Keep the codex-native branch's bridge writes inside tmp_path.
     monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
 
+    executor = ExecutorSpec(type="omnigent", config={"harness": harness})
     spec = AgentSpec(
         spec_version=1,
         name="dispatch-agent",
-        executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
+        executor=executor,
+        sub_agents=(
+            [AgentSpec(spec_version=1, name=sub_agent_name, executor=executor)]
+            if sub_agent_name is not None
+            else []
+        ),
     )
 
     created_sessions: list[str] = []
@@ -1117,9 +1123,10 @@ async def test_ensure_terminal_route_recreates_dead_registered_pane(
         publish_event: object,
         **kwargs: object,
     ) -> SessionResourceView:
-        envelope = _kwargs.get("session_init")
-        assert isinstance(envelope, RunnerSessionInitEnvelope)
-        assert envelope.snapshot.account == "work"
+        if terminal_name == "claude":
+            envelope = kwargs.get("session_init")
+            assert isinstance(envelope, RunnerSessionInitEnvelope)
+            assert envelope.snapshot.account == "work"
         auto_create_calls.append(session_id)
         if terminal_name == "antigravity":
             selected = kwargs["agent_spec"]
@@ -1129,9 +1136,8 @@ async def test_ensure_terminal_route_recreates_dead_registered_pane(
                     session_id, resource_registry, publish_event, **kwargs
                 )
             assert isinstance(selected, AgentSpec)
-            expected = child if sub_agent_name == "worker" else root
-            assert selected.name == expected.name
-            assert selected.instructions == expected.instructions
+            assert selected.name == child.name
+            assert selected.instructions == child.instructions
 
         return SessionResourceView(
             id=f"terminal_{terminal_name}_main",
@@ -1200,24 +1206,25 @@ async def test_ensure_terminal_route_recreates_dead_registered_pane(
         monkeypatch.setattr(orchestration, "_run_antigravity_reader", no_native_io)
 
     async with _runner_client(app) as client:
-        initialized = await client.post(
-            "/v1/sessions",
-            json=build_runner_session_init_payload(
-                Conversation(
-                    id=sid,
-                    agent_id="agent",
-                    created_at=0,
-                    updated_at=0,
-                    root_conversation_id=sid,
-                    account="work",
-                    workspace=str(tmp_path),
-                    harness_override="claude-native",
+        if terminal_name == "claude":
+            initialized = await client.post(
+                "/v1/sessions",
+                json=build_runner_session_init_payload(
+                    Conversation(
+                        id=sid,
+                        agent_id="agent",
+                        created_at=0,
+                        updated_at=0,
+                        root_conversation_id=sid,
+                        account="work",
+                        workspace=str(tmp_path),
+                        harness_override="claude-native",
+                    ),
+                    server_version="test",
                 ),
-                server_version="test",
-            ),
-        )
-        assert initialized.status_code == 201, initialized.text
-        auto_create_calls.clear()
+            )
+            assert initialized.status_code == 201, initialized.text
+            auto_create_calls.clear()
         if cached_predecessor:
             predecessor = make_test_terminal_instance(terminal_name, "main", tmp_path / "old")
             with registry._lock:
@@ -1243,6 +1250,12 @@ async def test_ensure_terminal_route_recreates_dead_registered_pane(
         assert resp.status_code == 500, resp.text
         assert auto_create_calls == []
         assert "preparing framework guidance" not in caplog.text
+        return
+    if sub_agent_name != "worker":
+        # An undeclared child never starts, not even on the parent's spec.
+        assert resp.status_code == 410, resp.text
+        assert resp.json()["error"]["code"] == "sub_agent_unresolved"
+        assert auto_create_calls == []
         return
     if resolution_failure in ("fetch", "fetch-recovery"):
         assert "Could not fetch Antigravity startup instructions" in caplog.text

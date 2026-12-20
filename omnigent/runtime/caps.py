@@ -6,18 +6,23 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
+from omnigent.runtime.routing_settings import RoutingSettings
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from omnigent.server.routing_backend import RoutingBackends
-    from omnigent.server.smart_routing import RoutingClient, RoutingSettings
+    from omnigent.server.smart_routing import RoutingClient
     from omnigent.spec.types import LLMConfig, PolicySpec
 
 
 def _default_routing_settings() -> RoutingSettings:
-    """Build the default :class:`RoutingSettings` (imported lazily)."""
-    from omnigent.server.smart_routing import RoutingSettings
+    """Build the default :class:`RoutingSettings`.
 
+    Read from the import-light routing_settings module, not
+    omnigent.server.smart_routing: importing the server module here would
+    pull ``omnigent.db`` (SQLAlchemy) into runner processes at session init.
+    """
     return RoutingSettings()
 
 

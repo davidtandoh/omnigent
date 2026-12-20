@@ -16,6 +16,7 @@ FORK_ONLY_REVISIONS = frozenset(
         "f021a4b5c6d7",  # merge upstream v0.21.0
         "f023a5b6c7d8",  # merge upstream v0.23.0
         "g026a6b7c8d9",  # merge upstream v0.26.0.dev0 (2026-12-13)
+        "h026b7c8d9e0",  # merge upstream main (2026-12-20)
     }
 )
 
