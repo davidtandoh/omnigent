@@ -292,7 +292,11 @@ def test_pre_tool_use_converts_posts_and_returns_deny(
     sent = _DenyHttpxClient.captured["json"]
     assert sent["event"]["type"] == "PHASE_TOOL_CALL"
     assert sent["event"]["context"]["working_directory"] == str(bridge_dir)
-    assert sent["event"]["data"] == {"name": "Bash", "arguments": {"command": "rm -rf /"}}
+    assert sent["event"]["data"] == {
+        "name": "Bash",
+        "arguments": {"command": "rm -rf /"},
+        "cwd": str(bridge_dir),
+    }
     # Auth headers from policy_hook.json reach AP.
     assert _DenyHttpxClient.captured["headers"] == {"Authorization": "Bearer test-token"}
     # The DENY verdict maps back to codex's PreToolUse deny output.
