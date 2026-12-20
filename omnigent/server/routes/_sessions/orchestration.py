@@ -16279,17 +16279,12 @@ def _create_session_from_bundle(
         if terminal_launch_args is not None:
             metadata = metadata.model_copy(update={"terminal_launch_args": terminal_launch_args})
 
-    bundle_parent = (
-        conversation_store.get_conversation(metadata.parent_session_id)
-        if metadata.parent_session_id is not None
-        else None
-    )
     metadata = metadata.model_copy(
         update={
             "account": _resolve_create_account(
                 requested=metadata.account,
                 harness=_spec_harness(spec),
-                parent=bundle_parent,
+                parent=parent,
             )
         }
     )
