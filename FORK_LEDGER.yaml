@@ -4,6 +4,7 @@
 
 # Sync 2026-12-20: upstream 3ef44b8561 into fork base 79230e0f6b.
 # Upstream addressable 2.10.0 supersedes the fork pin at 2.9.1.
+# Sync 2026-12-25: upstream 5d9b79866e and guard 237aa1ea63 into PR #81 head ca33e1d0d5.
 schema_version: 1
 fork: davidtandoh/omnigent
 upstream: omnigent-ai/omnigent
@@ -67,6 +68,7 @@ entries:
       - omnigent/db/migrations/versions/f023a5b6c7d8_merge_upstream_v023_and_fork_history.py
       - omnigent/db/migrations/versions/g026a6b7c8d9_merge_upstream_v026_and_fork_history.py
       - omnigent/db/migrations/versions/h026b7c8d9e0_merge_upstream_and_fork_history.py
+      - omnigent/db/migrations/versions/i026c8d9e0f1_merge_upstream_and_fork_history.py
     upstream_touchpoints:
       - path: omnigent/policies/builtins/cost.py
         max_hunks: 3
