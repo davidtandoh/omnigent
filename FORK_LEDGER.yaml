@@ -399,6 +399,8 @@ entries:
       - omnigent/server/voice_stt.py
       - omnigent/server/voice_tts.py
       - omnigent/server/routes/voice.py
+      - web/src/lib/speechSanitizer.ts
+      - web/src/lib/voicePreferences.test.ts
       - web/src/pages/settings/voice/VoiceDictationSection.tsx
     upstream_touchpoints:
       - path: omnigent/server/app.py

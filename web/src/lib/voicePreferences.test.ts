@@ -391,6 +391,8 @@ describe("sanitizeTextForSpeech", () => {
   it.each([
     "Password: `river maple cedar`",
     "Password: ``river `maple` cedar``",
+    "token = `river`password = ``maple `cedar``` grove``",
+    "--token `river`--password ``maple `cedar``` grove``",
     "> > ~~~python\n> > river maple cedar\n> > ~~~",
     "1. ~~~sql\n   SELECT 'river maple cedar'\n   ~~~",
     "1.\t~~~sql\n\tSELECT 'river maple cedar'\n\t~~~",
@@ -400,7 +402,7 @@ describe("sanitizeTextForSpeech", () => {
   ])("omits private Markdown and URLs from local and cloud speech", (privateText) => {
     const speech = sanitizeTextForSpeech(privateText + "\nPublic summary");
     for (const output of [speech.text, speech.requestText]) {
-      expect(output).not.toMatch(/river|maple|cedar|db\.example/);
+      expect(output).not.toMatch(/river|maple|cedar|grove|db\.example/);
       expect(output).toContain("Public summary");
     }
   });

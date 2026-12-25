@@ -9,7 +9,7 @@
 const QUOTE_PREFIX_RE = /^(?: {0,3}>[ \t]?)+/;
 const LIST_PREFIX_RE = /^[ \t]*(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)+/;
 const CLI_SECRET_RE =
-  /(?<![\w-])--[\w-]*(?:password|passwd|token|secret|api[_-]?key|credential)[ \t]+(?:(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|(?:'[^'\n]*'|"(?:\\.|[^"\\\n])*"|\\[^\n]|[^\s'"`\\])+)/gi;
+  /(^|[^\w-])--[\w-]*(?:password|passwd|token|secret|api[_-]?key|credential)[ \t]+(?:(`+)(?!`)(?:[\s\S]*?[^`])?\2(?!`)|(?:'[^'\n]*'|"(?:\\.|[^"\\\n])*"|\\[^\n]|[^\s'"`\\])+)/gi;
 const FENCE_RE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
 const FORMATTED_LABEL_RE = /(\*\*|__)([\w .-]+)([:=]?)\1/g;
 const PEM_KEY_BLOCK_RE =
@@ -17,10 +17,10 @@ const PEM_KEY_BLOCK_RE =
 const SECRET_TOKEN_RE =
   /\bsk_[A-Za-z0-9_-]{8,}\b|\bsk-[A-Za-z0-9_-]{10,}\b|\bdapi[A-Za-z0-9]{10,}\b|\bAIza[A-Za-z0-9_-]{20,}\b|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bAKIA[0-9A-Z]{16}\b|\bxox[baprs]-[A-Za-z0-9-]{10,}\b|\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\b|\bBearer\s+\S+/gi;
 const OPAQUE_SECRET_RE =
-  /(?<![A-Za-z0-9_])(?=[A-Za-z0-9_]{32,}(?![A-Za-z0-9_]))(?=[A-Za-z0-9_]*[a-z])(?=[A-Za-z0-9_]*[A-Z])(?=[A-Za-z0-9_]*[0-9])[A-Za-z0-9_]{32,}(?![A-Za-z0-9_])/g;
+  /\b(?=[A-Za-z0-9_]{32,}(?![A-Za-z0-9_]))(?=[A-Za-z0-9_]*[a-z])(?=[A-Za-z0-9_]*[A-Z])(?=[A-Za-z0-9_]*[0-9])[A-Za-z0-9_]{32,}(?![A-Za-z0-9_])/g;
 const AUTHORIZATION_RE = /\bauthorization\b["']?\s*[:=]\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]+)/gi;
 const NAMED_SECRET_RE =
-  /(?<![\w.-])[\w.-]*(?:token|api(?:[_-]|[ \t]+)?key|secret|password|credential)\b["']?\s*[:=]\s*(?:(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|"[^"\r\n]*"|'[^'\r\n]*'|(?:(?:basic|bearer)\s+)?\S+)/gi;
+  /(^|[^\w.-])[\w.-]*(?:token|api(?:[_-]|[ \t]+)?key|secret|password|credential)\b["']?\s*[:=]\s*(?:(`+)(?!`)(?:[\s\S]*?[^`])?\2(?!`)|"[^"\r\n]*"|'[^'\r\n]*'|(?:(?:basic|bearer)\s+)?\S+)/gi;
 const MARKDOWN_LINK_RE = /\[([^\]]+)\]\(([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^)\s]+)\)/g;
 const BARE_URL_RE = /\b[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s<>"']+/g;
 const INLINE_CODE_RE = /`([^`\n]+)`/g;
@@ -108,12 +108,25 @@ export interface SanitizedSpeech {
   truncated: boolean;
 }
 
+function redactBoundedSecrets(text: string, pattern: RegExp): string {
+  let redacted = "";
+  let end = 0;
+  for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
+    const start = match.index + match[1].length;
+    redacted += text.slice(end, start) + "redacted secret";
+    end = pattern.lastIndex;
+    // A closing quote can also be the next secret's left boundary.
+    pattern.lastIndex = end - 1;
+  }
+  return redacted + text.slice(end);
+}
+
 export function sanitizeTextForSpeech(text: string): SanitizedSpeech {
   let cleaned = omitMarkdownBlocks(text.replace(PEM_KEY_BLOCK_RE, "Redacted private key."))
     .replace(FORMATTED_LABEL_RE, "$2$3")
-    .replace(AUTHORIZATION_RE, "redacted secret")
-    .replace(CLI_SECRET_RE, "redacted secret")
-    .replace(NAMED_SECRET_RE, "redacted secret")
+    .replace(AUTHORIZATION_RE, "redacted secret");
+  cleaned = redactBoundedSecrets(cleaned, CLI_SECRET_RE);
+  cleaned = redactBoundedSecrets(cleaned, NAMED_SECRET_RE)
     .replace(MARKDOWN_LINK_RE, "$1")
     .replace(BARE_URL_RE, "link")
     .replace(SECRET_TOKEN_RE, "redacted secret")
