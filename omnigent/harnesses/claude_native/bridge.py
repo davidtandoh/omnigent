@@ -2209,6 +2209,19 @@ def ensure_claude_workspace_trusted(
     :raises json.JSONDecodeError: If the existing global config is
         not valid JSON, for the same reason.
     """
+    # Trust only the private managed overlay, never arbitrary --add-dir paths.
+    # This seeds the unhookable startup prompt without widening tool permissions.
+    for directory in added_dirs:
+        if directory.name != "agent-skills" or directory.parent.parent != _BRIDGE_ROOT:
+            raise ValueError("Additional trust requires a managed skills directory")
+        for candidate in (directory, directory.parent, _BRIDGE_ROOT, _BRIDGE_ROOT_PARENT):
+            info = candidate.lstat()
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o700
+            ):
+                raise ValueError("Additional trust requires runner-owned private directories")
     config_path = claude_global_config_path(workspace, env)
     if config_path.is_symlink():
         # Keep a symlinked (e.g. dotfile-managed) config; update its target.

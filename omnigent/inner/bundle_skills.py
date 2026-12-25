@@ -265,6 +265,7 @@ def claude_agents_skill_args(
     if not skills:
         return []
     target = overlay / ".claude" / "skills"
+    overlay.mkdir(mode=0o700)
     target.mkdir(parents=True)
     staged = False
     for skill in skills:
