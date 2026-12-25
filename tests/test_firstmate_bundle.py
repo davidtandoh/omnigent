@@ -12,6 +12,7 @@ import pytest
 
 from omnigent.policies.builtins.firstmate import (
     _extract_patch_text_paths,
+    merge_authority_guard,
     protected_scope_guard,
 )
 from omnigent.policies.registry import is_registered_handler, load_registry
@@ -31,6 +32,122 @@ WORKERS = {
 WORKER_GUARDS = {"blast_radius", "merge_authority_guard", "protected_scope_guard"}
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "ls /workspace",
+        "ls -d /workspace/*",
+        "find /workspace -maxdepth 6 -name x",
+        "rg --files tests -g '*x*'",
+        "grep x file | head",
+        "git grep x",
+        "gh search prs x --json title --jq '.[].title'",
+        "gh api repos/example/project/contents/file --jq .content | head",
+        "sed -n '1p;2p' file",
+    ],
+)
+def test_scope_read_only_commands(command: str) -> None:
+    policy = protected_scope_guard(protected_targets=["/workspace"])
+    assert callable(policy)
+    assert (
+        policy({"type": "tool_call", "data": {"name": "Bash", "arguments": {"command": command}}})[
+            "result"
+        ]
+        == "ALLOW"
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "touch /workspace/file",
+        "rm -rf /workspace/*",
+        "sed -i s/x/y/ /workspace/file",
+        "cat file > /workspace/file",
+        "find /workspace -delete",
+        "xargs rm /workspace/file",
+        "bash -c 'touch /workspace/file'",
+        "touch $UNKNOWN/file",
+        "gh api -X POST /unknown",
+    ],
+)
+def test_scope_mutations_remain_blocked(command: str) -> None:
+    policy = protected_scope_guard(protected_targets=["/workspace"], allow_read_only=True)
+    assert callable(policy)
+    assert (
+        policy(
+            {
+                "type": "tool_call",
+                "data": {"name": "Bash", "arguments": {"command": command, "cwd": "/workspace"}},
+            }
+        )["result"]
+        == "DENY"
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr merge 1",
+        "gh pr merge 1 --auto",
+        "git merge branch",
+        "gh api -X PUT repos/example/project/pulls/1/merge",
+        "curl -X PUT https://api.example.test/repos/example/project/pulls/1/merge",
+        "ls; gh pr merge 1",
+        "echo $(gh pr merge 1)",
+    ],
+)
+@pytest.mark.parametrize("mode,expected", [("ask", "ASK"), ("human_only", "DENY")])
+def test_merge_forms_still_gate(command: str, mode: str, expected: str) -> None:
+    policy = merge_authority_guard(mode=mode)
+    assert (
+        policy({"type": "tool_call", "data": {"name": "Bash", "arguments": {"command": command}}})[
+            "result"
+        ]
+        == expected
+    )
+
+
+def test_guard_configuration_defaults_and_strict_modes() -> None:
+    from omnigent.policies.builtins.firstmate import POLICY_REGISTRY
+
+    schemas = {row["handler"].rsplit(".", 1)[-1]: row for row in POLICY_REGISTRY}
+    scope = schemas["protected_scope_guard"]["params_schema"]["properties"]
+    assert {key: value["default"] for key, value in scope.items()} == {
+        "allow_read_only": True,
+        "on_unresolvable": "allow_reads",
+        "protected_targets": [],
+    }
+    merge = schemas["merge_authority_guard"]["params_schema"]["properties"]
+    assert merge["on_unparseable"]["default"] == "allow_non_merge"
+    event = {
+        "type": "tool_call",
+        "data": {
+            "name": "Bash",
+            "arguments": {
+                "command": "ls /workspace/*",
+            },
+        },
+    }
+    strict = protected_scope_guard(on_unresolvable="deny")
+    assert callable(strict)
+    assert strict(event)["result"] == "DENY"
+    event["data"]["arguments"]["command"] = "bash scripts/lint-standards.sh"
+    assert merge_authority_guard(on_unparseable="deny")(event)["result"] == "DENY"
+    assert (
+        protected_scope_guard(
+            {
+                "type": "tool_call",
+                "data": {
+                    "name": "sys_read_inbox",
+                    "arguments": {},
+                },
+            }
+        )["result"]
+        == "ALLOW"
+    )
+
+
 @pytest.fixture(scope="module")
 def desk() -> AgentSpec:
     load_registry()
@@ -39,6 +156,24 @@ def desk() -> AgentSpec:
 
 @pytest.fixture
 def gate(desk: AgentSpec, monkeypatch: pytest.MonkeyPatch) -> RunnerToolPolicyGate:
+    # Preserve the original strict-mode contract alongside default read allowances.
+    assert desk.guardrails
+    policies = [
+        replace(
+            p,
+            function=replace(
+                p.function,
+                arguments={
+                    "allow_read_only": False,
+                    "on_unresolvable": "deny",
+                },
+            ),
+        )
+        if isinstance(p, FunctionPolicySpec) and p.name == "protected_scope_guard"
+        else p
+        for p in desk.guardrails.policies
+    ]
+    desk = replace(desk, guardrails=replace(desk.guardrails, policies=policies))
     for key in (
         "FIRSTMATE_KEEL_STATUS_FILE",
         "FIRSTMATE_QUOTA_FILE",
@@ -398,7 +533,8 @@ def test_scope_checks_shell_operands_by_argument_role(
         {
             "type": "tool_call",
             "data": {"name": "sys_os_shell", "arguments": {"command": command}},
-        }
+        },
+        on_unresolvable="deny",
     )
     assert result["result"] == expected
 
@@ -909,6 +1045,20 @@ async def test_protected_scope_guard_checks_sys_session_send_workspace(
             },
         )
         assert (verdict_bad.action, verdict_bad.policy_name) == ("deny", "protected_scope_guard")
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["bash scripts/lint-standards.sh", "bash /workspace/scripts/lint-standards.sh"],
+)
+async def test_merge_authority_allows_non_merge_scripts(desk: AgentSpec, command: str) -> None:
+    assert desk.guardrails
+    policy = next(p for p in desk.guardrails.policies if p.name == "merge_authority_guard")
+    gate = RunnerToolPolicyGate.from_spec(
+        replace(desk, guardrails=replace(desk.guardrails, policies=[policy]))
+    )
+    verdict = await gate.evaluate_tool_call("Bash", {"command": command})
+    assert verdict.action == "allow"
 
 
 async def test_merge_authority_guard_blocks_fm_pr_merge_script_in_ask_mode(

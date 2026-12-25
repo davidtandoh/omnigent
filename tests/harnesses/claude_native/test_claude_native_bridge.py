@@ -11203,13 +11203,25 @@ def test_ensure_trusted_creates_config_when_missing(
     config_path = _redirect_home(monkeypatch, tmp_path / "home")
     workspace = tmp_path / "worktrees" / "feature-x"
     workspace.mkdir(parents=True)
-    added_dir = tmp_path / "bridge" / "agent-skills"
-    added_dir.mkdir(parents=True)
+    from omnigent.harnesses.claude_native import bridge
+
+    private_root = tmp_path / "managed"
+    private_root.mkdir(mode=0o700)
+    bridge_root = private_root / "claude-native"
+    bridge_root.mkdir(mode=0o700)
+    session_dir = bridge_root / "session"
+    session_dir.mkdir(mode=0o700)
+    added_dir = session_dir / "agent-skills"
+    added_dir.mkdir(mode=0o700)
+    monkeypatch.setattr(bridge, "_BRIDGE_ROOT_PARENT", private_root)
+    monkeypatch.setattr(bridge, "_BRIDGE_ROOT", bridge_root)
     (tmp_path / "bridge-link").symlink_to(tmp_path / "bridge", target_is_directory=True)
 
-    ensure_claude_workspace_trusted(
-        workspace, added_dirs=(tmp_path / "bridge-link" / "agent-skills",)
-    )
+    with pytest.raises(ValueError, match="managed skills"):
+        ensure_claude_workspace_trusted(
+            workspace, added_dirs=(tmp_path / "bridge-link" / "agent-skills",)
+        )
+    ensure_claude_workspace_trusted(workspace, added_dirs=(added_dir,))
 
     data = json.loads(config_path.read_text())
     # Global onboarding gate — without this Claude shows the theme/login
@@ -11313,8 +11325,18 @@ def test_ensure_trusted_idempotent_does_not_rewrite(
     config_path = _redirect_home(monkeypatch, tmp_path / "home")
     workspace = tmp_path / "worktrees" / "feature-z"
     workspace.mkdir(parents=True)
-    added_dir = tmp_path / "bridge" / "agent-skills"
-    added_dir.mkdir(parents=True)
+    from omnigent.harnesses.claude_native import bridge
+
+    private_root = tmp_path / "managed"
+    private_root.mkdir(mode=0o700)
+    bridge_root = private_root / "claude-native"
+    bridge_root.mkdir(mode=0o700)
+    session_dir = bridge_root / "session"
+    session_dir.mkdir(mode=0o700)
+    added_dir = session_dir / "agent-skills"
+    added_dir.mkdir(mode=0o700)
+    monkeypatch.setattr(bridge, "_BRIDGE_ROOT_PARENT", private_root)
+    monkeypatch.setattr(bridge, "_BRIDGE_ROOT", bridge_root)
     already = {
         "hasCompletedOnboarding": True,
         "hasSeenAutoDefaultNudge": True,
@@ -11330,6 +11352,11 @@ def test_ensure_trusted_idempotent_does_not_rewrite(
     ensure_claude_workspace_trusted(workspace, added_dirs=(added_dir,))
 
     # Byte-identical → the helper detected no change and never wrote.
+    assert config_path.read_bytes() == before
+
+    added_dir.chmod(0o755)
+    with pytest.raises(ValueError, match="private directories"):
+        ensure_claude_workspace_trusted(workspace, added_dirs=(added_dir,))
     assert config_path.read_bytes() == before
 
 
