@@ -129,6 +129,8 @@ class RuntimeCaps:
     native_hook_allow_cache_seconds: Callable[[], float] | None = None
     # The attached server's routing availability as of the last session init.
     remote_routing_available: bool = False
+    # Updated by optional server stamps, read whenever a tool surface is used.
+    remote_child_questions_available: bool = False
     github_repo_list_files: Mapping[str, frozenset[str]] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:

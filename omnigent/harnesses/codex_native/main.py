@@ -80,6 +80,7 @@ from omnigent.harnesses.codex_native.forwarder import (
 )
 from omnigent.harnesses.codex_native.state import read_launch_state, write_launch_state
 from omnigent.harnesses.codex_native.timeouts import TERMINAL_ENSURE_TIMEOUT_SECONDS
+from omnigent.host import local_server
 from omnigent.host.daemon_launch import (
     error_text,
     launch_or_reuse_daemon_runner,
@@ -107,9 +108,13 @@ from omnigent.native.native_terminal import (
     bind_session_runner as _bind_session_runner,
 )
 from omnigent.native.native_terminal import (
+    file_in_launch_project,
+    post_initial_prompt,
+    request_with_429_retry,
+)
+from omnigent.native.native_terminal import (
     normalize_extra_args as _normalize_extra_args,
 )
-from omnigent.native.native_terminal import post_initial_prompt, request_with_429_retry
 from omnigent.native.native_terminal import (
     terminal_attach_url as _attach_url,
 )
@@ -449,6 +454,7 @@ def run_codex_native(
     model: str | None = None,
     prompt: str | None = None,
     auto_open_conversation: bool = False,
+    project_id: str | None = None,
     launch_env: dict[str, str] | None = None,
     binding_json: bool = False,
 ) -> dict[str, object] | None:
@@ -466,6 +472,8 @@ def run_codex_native(
     :param prompt: Optional first prompt to send after launch.
     :param auto_open_conversation: When ``True``, open the
         browser conversation URL after the session is prepared.
+    :param project_id: Project to file a new session in, e.g.
+        ``"proj_abc123"``. Ignored when resuming.
     :param binding_json: Return a verified binding without attaching a TTY.
     :returns: The binding in binding mode; otherwise None after attachment ends.
     :raises click.ClickException: If setup fails.
@@ -493,6 +501,7 @@ def run_codex_native(
             model=model,
             prompt=prompt,
             auto_open_conversation=auto_open_conversation,
+            project_id=project_id,
             launch_env=launch_env,
             binding_json=binding_json,
         )
@@ -751,14 +760,18 @@ def _run_with_local_server(
     """
     from omnigent.chat import (
         _bundle_agent,
-        _find_free_port,
         _start_local_server,
         _stop_local_server,
         _wait_for_server,
     )
 
-    port = _find_free_port()
-    server_handle = _start_local_server(spec_path, port, ephemeral=False)
+    port, listener = local_server.reserve_local_server_port()
+    try:
+        server_handle = _start_local_server(spec_path, port, ephemeral=False, listener=listener)
+    finally:
+        # The child holds its own copy of the listening socket once spawned.
+        if listener is not None:
+            listener.close()
     base_url = f"http://127.0.0.1:{port}"
     try:
         _wait_for_server(port, server_handle)
@@ -835,6 +848,7 @@ def _run_with_remote_server(
     model: str | None,
     prompt: str | None,
     auto_open_conversation: bool = False,
+    project_id: str | None = None,
     launch_env: dict[str, str] | None = None,
     binding_json: bool = False,
 ) -> dict[str, object] | None:
@@ -851,6 +865,7 @@ def _run_with_remote_server(
     :param prompt: Optional first prompt.
     :param auto_open_conversation: When ``True``, open the
         browser conversation URL after the session is prepared.
+    :param project_id: Project to file a new session in, e.g. ``"proj_abc123"``.
     :param binding_json: Return a verified binding without attaching a TTY.
     :returns: The binding in binding mode; otherwise None.
     """
@@ -897,6 +912,7 @@ def _run_with_remote_server(
                     workspace=str(Path.cwd().resolve()),
                     startup_progress=progress,
                     launch_env=launch_env,
+                    project_id=project_id,
                 )
             if binding_json:
                 from omnigent.process_logging import data_dir
@@ -992,6 +1008,7 @@ async def _prepare_codex_terminal_via_daemon(
     workspace: str,
     launch_env: dict[str, str] | None = None,
     startup_progress: RunnerStartupProgress | None = None,
+    project_id: str | None = None,
 ) -> PreparedCodexTerminal:
     """
     Create or resume a Codex-native session through a daemon runner.
@@ -1016,6 +1033,8 @@ async def _prepare_codex_terminal_via_daemon(
         ``"/Users/me/repo"``.
     :param startup_progress: Optional user-visible progress renderer,
         e.g. a handle from :func:`runner_startup_progress`.
+    :param project_id: Project to file a fresh session in, e.g.
+        ``"proj_abc123"``. Unused when resuming *session_id*.
     :returns: Prepared terminal details for attaching.
     :raises click.ClickException: If setup fails.
     """
@@ -1040,6 +1059,7 @@ async def _prepare_codex_terminal_via_daemon(
                     bundle,
                     bridge_id=None,
                     terminal_launch_args=persist_args or None,
+                    project_id=project_id,
                 )
                 # Stable launcher contract: docs/runtime-launch-contract.md.
                 click.echo(f"Launch session: {conversation_url(base_url, created_id)}", err=True)
@@ -1780,6 +1800,7 @@ async def _create_codex_session(
     *,
     bridge_id: str | None,
     terminal_launch_args: list[str] | None = None,
+    project_id: str | None = None,
 ) -> str:
     """
     Create a bundled terminal-first Codex session.
@@ -1792,6 +1813,8 @@ async def _create_codex_session(
     :param terminal_launch_args: Codex harness launch CLI args to persist
         for runner-owned app-server and terminal launch, e.g.
         ``["--config", "approval_policy=on-request"]``.
+    :param project_id: Project to file the session in, e.g.
+        ``"proj_abc123"``. ``None`` leaves it unfiled.
     :returns: New Omnigent session id.
     """
     labels = dict(_SESSION_LABELS)
@@ -1802,6 +1825,7 @@ async def _create_codex_session(
     }
     if terminal_launch_args:
         metadata["terminal_launch_args"] = terminal_launch_args
+    file_in_launch_project(metadata, project_id)
     resp = await request_with_429_retry(
         lambda: client.post(
             "/v1/sessions",

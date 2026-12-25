@@ -298,7 +298,10 @@ def test_maintenance_start_reaps_only_owned_child_before_publication_failure(
                 ),
             )
             spawned = local_server._SpawnedLocalServer(
-                proc=child, log_path=tmp_path / "server.log", base_url="http://127.0.0.1:8123"
+                proc=child,
+                log_path=tmp_path / "server.log",
+                base_url="http://127.0.0.1:8123",
+                port=8123,
             )
             monkeypatch.setattr(
                 local_server, "_spawn_local_server", lambda *args, **kwargs: spawned

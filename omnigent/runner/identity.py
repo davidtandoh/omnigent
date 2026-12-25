@@ -19,6 +19,7 @@ from omnigent.process_logging import DATA_DIR_ENV_VAR, PROCESS_LOG_FILE_ENV_VAR
 RUNNER_ID_ENV_VAR = "OMNIGENT_RUNNER_ID"
 RUNNER_IDLE_TIMEOUT_S_ENV_VAR = "OMNIGENT_RUNNER_IDLE_TIMEOUT_S"
 ORCHESTRATION_SOURCE_HEADER = "X-Omnigent-Orchestration-Source"
+PROJECT_MOVE_TARGET_HEADER = "X-Omnigent-Project-Move-Target"
 # Names the conversation whose turn runs sys_agent_download, so the server can judge its actor.
 AGENT_DOWNLOAD_TOOL_HEADER = "X-Omnigent-Agent-Download"
 RUNNER_PARENT_PID_ENV_VAR = "OMNIGENT_RUNNER_PARENT_PID"
@@ -67,6 +68,10 @@ RUNNER_INTERACTIVE_SHELLS_ENV_VAR = "OMNIGENT_RUNNER_INTERACTIVE_SHELLS"
 # runner, so env filters further down admit them to harness processes.
 RUNNER_SESSION_ENV_NAMES_ENV_VAR = "OMNIGENT_RUNNER_SESSION_ENV_NAMES"
 RUNNER_TUNNEL_TOKEN_HEADER = "X-Omnigent-Runner-Tunnel-Token"
+# The bound runner advertises its envelope support on each MCP request.
+GUARDED_TASK_CHANGE_HEADER = "X-Omnigent-Guarded-Task-Change"
+GUARDED_TASK_CHANGE_V1 = "1"
+GUARDED_TASK_CHANGE_SDK_V1 = "1;claude-sdk-preapproved"
 # Sentinel ``Origin`` header that the project's own non-browser WebSocket
 # clients (runner -> server tunnel, host/daemon -> server tunnel,
 # terminal-attach) set on their handshakes so the server's CSWSH origin
