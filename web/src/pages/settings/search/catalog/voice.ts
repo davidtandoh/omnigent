@@ -146,7 +146,36 @@ export const VOICE_CONVERSATION_PROFILE_ENTRY = settingsEntry({
   keywords: ["live", "conversation", "profile", "realtime"],
 });
 
+export const VOICE_REFRESH_STATUS_ENTRY = settingsEntry({
+  id: "voice-refresh-status",
+  section: "voice",
+  label: "Refresh status",
+  description: "Reload the server's voice settings and provider status.",
+  keywords: ["voice", "provider", "reload"],
+});
+
+export const VOICE_SERVER_PROFILE_ENTRY = settingsEntry({
+  id: "voice-server-profile",
+  section: "voice",
+  label: "Server voice profile",
+  description: "Apply a server-defined preset combining dictation and read-aloud settings.",
+  keywords: ["voice", "provider", "preset"],
+});
+
+export const VOICE_READ_ALOUD_TEST_ENTRY = settingsEntry({
+  id: "voice-read-aloud-test",
+  section: "voice",
+  label: "Read-aloud test",
+  description: "Play a sample using the selected read-aloud settings.",
+  keywords: ["voice", "read aloud", "sample"],
+  parts: { play: "Test read aloud" },
+  nameAlternatives: { play: { prepared: "Play prepared audio", stop: "Stop test" } },
+});
+
 export const VOICE_SETTINGS = [
+  VOICE_REFRESH_STATUS_ENTRY,
+  VOICE_SERVER_PROFILE_ENTRY,
+  VOICE_READ_ALOUD_TEST_ENTRY,
   VOICE_CLOUD_OPT_IN_ENTRY,
   VOICE_STT_PROVIDER_ENTRY,
   VOICE_STT_MODEL_ENTRY,

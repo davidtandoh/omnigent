@@ -2331,19 +2331,21 @@ def ensure_claude_workspace_trusted(
             ) from exc
     directories = _claude_trusted_directories(workspace, added_dirs)
     # A fully configured, read-only profile must still be usable.
-    if _claude_trust_update(config_path, directories) is None:
+    if _claude_trust_update(config_path, directories, added_dirs=added_dirs) is None:
         return
 
     config_path.parent.mkdir(parents=True, exist_ok=True)
     # Claude reserves <config>.lock for a directory. Re-read under our own
     # lock so a concurrent launch cannot overwrite another session's trust.
     with FileLock(f"{config_path}.omnigent.lock", mode=0o600, timeout=5):
-        updated = _claude_trust_update(config_path, directories)
+        updated = _claude_trust_update(config_path, directories, added_dirs=added_dirs)
         if updated is not None:
             _atomic_write_user_json(config_path, updated)
 
 
-def _claude_trust_update(config_path: Path, directories: Sequence[Path]) -> _JsonObject | None:
+def _claude_trust_update(
+    config_path: Path, directories: Sequence[Path], *, added_dirs: Sequence[Path]
+) -> _JsonObject | None:
     """Return the updated config, or None when all startup gates are satisfied."""
     if config_path.exists():
         if not config_path.is_file():
@@ -2377,9 +2379,12 @@ def _claude_trust_update(config_path: Path, directories: Sequence[Path]) -> _Jso
     projects = data.setdefault("projects", {})
     if not isinstance(projects, dict):
         raise ValueError(f"{config_path} 'projects' is not a JSON object; refusing to overwrite.")
-    for directory in directories:
-        # Forward slashes on Windows match the key format Claude Code writes.
-        project_key = directory.resolve().as_posix()
+    # Only existing overlay entries need individual handling. Root trust serves new overlays.
+    project_keys = [directory.resolve().as_posix() for directory in directories]
+    project_keys.extend(
+        key for directory in added_dirs if (key := directory.resolve().as_posix()) in projects
+    )
+    for project_key in dict.fromkeys(project_keys):
         project = projects.setdefault(project_key, {})
         if not isinstance(project, dict):
             raise ValueError(

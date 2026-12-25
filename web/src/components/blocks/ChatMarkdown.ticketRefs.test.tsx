@@ -86,6 +86,10 @@ beforeEach(() => {
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     const path = new URL(input instanceof Request ? input.url : String(input), "http://localhost")
       .pathname;
+    // The side chat checks whether this server supports its optional voice controls.
+    if (path === "/v1/settings/voice" || path === "/v1/voice/capabilities") {
+      return new Response(null, { status: 404 });
+    }
     requests.push(path);
     if (!onlineManager.isOnline()) throw new TypeError("Failed to fetch");
     if (readFailure?.path === path) {

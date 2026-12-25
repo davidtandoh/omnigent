@@ -401,6 +401,11 @@ entries:
       - omnigent/server/routes/voice.py
       - web/src/lib/speechSanitizer.ts
       - web/src/lib/voicePreferences.test.ts
+      - web/src/pages/settings/SettingsVoiceSection.tsx
+      - web/src/pages/settings/SettingsVoiceSection.test.tsx
+      - web/src/pages/settings/search/catalog/voice.ts
+      - web/src/pages/settings/voice/VoiceProviderStatusGrid.tsx
+      - web/src/pages/settings/voice/VoiceReadAloudSection.tsx
       - web/src/pages/settings/voice/VoiceDictationSection.tsx
     upstream_touchpoints:
       - path: omnigent/server/app.py

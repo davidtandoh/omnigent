@@ -28,6 +28,7 @@ import {
   type VoicePreferences,
 } from "@/lib/voicePreferences";
 import {
+  VOICE_READ_ALOUD_TEST_ENTRY,
   VOICE_TTS_MODEL_ENTRY,
   VOICE_TTS_PROVIDER_ENTRY,
   VOICE_TTS_SPEED_ENTRY,
@@ -267,13 +268,24 @@ export function VoiceReadAloudSection({
         </SettingsItem>
       </div>
 
-      <div className="mt-4 flex items-center justify-between gap-3 border-t border-border pt-4">
+      <SettingsItem
+        entry={VOICE_READ_ALOUD_TEST_ENTRY}
+        className="mt-4 flex items-center justify-between gap-3 border-t border-border pt-4"
+      >
+        <SettingsEntryLabel entry={VOICE_READ_ALOUD_TEST_ENTRY} className="sr-only" />
         <span className="text-xs text-muted-foreground">
           {pendingSaves > 0
             ? "Saving preferences…"
             : "Preferences apply immediately to dictation and read aloud."}
         </span>
         <Button
+          {...settingsControlProps(
+            VOICE_READ_ALOUD_TEST_ENTRY,
+            "play",
+            isTestingAudio
+              ? { alternative: testPhase === "ready" ? "prepared" : "stop" }
+              : undefined,
+          )}
           type="button"
           variant="outline"
           size="sm"
@@ -294,7 +306,7 @@ export function VoiceReadAloudSection({
               : "Stop test"
             : "Test read aloud"}
         </Button>
-      </div>
+      </SettingsItem>
     </SettingsGroup>
   );
 }

@@ -22,6 +22,8 @@ from tests.db.test_migration_session_permissions_comment_level import _insert
 _BEFORE_SAVED_INPUTS = "c41f7a92d5b6"
 _SAVED_INPUTS = "4ba762d9ce13"
 _COMMENT_LEVEL = "3fd1939f09ed"
+_FORK_BEFORE_SYNC = "g026a6b7c8d9"
+_GUARDED_PR81 = "h026b7c8d9e0"
 _TABLE = "session_permissions"
 _CONVERSATION_INDEX = "ix_session_permissions_conversation_id"
 _SAVED_INPUT_INDEX = "ix_conversation_items_pending_status_position"
@@ -89,11 +91,11 @@ def test_the_comment_level_follows_the_saved_input_index() -> None:
 
 @pytest.mark.parametrize("deployed", [_BEFORE_SAVED_INPUTS, _SAVED_INPUTS])
 def test_each_deployed_revision_upgrades_to_one_head(engine: sa.Engine, deployed: str) -> None:
-    """A database at the saved-input index, or at its parent from before it."""
+    """Both deployed upstream revisions upgrade without dropping the retained fork branch."""
     _migrate_on_one_connection(engine, _BEFORE_SAVED_INPUTS, downgrade=True)
     if deployed != _BEFORE_SAVED_INPUTS:
         _migrate_on_one_connection(engine, deployed)
-    assert _versions(engine) == {deployed}
+    assert _versions(engine) == {deployed, _FORK_BEFORE_SYNC}
     _insert(engine, _GRANTS)
 
     _migrate_on_one_connection(engine, "head")
@@ -109,7 +111,7 @@ def test_downgrade_to_the_saved_input_index_keeps_its_schema(engine: sa.Engine) 
     # Leaving the comment level demotes its grants to read; the earlier schema stays.
     reader = (0, "commenter@example.com", 1)
     _migrate_on_one_connection(engine, _SAVED_INPUTS, downgrade=True)
-    assert _versions(engine) == {_SAVED_INPUTS}
+    assert _versions(engine) == {_SAVED_INPUTS, _GUARDED_PR81}
     assert _CONVERSATION_INDEX in _indexes(engine, _TABLE)
     assert _SAVED_INPUT_INDEX in _indexes(engine, "conversation_items")
     assert _grants(engine) == {*_GRANTS, reader}

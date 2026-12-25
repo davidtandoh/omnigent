@@ -2,7 +2,9 @@
 
 import { CheckCircle2Icon, CloudIcon, MicIcon } from "lucide-react";
 import { SettingsGroup } from "@/components/SettingsGroup";
-import { SettingsLabel } from "@/components/SettingsLabel";
+import { VOICE_SERVER_PROFILE_ENTRY } from "@/pages/settings/search/catalog/voice";
+import { SettingsEntryLabel, SettingsItem } from "@/pages/settings/search/SettingsItem";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import {
   Select,
   SelectContent,
@@ -193,11 +195,11 @@ export function VoiceProviderStatusGrid({
       </div>
 
       {profiles.length > 0 && (profiles.length > 1 || profiles[0].id !== selectedProfile) && (
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
-          <SettingsLabel
-            label="Server voice profile"
-            description="Apply a server-defined preset combining dictation and read-aloud settings."
-          />
+        <SettingsItem
+          entry={VOICE_SERVER_PROFILE_ENTRY}
+          className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4"
+        >
+          <SettingsEntryLabel entry={VOICE_SERVER_PROFILE_ENTRY} />
           <Select
             value={selectedProfile ?? ""}
             onValueChange={(value) => {
@@ -206,7 +208,7 @@ export function VoiceProviderStatusGrid({
             }}
           >
             <SelectTrigger
-              aria-label="Server voice profile"
+              {...settingsControlProps(VOICE_SERVER_PROFILE_ENTRY)}
               className="w-56"
               data-testid="voice-profile-select"
             >
@@ -220,7 +222,7 @@ export function VoiceProviderStatusGrid({
               ))}
             </SelectContent>
           </Select>
-        </div>
+        </SettingsItem>
       )}
     </SettingsGroup>
   );

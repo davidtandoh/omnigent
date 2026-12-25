@@ -2435,13 +2435,25 @@ def test_decline_mode_refuses_a_genuine_folder_decline_with_claude_code_fields(
     assert config.read_text(encoding="utf-8") == before
 
 
+@pytest.fixture
+def managed_overlay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    private_root = tmp_path / "managed"
+    bridge_root = private_root / "claude-native"
+    session_dir = bridge_root / "session"
+    overlay = session_dir / "agent-skills"
+    for directory in (private_root, bridge_root, session_dir, overlay):
+        directory.mkdir(mode=0o700)
+    monkeypatch.setattr(bridge, "_BRIDGE_ROOT_PARENT", private_root)
+    monkeypatch.setattr(bridge, "_BRIDGE_ROOT", bridge_root)
+    return overlay
+
+
 def test_decline_mode_seeds_an_added_directory_claude_code_wrote_after_a_session(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed_overlay: Path
 ) -> None:
     workspace = tmp_path / "repo"
     workspace.mkdir()
-    added = tmp_path / "agent-skills"
-    added.mkdir()
+    added = managed_overlay
     home = tmp_path / "home"
     config = _write_projects(home, {added: _claude_code_entry(False, session_ran=True)})
     monkeypatch.setenv(bridge.PROJECT_MCP_SERVERS_ENV_VAR, "decline")
@@ -2453,12 +2465,11 @@ def test_decline_mode_seeds_an_added_directory_claude_code_wrote_after_a_session
 
 
 def test_decline_mode_refuses_a_genuine_added_directory_decline(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed_overlay: Path
 ) -> None:
     workspace = tmp_path / "repo"
     workspace.mkdir()
-    added = tmp_path / "agent-skills"
-    added.mkdir()
+    added = managed_overlay
     home = tmp_path / "home"
     config = _write_projects(home, {added: _claude_code_entry(False, session_ran=False)})
     before = config.read_text(encoding="utf-8")

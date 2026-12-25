@@ -859,9 +859,11 @@ async def test_prepare_codex_terminal_via_daemon_announces_created_session_befor
         *,
         bridge_id: str | None,
         terminal_launch_args: list[str] | None = None,
+        project_id: str | None = None,
     ) -> str:
         """Create the session immediately."""
         del client, bundle, bridge_id, terminal_launch_args
+        assert project_id is None
         return session_id
 
     async def fake_host_online(client: object, host_id: str, *, timeout_s: float) -> None:

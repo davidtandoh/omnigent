@@ -14,8 +14,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
+import {
+  FALLBACK_SERVER_INFO,
+  type ServerInfo,
+  type VoiceCapabilities,
+  type VoiceProviderCapability,
+} from "@/lib/capabilities";
 import { setOmnigentHostConfig } from "@/lib/host";
+import { DEFAULT_VOICE_PREFERENCES, resetVoicePreferencesCache } from "@/lib/voicePreferences";
 import { SettingsPage } from "@/pages/SettingsPage";
 import type { SettingsSectionId } from "@/shell/settingsNav";
 import {
@@ -542,7 +548,66 @@ function harnessPageScenario(harness: NativeHarnessId): SettingsAuditScenario {
   };
 }
 
+const VOICE_PROVIDER: VoiceProviderCapability = {
+  id: "openai",
+  label: "OpenAI",
+  roles: ["transcription", "synthesis", "conversation"],
+  available: true,
+  unavailable_reason: null,
+  external_data: true,
+  data_destination: "Configured speech service",
+  streaming: true,
+  models: ["model-example"],
+  default_model: "model-example",
+  voices: [{ id: "voice-example", label: "Example voice" }],
+  default_voice: "voice-example",
+  supports_language: true,
+  supports_keyterms: true,
+  supports_speed: true,
+};
+const VOICE_CAPABILITIES: VoiceCapabilities = {
+  enabled: true,
+  allow_cloud: true,
+  custom_cloud_allowed: true,
+  default_profile: "approved",
+  default_dictation_engine: "sherpa",
+  profiles: [
+    {
+      id: "approved",
+      label: "Approved realtime",
+      transcription: null,
+      synthesis: null,
+      conversation: { provider: "openai", model: "model-example", voice: "voice-example" },
+    },
+  ],
+  transcription_providers: [VOICE_PROVIDER],
+  synthesis_providers: [VOICE_PROVIDER],
+  conversation_providers: [VOICE_PROVIDER],
+};
+
 const SCENARIOS: readonly SettingsAuditScenario[] = [
+  {
+    section: "voice",
+    scenario: "custom speech providers and an approved live profile",
+    setup: resetVoicePreferencesCache,
+    routes: [
+      { url: "/v1/voice/capabilities", body: VOICE_CAPABILITIES },
+      {
+        url: "/v1/settings/voice",
+        body: {
+          ...DEFAULT_VOICE_PREFERENCES,
+          cloud_opt_in: true,
+          stt_profile: "custom",
+          stt_provider: "openai",
+          tts_profile: "custom",
+          tts_provider: "openai",
+          conversation_profile: "custom",
+          conversation_mode: "live",
+        },
+      },
+    ],
+    ready: [{ row: "voice-conversation-instructions" }, { row: "voice-stt-keyterms" }],
+  },
   {
     section: "notifications",
     scenario: "desktop notification settings",

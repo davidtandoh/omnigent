@@ -46,6 +46,7 @@ args = json.loads(sys.argv[1])
 root = Path(args["bridge_root"])
 bridge._TRUSTED_PARENT = root
 bridge._BRIDGE_ROOT = root
+bridge._BRIDGE_ROOT_PARENT = root.parent
 bridge_dir = Path(args["bridge_dir"])
 read_done = Path(args["read_done"])
 resume = Path(args["resume"])
@@ -221,12 +222,20 @@ def test_concurrent_launches_keep_both_workspaces_and_the_bridge_root_trusted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Sessions share overlay trust but must preserve each other's workspace entries."""
-    bridge_root = tmp_path / "bridge"
+    private_root = tmp_path / "managed"
+    private_root.mkdir(mode=0o700)
+    bridge_root = private_root / "bridge"
+    bridge_root.mkdir(mode=0o700)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT_PARENT", private_root
+    )
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", bridge_root)
     first, second = tmp_path / "one", tmp_path / "two"
     for workspace in (first, second):
         workspace.mkdir()
-        (bridge_root / workspace.name / "agent-skills").mkdir(parents=True)
+        session_dir = bridge_root / workspace.name
+        session_dir.mkdir(mode=0o700)
+        (session_dir / "agent-skills").mkdir(mode=0o700)
     env = {"HOME": str(tmp_path)}
 
     with (

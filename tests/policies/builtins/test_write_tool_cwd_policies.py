@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -491,10 +492,10 @@ def test_an_acp_write_is_gated_with_the_session_cwd_and_a_read_without(harness: 
     assert "cwd" not in seen[-1]
 
 
-def test_worktree_guard_checks_every_normalized_acp_target() -> None:
+def test_worktree_guard_checks_every_normalized_acp_target(tmp_path: Path) -> None:
     # The executor puts every filesystem target of an ACP edit into ``paths``;
     # one escaping target denies the whole call.
-    guard = worktree_guard()
+    guard = worktree_guard(session_workspace=str(tmp_path.resolve()))
     call = _call("sys_os_edit", {"path": "src/a.py", "paths": ["src/a.py", "/etc/hosts"]})
     assert _result(guard(call, {})) == "DENY"
     in_tree = _call("sys_os_edit", {"path": "src/a.py", "paths": ["src/a.py", "src/b.py"]})

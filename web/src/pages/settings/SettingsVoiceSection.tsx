@@ -28,7 +28,10 @@ import {
   useVoiceScope,
   type VoicePreferences,
 } from "@/lib/voicePreferences";
-import { VOICE_CLOUD_OPT_IN_ENTRY } from "@/pages/settings/search/catalog/voice";
+import {
+  VOICE_CLOUD_OPT_IN_ENTRY,
+  VOICE_REFRESH_STATUS_ENTRY,
+} from "@/pages/settings/search/catalog/voice";
 import { SettingsEntryLabel, SettingsItem } from "@/pages/settings/search/SettingsItem";
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import { cn } from "@/lib/utils";
@@ -204,17 +207,21 @@ function VoiceSettings({ scope }: { scope: string }) {
             dictation may send audio to the browser’s speech service.
           </p>
         </div>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          disabled={refreshing}
-          onClick={() => void refreshCapabilities()}
-          data-testid="voice-refresh-capabilities"
-        >
-          <RefreshCwIcon className={cn("mr-1.5 size-3.5", refreshing && "animate-spin")} />
-          Refresh status
-        </Button>
+        <SettingsItem entry={VOICE_REFRESH_STATUS_ENTRY}>
+          <SettingsEntryLabel entry={VOICE_REFRESH_STATUS_ENTRY} className="sr-only" />
+          <Button
+            {...settingsControlProps(VOICE_REFRESH_STATUS_ENTRY)}
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={refreshing}
+            onClick={() => void refreshCapabilities()}
+            data-testid="voice-refresh-capabilities"
+          >
+            <RefreshCwIcon className={cn("mr-1.5 size-3.5", refreshing && "animate-spin")} />
+            Refresh status
+          </Button>
+        </SettingsItem>
       </div>
 
       {configStatus === "unsupported" && (
