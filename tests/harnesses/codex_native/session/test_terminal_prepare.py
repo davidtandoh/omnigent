@@ -379,7 +379,9 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_fres
         captured.update(kwargs)
         raise _Sentinel
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12401)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12401, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -447,7 +449,9 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_resu
         captured.update(kwargs)
         raise _Sentinel
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12402)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12402, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -738,6 +742,7 @@ async def test_prepare_codex_terminal_via_daemon_overlaps_create_and_host_wait(
     """
     order: list[str] = []
     host_waits = 0
+    created_in_projects: list[str | None] = []
 
     async def fake_create(
         client: object,
@@ -745,9 +750,11 @@ async def test_prepare_codex_terminal_via_daemon_overlaps_create_and_host_wait(
         *,
         bridge_id: str | None,
         terminal_launch_args: list[str] | None = None,
+        project_id: str | None = None,
     ) -> str:
         """Record the create window, yielding so a concurrent wait can start."""
         del client, bundle, bridge_id, terminal_launch_args
+        created_in_projects.append(project_id)
         order.append("create:start")
         await asyncio.sleep(0)
         order.append("create:end")
@@ -814,9 +821,11 @@ async def test_prepare_codex_terminal_via_daemon_overlaps_create_and_host_wait(
         model=None,
         host_id="host_local",
         workspace="/repo",
+        project_id="proj_factory",
     )
 
     assert prepared.session_id == "conv_new"
+    assert created_in_projects == ["proj_factory"]
     assert order.index("host:start") < order.index("create:end")
     assert host_waits == 1
 
@@ -850,9 +859,11 @@ async def test_prepare_codex_terminal_via_daemon_announces_created_session_befor
         *,
         bridge_id: str | None,
         terminal_launch_args: list[str] | None = None,
+        project_id: str | None = None,
     ) -> str:
         """Create the session immediately."""
         del client, bundle, bridge_id, terminal_launch_args
+        assert project_id is None
         return session_id
 
     async def fake_host_online(client: object, host_id: str, *, timeout_s: float) -> None:

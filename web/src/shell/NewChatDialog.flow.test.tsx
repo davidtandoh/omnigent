@@ -71,7 +71,7 @@ vi.mock("@/lib/dictation", async (importOriginal) => ({
   DictationSession: { start: dictationMocks.start },
 }));
 
-import { authenticatedFetch } from "@/lib/identity";
+import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import type * as IdentityModule from "@/lib/identity";
 import { authorizeRegistryService, registryRequest } from "@/lib/mcpRegistry";
 import { readLastMcpServices, writeLastMcpServices } from "@/lib/mcpPreferences";
@@ -263,6 +263,8 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => ({
 // here so exact create-POST call-count assertions only observe the POST.
 vi.mock("@/lib/agentLabels", async (importOriginal) => ({
   ...(await importOriginal<typeof AgentLabelsModule>()),
+  // The harness-capability read is not under test here; keep it from fetching /v1/harnesses.
+  useWorkspaceTrustPreAnsweredHarnesses: () => new Set<string>(),
   useBrainHarnessLabels: () => ({
     "claude-sdk": "Claude SDK",
     codex: "Codex",
@@ -2158,6 +2160,10 @@ describe("NewChatLandingScreen create flow", () => {
   it.each(["original task", "corrected task", ""])(
     "returns only the canceled draft after creation fails: %j",
     async (corrected) => {
+      vi.mocked(getCurrentUserId).mockReturnValue("alice");
+      onTestFinished(() => {
+        vi.mocked(getCurrentUserId).mockReset();
+      });
       const tempConvId = "temp:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
       let resolveCreate!: (response: Response) => void;
       vi.mocked(authenticatedFetch).mockReturnValueOnce(
@@ -2195,12 +2201,12 @@ describe("NewChatLandingScreen create flow", () => {
       expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(corrected);
       expect(hydrateLocalConversationMock).not.toHaveBeenCalled();
 
-      // Editing the recovered draft and reloading never brings the link's text back.
+      // A reload keeps the edited draft and never brings the link's text back.
       typeMessage(`${corrected} edited`);
       cleanup();
       resetLandingDraft();
       renderLanding();
-      expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("");
+      expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(`${corrected} edited`);
     },
   );
 

@@ -6,7 +6,6 @@
 import { writeRetentionDays } from "@/lib/retentionPreferences";
 import { EmbeddedProvider } from "@/lib/embedded";
 import { writeThemePalette } from "@/lib/themePalette";
-import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -15,8 +14,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
+import {
+  FALLBACK_SERVER_INFO,
+  type ServerInfo,
+  type VoiceCapabilities,
+  type VoiceProviderCapability,
+} from "@/lib/capabilities";
 import { setOmnigentHostConfig } from "@/lib/host";
+import { DEFAULT_VOICE_PREFERENCES, resetVoicePreferencesCache } from "@/lib/voicePreferences";
 import { SettingsPage } from "@/pages/SettingsPage";
 import type { SettingsSectionId } from "@/shell/settingsNav";
 import {
@@ -43,6 +48,7 @@ import { SECTION_CATALOGS, SETTINGS_ENTRIES } from "./catalog";
 import type { SettingsEntry } from "./catalog/types";
 import { UNOWNED_CONTROLS } from "./settingsUnownedBaseline";
 import {
+  CLAUDE_ACCOUNTS_ENTRY,
   HARNESS_CARD_ENTRIES,
   FIX_DIALOG_PARTS,
   HARNESS_CREDENTIAL_ENTRIES,
@@ -104,7 +110,8 @@ const ARCHIVED_PAGE = {
 /** The archived session, filed in a project. */
 const ARCHIVED_IN_PROJECT = {
   ...ARCHIVED_PAGE.data[0],
-  labels: { [PROJECT_LABEL_KEY]: "Docs site" },
+  project_id: "p_docs",
+  labels: {},
 };
 const page = (data: unknown[]) => ({ data, has_more: false, last_id: null });
 const STARTUP = { resolved_path: "/usr/local/bin/agent", command_source: "default", arg_count: 0 };
@@ -352,6 +359,7 @@ const ON_DETAIL_PAGE = "It's on the harness's own page.";
 // The grid shows none of the harness pages' rows.
 const HARNESS_PAGE_HIDES = Object.fromEntries(
   [
+    CLAUDE_ACCOUNTS_ENTRY.id,
     ...ALL_HARNESSES.flatMap((harness) => [
       HARNESS_DETAIL_ENTRIES.entry(harness).id,
       HARNESS_CREDENTIAL_ENTRIES.entry(harness).id,
@@ -402,11 +410,10 @@ const OMNI_ADVISOR_PROMPT: SettingsRoute = {
   url: "/v1/proactive-agent/prompt",
   body: { prompt: "Be useful.", default_prompt: "Be useful.", overridden: false },
 };
-const FLOATING_PANES_UNAVAILABLE =
-  "Shows only where sidebar v2 or floating panes is on; the web › sidebar v2 scenario checks it.";
-const APPEARANCE_HIDES = { "pane-corners": FLOATING_PANES_UNAVAILABLE };
 const PULL_REQUESTS_V2_OFF =
   "Shows only where Pull Requests v2 is on; the web › pull requests v2 scenario checks it.";
+const READ_BUDGET_OFF =
+  "Shows only where the server's github_read_budget is on; the web › GitHub read budget scenario checks it.";
 const CHROME_BROWSER_OFF =
   "Shows only where the server offers the Chrome browser; the web › Chrome browser scenario checks it.";
 const GENERAL_WEB_HIDES = {
@@ -421,8 +428,10 @@ const GENERAL_WEB_HIDES = {
   "trusted-remote-hosts": DESKTOP_ONLY,
   "admin-view": ADMIN_VIEW_NOT_LOADED,
   "project-kanban-board": PROJECT_KANBAN_OFF,
+  "project-kanban-nested-cards": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
   "pull-request-open-destination": PULL_REQUESTS_V2_OFF,
+  "pull-request-refresh": READ_BUDGET_OFF,
 };
 const TITLES_LOADED = "0 / 500 characters";
 const TITLES_SAVED = "16 / 500 characters";
@@ -510,6 +519,7 @@ const nestedPageIds = (harness: NativeHarnessId) => [
 const pageRowIds = (harness: NativeHarnessId) => [
   HARNESS_DETAIL_ENTRIES.entry(harness).id,
   HARNESS_CREDENTIAL_ENTRIES.entry(harness).id,
+  ...(harness === "claude-native" ? [CLAUDE_ACCOUNTS_ENTRY.id] : []),
   ...(isInventoryPageHarness(harness) ? [MCP_SERVER_LIST_ENTRIES.entry(harness).id] : []),
   ...nestedPageIds(harness),
 ];
@@ -541,7 +551,149 @@ function harnessPageScenario(harness: NativeHarnessId): SettingsAuditScenario {
   };
 }
 
+const VOICE_PROVIDER: VoiceProviderCapability = {
+  id: "openai",
+  label: "OpenAI",
+  roles: ["transcription", "synthesis", "conversation"],
+  available: true,
+  unavailable_reason: null,
+  external_data: true,
+  data_destination: "Configured speech service",
+  streaming: true,
+  models: ["model-example"],
+  default_model: "model-example",
+  voices: [{ id: "voice-example", label: "Example voice" }],
+  default_voice: "voice-example",
+  supports_language: true,
+  supports_keyterms: true,
+  supports_speed: true,
+  allows_custom_models: true,
+  allows_custom_voices: true,
+  can_manage_credentials: true,
+  credential_source: "keychain",
+  has_stored_credential: true,
+};
+const VOICE_CAPABILITIES: VoiceCapabilities = {
+  enabled: true,
+  allow_cloud: true,
+  custom_cloud_allowed: true,
+  default_profile: "approved",
+  default_dictation_engine: "sherpa",
+  profiles: [
+    {
+      id: "approved",
+      label: "Approved realtime",
+      transcription: null,
+      synthesis: null,
+      conversation: { provider: "openai", model: "model-example", voice: "voice-example" },
+    },
+  ],
+  transcription_providers: [VOICE_PROVIDER],
+  synthesis_providers: [VOICE_PROVIDER],
+  conversation_providers: [VOICE_PROVIDER],
+};
+
 const SCENARIOS: readonly SettingsAuditScenario[] = [
+  {
+    section: "voice",
+    scenario: "custom speech providers and an approved live profile",
+    setup: resetVoicePreferencesCache,
+    routes: [
+      { url: "/v1/voice/capabilities", body: VOICE_CAPABILITIES },
+      {
+        url: "/v1/settings/voice",
+        body: {
+          ...DEFAULT_VOICE_PREFERENCES,
+          cloud_opt_in: true,
+          stt_profile: "custom",
+          stt_provider: "openai",
+          stt_model: "custom-model",
+          tts_profile: "custom",
+          tts_provider: "openai",
+          tts_model: "custom-model",
+          tts_voice: "custom-voice",
+          conversation_profile: "custom",
+          conversation_mode: "live",
+          conversation_model: "custom-model",
+          conversation_voice: "custom-voice",
+        },
+      },
+    ],
+    states: {
+      "voice-stt-model": ["editing a custom ID"],
+      "voice-tts-model": ["editing a custom ID"],
+      "voice-tts-voice": ["editing a custom ID"],
+      "voice-conversation-model": ["editing a custom ID"],
+      "voice-conversation-voice": ["editing a custom ID"],
+    },
+    ready: [
+      { row: "voice-conversation-instructions" },
+      { row: "voice-stt-keyterms" },
+      { label: "Custom read-aloud voice ID" },
+    ],
+    actions: [
+      {
+        name: "read-aloud voice choices",
+        open: () => userEvent.click(screen.getByRole("combobox", { name: "Read-aloud voice" })),
+        witness: { option: "Example voice" },
+      },
+    ],
+    inlineActions: [
+      {
+        name: "editing a provider credential",
+        open: () => userEvent.click(screen.getByRole("button", { name: "Replace API key" })),
+        witness: { label: "OpenAI API key" },
+        close: () => userEvent.click(screen.getByRole("button", { name: "Cancel" })),
+      },
+    ],
+  },
+  {
+    section: "voice",
+    scenario: "local speech defaults when server settings fail to load",
+    setup: resetVoicePreferencesCache,
+    routes: [
+      { url: "/v1/voice/capabilities", body: VOICE_CAPABILITIES },
+      { url: "/v1/settings/voice", status: 503, body: { detail: "Unavailable" } },
+    ],
+    states: {
+      "voice-refresh-status": ["load failed"],
+      "voice-stt-provider": ["using a preset"],
+      "voice-tts-provider": ["using a preset"],
+    },
+    ready: [{ label: "Retry" }],
+    hides: Object.fromEntries(
+      [
+        "voice-stt-model",
+        "voice-stt-language",
+        "voice-stt-keyterms",
+        "voice-tts-model",
+        "voice-tts-voice",
+      ].map((id) => [id, "Local defaults have no server speech configuration."]),
+    ),
+  },
+  {
+    section: "notifications",
+    scenario: "desktop notification settings",
+    ready: [{ row: "notification-mode" }],
+    setup: () => {
+      vi.stubGlobal("omnigentDesktop", {
+        kind: "electron",
+        getNotificationSettings: async () => ({
+          mode: "when-away",
+          soundEnabled: false,
+          soundName: "Glass",
+          sounds: ["Glass", "Ping"],
+        }),
+      });
+    },
+    actions: [
+      {
+        name: "notification sound choices",
+        open: () => userEvent.click(screen.getByRole("combobox", { name: "Notification sound" })),
+        witness: { option: "Ping" },
+      },
+    ],
+  },
   {
     section: "general",
     scenario: "desktop trusted hosts",
@@ -705,6 +857,69 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     states: { "session-title-instructions": ["loaded"] },
   },
   {
+    section: "managed-memory",
+    scenario: "web memory",
+    info: { memory: true },
+    routes: [
+      { url: "/v1/settings/managed-memory", body: { enabled: true } },
+      {
+        url: "/v1/memory/entries?page_size=25",
+        body: { entries: [{ path: "memory-a", description: "A memory" }], next_page_token: null },
+      },
+      { url: "/v1/memory/entry?path=memory-a", status: 500, body: {} },
+    ],
+    ready: ["A memory", "Use managed memory"],
+    states: { "managed-memory": ["loaded", "preference-loaded", "path-filter"] },
+    actions: [
+      {
+        name: "delete memories",
+        origin: "managed-memory:delete",
+        prepare: () => userEvent.click(screen.getByRole("checkbox", { name: "Select memory-a" })),
+        open: () =>
+          userEvent.click(screen.getByRole("button", { name: "Delete selected memories" })),
+        witness: "Delete selected memories?",
+      },
+    ],
+    inlineActions: [
+      {
+        name: "memory detail error",
+        open: () => userEvent.click(screen.getByRole("button", { name: "View memory" })),
+        witness: "Could not load memory.",
+        states: {
+          "managed-memory": ["loaded", "detail-error", "preference-loaded", "path-filter"],
+        },
+        close: () => userEvent.click(screen.getByRole("button", { name: "View memory" })),
+      },
+    ],
+  },
+  {
+    section: "managed-memory",
+    scenario: "web memory list error",
+    info: { memory: true },
+    routes: [
+      { url: "/v1/memory/entries?page_size=25", status: 500, body: {} },
+      { url: "/v1/settings/managed-memory", status: 500, body: {} },
+    ],
+    ready: ["Could not load memories."],
+    states: {
+      "managed-memory": ["error", "preference-error", "path-filter"],
+    },
+  },
+  {
+    section: "managed-memory",
+    scenario: "web memory search",
+    info: { memory: true, memory_search: true },
+    routes: [
+      { url: "/v1/settings/managed-memory", body: { enabled: true } },
+      {
+        url: "/v1/memory/entries?page_size=25",
+        body: { entries: [], next_page_token: null },
+      },
+    ],
+    ready: ["Search memories", "Use managed memory"],
+    states: { "managed-memory": ["loaded", "preference-loaded", "search"] },
+  },
+  {
     section: "general",
     scenario: "web › pull requests v2",
     info: {
@@ -713,6 +928,16 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ready: [TITLES_LOADED],
     hides: Object.fromEntries(
       Object.entries(GENERAL_WEB_HIDES).filter(([id]) => id !== "pull-request-open-destination"),
+    ),
+    states: { "session-title-instructions": ["loaded"] },
+  },
+  {
+    section: "general",
+    scenario: "web › GitHub read budget",
+    info: { features: { ...SERVER_INFO.features, github_read_budget: true } },
+    ready: [TITLES_LOADED],
+    hides: Object.fromEntries(
+      Object.entries(GENERAL_WEB_HIDES).filter(([id]) => id !== "pull-request-refresh"),
     ),
     states: { "session-title-instructions": ["loaded"] },
   },
@@ -1025,6 +1250,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     // Kept 7 days, so the old session is expired; filed in a project; and a page follows.
     setup: () => writeRetentionDays(7),
     routes: [
+      { url: "/v1/projects", body: { data: [{ id: "p_docs", name: "Docs site" }] } },
       {
         url: "/v1/sessions?order=desc&sort_by=updated_at&limit=100&visibility=archived&include_archived=true",
         body: { ...ARCHIVED_PAGE, data: [ARCHIVED_IN_PROJECT] },
@@ -1059,7 +1285,6 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "appearance",
-    hides: APPEARANCE_HIDES,
     scenario: "web",
     ready: ["Settings data"],
     // Collapsing project sessions is on by default, so its page size shows.
@@ -1091,7 +1316,6 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "appearance",
-    hides: APPEARANCE_HIDES,
     scenario: "web › custom palette",
     setup: () => writeThemePalette("custom"),
     ready: ["Background tint"],
@@ -1111,7 +1335,6 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "appearance",
-    hides: APPEARANCE_HIDES,
     scenario: "web › agents failed to load",
     routes: [{ url: "/v1/agents", status: 500, body: {} }],
     ready: ["Couldn't load this server's harnesses and agents."],
@@ -1119,7 +1342,6 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "appearance",
-    hides: APPEARANCE_HIDES,
     scenario: "web › in a Databricks embed",
     embedded: true,
     setup: () =>
@@ -1203,14 +1425,14 @@ function withoutBaselineControls(
 /** Renders the real page at `path` under its providers, kept mounted until the audit ends. */
 function renderSettingsPage(
   path: string,
-  info: Partial<ServerInfo> = {},
+  info: Partial<ServerInfo> | "loading" = {},
   embedded = false,
 ): QueryClient {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const settings = <SettingsPage />;
   render(
     <QueryClientProvider client={client}>
-      <CapabilitiesProvider info={{ ...SERVER_INFO, ...info }}>
+      <CapabilitiesProvider info={info === "loading" ? info : { ...SERVER_INFO, ...info }}>
         <TooltipProvider>
           <MemoryRouter initialEntries={[path]}>
             {embedded ? <EmbeddedProvider>{settings}</EmbeddedProvider> : settings}
@@ -1256,6 +1478,30 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+});
+
+it.each([
+  ["/settings/managed-memory", "loading", "General"],
+  ["/settings/managed-memory", { memory: undefined }, "General"],
+  ["/settings/managed-memory", { memory: false }, "General"],
+  ["/settings/general", { memory: false }, "General"],
+  ["/settings/import", { memory: false }, "Import sessions"],
+  ["/settings/general", { memory: true }, "General"],
+  ["/settings/import", { memory: true }, "Import sessions"],
+] as const)("does not fetch memory on %s with capability %j", async (path, info, heading) => {
+  resetScenario();
+  const routes = settingsRouteTable(ROUTES);
+  vi.stubGlobal("fetch", routes.fetch);
+  const client = renderSettingsPage(path, info);
+  expect(await screen.findByRole("heading", { name: heading })).toBeVisible();
+  await waitUntilSettled({ client, routes });
+  const requests = [...routes.answered(), ...routes.unmatched, ...routes.inFlight()];
+  expect(
+    requests.filter(
+      (request) =>
+        request.includes("/v1/memory/") || request.includes("/v1/settings/managed-memory"),
+    ),
+  ).toEqual([]);
 });
 
 /** What auditing a set of scenarios found, and what rendered, for the whole page's checks. */
@@ -1504,6 +1750,7 @@ const LEFT_OUT_ENTRIES: Readonly<Record<string, string>> = {
   ),
   "admin-view": ADMIN_VIEW_NOT_LOADED,
   "project-kanban-board": PROJECT_KANBAN_OFF,
+  "project-kanban-nested-cards": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
   // A page with tabs keeps its tab list above its rows, and its MCP list and Credential card in
   // tabs, so none of its rows is audited yet.

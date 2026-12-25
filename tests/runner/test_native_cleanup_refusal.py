@@ -186,6 +186,7 @@ async def test_opencode_launch_cancellation_preserves_refused_dependencies(
         auth_secret="synthetic",
         xdg_data_home=tmp_path / "data",
         xdg_config_home=tmp_path / "config",
+        xdg_state_home=tmp_path / "state",
     )
     server.client = lambda: SimpleNamespace(
         create_session=AsyncMock(return_value=SimpleNamespace(id="ses_native")),

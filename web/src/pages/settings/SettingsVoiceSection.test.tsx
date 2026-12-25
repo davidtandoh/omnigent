@@ -487,10 +487,7 @@ describe("SettingsVoiceSection", () => {
     );
 
     // Profile select has an accessible label.
-    expect(screen.getByTestId("voice-profile-select")).toHaveAttribute(
-      "aria-label",
-      "Server voice profile",
-    );
+    expect(screen.getByTestId("voice-profile-select")).toHaveAccessibleName("Server voice profile");
 
     // API key input uses descriptor label in aria-label.
     fireEvent.click(screen.getByTestId("voice-api-key-configure-elevenlabs"));

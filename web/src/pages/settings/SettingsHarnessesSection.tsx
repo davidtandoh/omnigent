@@ -71,6 +71,7 @@ import {
   HARNESS_CREDENTIAL_ENTRIES,
   HARNESS_DESCRIPTIONS,
   HARNESS_DETAIL_ENTRIES,
+  CLAUDE_ACCOUNTS_ENTRY,
   type HarnessCredentialActionName,
   type HarnessFixActionName,
   harnessInventoryPage,
@@ -1045,7 +1046,11 @@ function ClaudeAccountsCard({ host }: { host: Host }) {
     })),
   ];
   return (
-    <section className="flex flex-col gap-2" data-testid="claude-accounts">
+    <SettingsItem
+      entry={CLAUDE_ACCOUNTS_ENTRY}
+      className="flex flex-col gap-2"
+      data-testid="claude-accounts"
+    >
       <div className="flex items-center justify-between gap-3">
         <h2 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
           Claude accounts
@@ -1056,6 +1061,7 @@ function ClaudeAccountsCard({ host }: { host: Host }) {
           className="h-7 gap-1"
           onClick={() => setShowAddCommand((shown) => !shown)}
           aria-expanded={showAddCommand}
+          {...settingsControlProps(CLAUDE_ACCOUNTS_ENTRY, "add")}
           data-testid="claude-accounts-add"
           componentId="settings.harnesses.claude-accounts.add"
         >
@@ -1111,7 +1117,7 @@ function ClaudeAccountsCard({ host }: { host: Host }) {
           <CliCommandBlock command="omni setup" testIdPrefix="claude-accounts-add" />
         </div>
       )}
-    </section>
+    </SettingsItem>
   );
 }
 

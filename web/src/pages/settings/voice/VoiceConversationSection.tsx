@@ -1,5 +1,9 @@
 "use client";
 
+import {
+  settingsOverlayProps,
+  settingsRuntimeChoiceProps,
+} from "@/pages/settings/search/settingsOwnership";
 import { useCallback, useEffect, useState } from "react";
 import { SettingsGroup } from "@/components/SettingsGroup";
 import {
@@ -26,13 +30,15 @@ import {
   VOICE_CONVERSATION_INSTRUCTIONS_ENTRY,
   VOICE_CONVERSATION_LIVE_DISPATCH_ENTRY,
   VOICE_CONVERSATION_MODE_ENTRY,
-  VOICE_CONVERSATION_MODEL_ENTRY,
+  VOICE_PRESET_ENTRIES,
   VOICE_CONVERSATION_PROFILE_ENTRY,
   VOICE_CONVERSATION_TURN_MODE_ENTRY,
-  VOICE_CONVERSATION_VOICE_ENTRY,
 } from "@/pages/settings/search/catalog/voice";
 import { SettingsEntryLabel, SettingsItem } from "@/pages/settings/search/SettingsItem";
-import { settingsControlProps } from "@/pages/settings/search/settingsControl";
+import {
+  settingsControlProps,
+  settingsDescriptionId,
+} from "@/pages/settings/search/settingsControl";
 import { PresetOrCustomSelect } from "./PresetOrCustomSelect";
 
 export interface VoiceConversationSectionProps {
@@ -98,7 +104,7 @@ export function VoiceConversationSection({
             >
               <SelectValue />
             </SelectTrigger>
-            <SelectContent>
+            <SelectContent {...settingsOverlayProps(VOICE_CONVERSATION_MODE_ENTRY)}>
               <SelectItem value="cascaded">Turn-based (STT → Agent → TTS)</SelectItem>
               <SelectItem value="live" disabled={!liveAvailable}>
                 Live (OpenAI Realtime WebRTC)
@@ -133,7 +139,7 @@ export function VoiceConversationSection({
               >
                 <SelectValue />
               </SelectTrigger>
-              <SelectContent>
+              <SelectContent {...settingsOverlayProps(VOICE_CONVERSATION_TURN_MODE_ENTRY)}>
                 <SelectItem value="manual">Manual confirm (Push-to-talk)</SelectItem>
                 <SelectItem value="silence">Auto-send after silence pause</SelectItem>
               </SelectContent>
@@ -163,7 +169,7 @@ export function VoiceConversationSection({
               >
                 <SelectValue />
               </SelectTrigger>
-              <SelectContent>
+              <SelectContent {...settingsOverlayProps(VOICE_CONVERSATION_LIVE_DISPATCH_ENTRY)}>
                 <SelectItem value="confirm">Confirm before dispatch</SelectItem>
                 <SelectItem value="auto" disabled={!liveAutoDispatchAllowed}>
                   Auto-dispatch turns
@@ -200,16 +206,22 @@ export function VoiceConversationSection({
                 onValueChange={(value) => void onPersistPrefs({ conversation_profile: value })}
               >
                 <SelectTrigger
-                  {...settingsControlProps(VOICE_CONVERSATION_PROFILE_ENTRY)}
-                  aria-label="Live conversation profile"
+                  {...settingsControlProps(VOICE_CONVERSATION_PROFILE_ENTRY, "select")}
+                  aria-describedby={settingsDescriptionId(VOICE_CONVERSATION_PROFILE_ENTRY)}
                   data-testid="voice-conversation-profile-select"
                   className="w-60"
                 >
                   <SelectValue placeholder="Choose a profile" />
                 </SelectTrigger>
-                <SelectContent>
+                <SelectContent
+                  {...settingsOverlayProps(VOICE_CONVERSATION_PROFILE_ENTRY, "select")}
+                >
                   {liveProfiles.map((profile) => (
-                    <SelectItem key={profile.id} value={profile.id}>
+                    <SelectItem
+                      {...settingsRuntimeChoiceProps(VOICE_CONVERSATION_PROFILE_ENTRY, "select")}
+                      key={profile.id}
+                      value={profile.id}
+                    >
                       {profile.label}
                     </SelectItem>
                   ))}
@@ -225,19 +237,20 @@ export function VoiceConversationSection({
         liveDescriptor &&
         (liveDescriptor.models.length > 0 || liveDescriptor.allows_custom_models) && (
           <div className="mt-4 border-t border-border pt-4">
-            <SettingsItem entry={VOICE_CONVERSATION_MODEL_ENTRY}>
+            <SettingsItem entry={VOICE_PRESET_ENTRIES.entry("voice-conversation-model")}>
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <SettingsEntryLabel entry={VOICE_CONVERSATION_MODEL_ENTRY} />
+                <SettingsEntryLabel
+                  entry={VOICE_PRESET_ENTRIES.entry("voice-conversation-model")}
+                />
                 <PresetOrCustomSelect
                   disabled={disabled}
                   value={prefs.conversation_model ?? liveDescriptor.default_model ?? ""}
                   options={liveDescriptor.models.map((m) => ({ id: m, label: m }))}
                   allowsCustom={liveDescriptor.allows_custom_models === true}
                   placeholder="Enter realtime model ID"
-                  customInputAriaLabel="Custom live conversation model ID"
                   selectTestId="voice-conversation-model-select"
                   customInputTestId="voice-conversation-model-custom-input"
-                  controlProps={settingsControlProps(VOICE_CONVERSATION_MODEL_ENTRY)}
+                  field="voice-conversation-model"
                   onCommit={(value) => void onPersistPrefs({ conversation_model: value })}
                 />
               </div>
@@ -249,19 +262,20 @@ export function VoiceConversationSection({
         liveDescriptor &&
         (liveDescriptor.voices.length > 0 || liveDescriptor.allows_custom_voices) && (
           <div className="mt-4 border-t border-border pt-4">
-            <SettingsItem entry={VOICE_CONVERSATION_VOICE_ENTRY}>
+            <SettingsItem entry={VOICE_PRESET_ENTRIES.entry("voice-conversation-voice")}>
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <SettingsEntryLabel entry={VOICE_CONVERSATION_VOICE_ENTRY} />
+                <SettingsEntryLabel
+                  entry={VOICE_PRESET_ENTRIES.entry("voice-conversation-voice")}
+                />
                 <PresetOrCustomSelect
                   disabled={disabled}
                   value={prefs.conversation_voice ?? liveDescriptor.default_voice ?? ""}
                   options={liveDescriptor.voices}
                   allowsCustom={liveDescriptor.allows_custom_voices === true}
                   placeholder="Enter realtime voice ID"
-                  customInputAriaLabel="Custom live conversation voice ID"
                   selectTestId="voice-conversation-voice-select"
                   customInputTestId="voice-conversation-voice-custom-input"
-                  controlProps={settingsControlProps(VOICE_CONVERSATION_VOICE_ENTRY)}
+                  field="voice-conversation-voice"
                   onCommit={(value) => void onPersistPrefs({ conversation_voice: value })}
                 />
               </div>

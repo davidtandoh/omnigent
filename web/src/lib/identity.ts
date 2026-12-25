@@ -36,7 +36,7 @@ import {
   isHostRoutingEnabled,
   type UploadProgressListener,
 } from "./host";
-import { clientRoutingKey, SLICE_KEY_HEADER } from "./routingKey";
+import { clientRoutingKey, projectRoutingKey, SLICE_KEY_HEADER } from "./routingKey";
 import {
   clearHostKeyless,
   getSessionHost,
@@ -937,6 +937,9 @@ function waitUnlessAborted(
   });
 }
 
+/** Request header advertising the permission levels this client understands. */
+export const PERMISSION_LEVELS_HEADER = "X-Omnigent-Permission-Levels";
+
 async function fetchWithIdentity(
   input: RequestInfo | URL,
   options?: AuthenticatedRequestInit,
@@ -953,6 +956,9 @@ async function fetchWithIdentity(
   if (currentUserId && currentUserId !== RESERVED_USER_LOCAL && !headers.has("X-Forwarded-Email")) {
     headers.set("X-Forwarded-Email", currentUserId);
   }
+  // Ask for the comment level (5); a server shows it as read to a client that
+  // doesn't send this, since older bundles would read 5 as edit or owner.
+  if (!headers.has(PERMISSION_LEVELS_HEADER)) headers.set(PERMISSION_LEVELS_HEADER, "comment");
   // A pinned key overrides the caller's header. Passing null skips automatic
   // key selection so follow-up requests can stay on the keyless replica.
   // With neither a pin nor a header, opted-in deployments derive a routing key.
@@ -978,8 +984,8 @@ async function fetchWithIdentity(
   let derivedHostId: string | null = null;
   // Sent without a key because its host's tunnels connected without one.
   let unkeyed = pinnedRoutingKey === null;
-  // Names no host (lists, probes, discovery writes). It is keyed by the modal
-  // host, and a wrong_replica reply to it is returned as-is.
+  // Session-plane writes announce projects_changed in-process to the updates socket.
+  // A wrong_replica reply to either is returned as-is.
   let hostless = false;
   if (pinnedRoutingKey) headers.set(SLICE_KEY_HEADER, pinnedRoutingKey);
   const callerKeyed = headers.has(SLICE_KEY_HEADER) || unkeyed;
@@ -1008,7 +1014,7 @@ async function fetchWithIdentity(
     } else if (derivedHostId) {
       unkeyed = true;
     } else if (hostless) {
-      headers.set(SLICE_KEY_HEADER, updatesRoutingKey());
+      headers.set(SLICE_KEY_HEADER, projectRoutingKey(url, init.method) ?? updatesRoutingKey());
     } else if (!headers.has(SLICE_KEY_HEADER)) {
       headers.set(SLICE_KEY_HEADER, clientRoutingKey());
     }
@@ -1142,11 +1148,13 @@ async function fetchWithIdentity(
     isHostKeyless(derivedHostId) &&
     (await _isWrongReplica(res))
   ) {
-    // We sent this keyless BECAUSE the host was demoted, yet it still came back
-    // wrong_replica — so keying was not the problem (e.g. the host re-registered
-    // keyed after a CLI upgrade). Clear the demotion so the next request
-    // re-evaluates by trying keyed again.
+    // Keyless was the demoted host's route and still missed, so keying is the fix
+    // (e.g. it re-registered keyed). Clear the demotion and re-send THIS request
+    // once keyed; a keyed miss is returned as-is.
     clearHostKeyless(derivedHostId);
+    const keyedHeaders = new Headers(headers);
+    keyedHeaders.set(SLICE_KEY_HEADER, derivedHostId);
+    res = await retryAttempt({ ...init, headers: keyedHeaders, cache: "no-store" }, {});
   }
 
   if (

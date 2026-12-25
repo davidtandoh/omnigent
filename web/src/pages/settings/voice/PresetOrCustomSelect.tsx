@@ -9,7 +9,15 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import type { SettingsControlProps } from "@/pages/settings/search/settingsControl";
+import { VOICE_PRESET_ENTRIES, type VoicePresetField } from "@/pages/settings/search/catalog/voice";
+import {
+  settingsControlProps,
+  settingsDescriptionId,
+} from "@/pages/settings/search/settingsControl";
+import {
+  settingsOverlayProps,
+  settingsRuntimeChoiceProps,
+} from "@/pages/settings/search/settingsOwnership";
 
 const CUSTOM_OPTION_VALUE = "__custom__";
 const VALID_CUSTOM_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/;
@@ -20,10 +28,9 @@ export interface PresetOrCustomSelectProps {
   allowsCustom: boolean;
   disabled?: boolean;
   placeholder: string;
-  customInputAriaLabel: string;
   selectTestId: string;
   customInputTestId: string;
-  controlProps: SettingsControlProps;
+  field: VoicePresetField;
   onCommit: (next: string) => void;
 }
 
@@ -33,12 +40,12 @@ export function PresetOrCustomSelect({
   allowsCustom,
   disabled,
   placeholder,
-  customInputAriaLabel,
   selectTestId,
   customInputTestId,
-  controlProps,
+  field,
   onCommit,
 }: PresetOrCustomSelectProps) {
+  const entry = VOICE_PRESET_ENTRIES.entry(field);
   const isPreset = options.some((opt) => opt.id === value);
   const [editingCustom, setEditingCustom] = useState(Boolean(value && !isPreset));
   const [draft, setDraft] = useState(isPreset ? "" : value);
@@ -91,12 +98,21 @@ export function PresetOrCustomSelect({
           onCommit(next);
         }}
       >
-        <SelectTrigger {...controlProps} className="w-60" data-testid={selectTestId}>
+        <SelectTrigger
+          {...settingsControlProps(entry, "select")}
+          aria-describedby={settingsDescriptionId(entry)}
+          className="w-60"
+          data-testid={selectTestId}
+        >
           <SelectValue />
         </SelectTrigger>
-        <SelectContent>
+        <SelectContent {...settingsOverlayProps(entry, "select")}>
           {options.map((opt) => (
-            <SelectItem key={opt.id} value={opt.id}>
+            <SelectItem
+              {...settingsRuntimeChoiceProps(entry, "select")}
+              key={opt.id}
+              value={opt.id}
+            >
               {opt.label}
             </SelectItem>
           ))}
@@ -107,7 +123,7 @@ export function PresetOrCustomSelect({
         <div className="flex w-60 flex-col gap-1">
           <Input
             className="w-full"
-            aria-label={customInputAriaLabel}
+            {...settingsControlProps(entry, "custom")}
             aria-invalid={validationError !== null}
             placeholder={placeholder}
             value={draft}

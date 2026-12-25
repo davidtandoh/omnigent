@@ -10,6 +10,7 @@ The evaluators run runner-side at tool dispatch
 from __future__ import annotations
 
 import logging
+import ntpath
 import posixpath
 import re
 import shlex
@@ -30,7 +31,12 @@ from omnigent.policies.builtins._shell import (
     split_command_segments,
     unwrap_shell_command,
 )
-from omnigent.policies.builtins.safety import NATIVE_WRITE_TOOLS
+from omnigent.policies.builtins.safety import (
+    ACP_FS_WRITE_TOOLS,
+    CODEX_NATIVE_WRITE_TOOLS,
+    NATIVE_WRITE_TOOLS,
+    apply_patch_targets,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -827,6 +833,40 @@ def _safe_worktree_path(path: str, workspace: Path, extra_roots: tuple[Path, ...
         return False
 
 
+# A drive-qualified Windows path such as ``C:\\work`` or ``C:/work``.
+_WINDOWS_ABSOLUTE = re.compile(r"^[A-Za-z]:[\\\\/]")
+
+
+def _relative_to_cwd(path: str, cwd: object) -> str:
+    """
+    Rewrite an absolute *path* inside the trusted *cwd* as a relative path.
+
+    :param path: A tool's target path, e.g. ``"/work/.worktrees/w1/a.py"``.
+    :param cwd: The session cwd from the event, e.g. ``"/work/.worktrees/w1"``,
+        or ``None`` when the caller forwarded none.
+    :returns: The path relative to *cwd* when it is absolute and lies inside an
+        absolute *cwd* (``"a.py"``), else *path* unchanged.
+    """
+    if not isinstance(cwd, str):
+        return path
+    if _WINDOWS_ABSOLUTE.match(cwd) and _WINDOWS_ABSOLUTE.match(path):
+        root = ntpath.normcase(ntpath.normpath(cwd)).rstrip("\\")
+        target = ntpath.normcase(ntpath.normpath(path))
+        # A drive root ("C:") vouches for nothing, as "/" doesn't below.
+        if root.endswith(":") or not target.startswith(root + "\\"):
+            return path
+        return target[len(root) + 1 :].replace("\\", "/")
+    if not posixpath.isabs(cwd) or not posixpath.isabs(path):
+        return path
+    if "\\" in path or "\\" in cwd:
+        return path
+    root = posixpath.normpath(cwd)
+    target = posixpath.normpath(path)
+    if root == "/" or not target.startswith(root + "/"):
+        return path
+    return posixpath.relpath(target, root)
+
+
 def worktree_guard(
     *,
     allowed_root: str = ".worktrees",
@@ -847,7 +887,18 @@ def worktree_guard(
     """
     roots = _worktree_extra_roots(extra_roots)
     pinned_workspace = _pin_workspace(session_workspace)
-    write_tools = NATIVE_WRITE_TOOLS | {"sys_os_write", "sys_os_edit", "write", "edit"}
+
+    # Match Omnigent built-in OS write/edit, every Claude/Codex native write
+    # tool (surfaced via the PreToolUse hook, Codex's ``apply_patch`` included),
+    # Pi's native lowercase write/edit (surfaced via the pi ``tool_call`` hook)
+    # and the ACP ``write_text_file`` goose and qwen delegate. Pi and ACP use the
+    # same ``path`` argument key as the Omnigent tools.
+    write_tools = (
+        NATIVE_WRITE_TOOLS
+        | CODEX_NATIVE_WRITE_TOOLS
+        | ACP_FS_WRITE_TOOLS
+        | {"sys_os_write", "sys_os_edit", "write", "edit"}
+    )
 
     def _evaluate(event: _Json, config: _Json) -> _Json:  # noqa: ARG001
         """Deny write targets that cannot be resolved inside an allowed root."""
@@ -857,7 +908,11 @@ def worktree_guard(
         workspace = pinned_workspace
         if session_workspace is None:
             workspace = _pin_workspace((event.get("context") or {}).get("workspace"))
-        if workspace is None or not _is_real_directory(workspace):
+        cwd_tool = event["data"].get("name") in CODEX_NATIVE_WRITE_TOOLS | ACP_FS_WRITE_TOOLS
+        if workspace is None:
+            if session_workspace is not None or not cwd_tool or roots:
+                return _decision("DENY", f"{deny_reason} (workspace unavailable)")
+        elif not _is_real_directory(workspace):
             return _decision("DENY", f"{deny_reason} (workspace unavailable)")
 
         # Inspect all path fields because the tool may ignore a decoy field.
@@ -866,9 +921,69 @@ def worktree_guard(
             for key in ("path", "file_path", "notebook_path")
             if isinstance(value := args.get(key), str)
         ]
-        for path in paths:
-            if not _safe_worktree_path(path, workspace, roots):
-                return _decision("DENY", f"{deny_reason} (outside {allowed_root}/: {path!r})")
+        # An ACP edit or move can name several filesystem targets; the executor
+        # collects them all into ``paths``, and each must pass.
+        normalized_paths = args.get("paths")
+        if isinstance(normalized_paths, list):
+            paths.extend(path for path in normalized_paths if isinstance(path, str))
+        if event["data"].get("name") in CODEX_NATIVE_WRITE_TOOLS:
+            # A patch can touch several files: check each, so an in-tree first file
+            # cannot vouch for an escaping later one, and refuse one we cannot read.
+            paths = apply_patch_targets(event["data"].get("arguments"))
+            if not paths:
+                return _decision(
+                    "DENY", f"{deny_reason} (no readable file targets in apply_patch)"
+                )
+        # Codex and the ACP agents (goose, qwen) name files by absolute path. Their
+        # hook or executor forwards the session cwd, which the model cannot move, so
+        # an absolute path inside it is checked as the relative path it stands for.
+        # Claude's hook cwd follows a ``cd`` in Bash, so it is not used.
+        cwd = event["data"].get("cwd") if cwd_tool else None
+        for raw_path in paths:
+            if workspace is not None:
+                # Resolve the original path before any lexical normalization.
+                target = raw_path
+                if isinstance(cwd, str) and posixpath.isabs(cwd):
+                    target = posixpath.join(cwd, raw_path)
+                if not _safe_worktree_path(target, workspace, roots):
+                    return _decision(
+                        "DENY", f"{deny_reason} (outside {allowed_root}/: {raw_path!r})"
+                    )
+                continue
+            path = _relative_to_cwd(raw_path, cwd)
+            # Backslashes are not valid in POSIX paths and could confuse
+            # downstream processing into treating them as separators, slipping a
+            # ``..\\`` past the split-on-'/' traversal check.
+            if "\\" in path:
+                return _decision("DENY", f"{deny_reason} (outside {allowed_root}/: {raw_path!r})")
+            # posixpath, NOT os.path: the tool contract is POSIX-shaped, and
+            # ntpath.normpath rewrites "/" to "\", which makes the leading-"/" test
+            # below inert on a Windows runner (absolute paths would ALLOW there).
+            # normpath collapses ``..``/``.``/repeated slashes and pushes every
+            # upward traversal to the front, so a single startswith catches every
+            # escape form (e.g. "a/../../escape" → "../../escape").
+            normalized = posixpath.normpath(path)
+            if normalized.startswith(("/", "~", "..")):
+                missing_cwd = (
+                    " (no session cwd was forwarded)"
+                    if event["data"].get("name") in CODEX_NATIVE_WRITE_TOOLS | ACP_FS_WRITE_TOOLS
+                    and not isinstance(cwd, str)
+                    else ""
+                )
+                return _decision(
+                    "DENY", f"{deny_reason} (outside {allowed_root}/: {raw_path!r}){missing_cwd}"
+                )
+            # A drive-qualified path ("C:/Windows/x") is absolute on Windows but
+            # reads as an ordinary relative dir named "C:" to posixpath, so the test
+            # above misses it. Checked on the NORMALIZED path, not the raw one:
+            # normpath strips a leading "./" (and collapses "a/../C:/..."), which
+            # would otherwise hide the drive letter from a raw-string check. UNC
+            # ("//server/share") keeps its leading slashes and is caught above.
+            # ASCII-only: Windows drives are [A-Za-z], but str.isalpha() is
+            # Unicode-aware and would also reject a relative dir named e.g. "Ω:".
+            drive = normalized[:1]
+            if drive.isascii() and drive.isalpha() and normalized[1:2] == ":":
+                return _decision("DENY", f"{deny_reason} (outside {allowed_root}/: {raw_path!r})")
         return _ALLOW
 
     return _evaluate
@@ -898,9 +1013,14 @@ def read_only_os(
     """
 
     # Match Omnigent built-in OS write/edit, every Claude/Codex native write
-    # tool, and Pi's native lowercase write/edit — the same tool set
-    # worktree_guard gates, so the two write policies stay in lockstep.
-    write_tools = NATIVE_WRITE_TOOLS | {"sys_os_write", "sys_os_edit", "write", "edit"}
+    # tool, Pi's native lowercase write/edit and ACP ``write_text_file`` — the
+    # same tool set worktree_guard gates, so the two write policies stay in lockstep.
+    write_tools = (
+        NATIVE_WRITE_TOOLS
+        | CODEX_NATIVE_WRITE_TOOLS
+        | ACP_FS_WRITE_TOOLS
+        | {"sys_os_write", "sys_os_edit", "write", "edit"}
+    )
 
     def _evaluate(event: _Json, config: _Json) -> _Json:  # noqa: ARG001
         """

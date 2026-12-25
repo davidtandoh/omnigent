@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import fnmatch
+import glob
 import json
 import os
 import posixpath
@@ -168,12 +170,23 @@ def _is_merge(argv: list[str]) -> bool:
     return False
 
 
-def merge_authority_guard(*, mode: str = "human_only") -> PolicyCallable:
+def _merge_text(command: str) -> bool:
+    # Quotes and escapes can split command names without changing their meaning.
+    normalized = re.sub(r"['\"\\]", "", command).casefold()
+    return bool(re.search(r"\b(?:merge|pull|fm-pr-merge\.sh)\b|/merges\b", normalized))
+
+
+def merge_authority_guard(
+    *, mode: str = "human_only", on_unparseable: str = "allow_non_merge"
+) -> PolicyCallable:
     """Deny raw merges by default. In ask mode the runner requests human approval."""
     if mode not in {"human_only", "ask"}:
         raise ValueError("merge_authority_guard mode must be human_only or ask")
+    if on_unparseable not in {"allow_non_merge", "deny"}:
+        raise ValueError("Invalid on_unparseable")
 
     def evaluate(event: PolicyEvent) -> PolicyResponse:
+        command = ""
         try:
             call = _tool_call(event, _SHELL, _DEFAULT_TOOL_PREFIXES)
             if call is None:
@@ -184,17 +197,24 @@ def merge_authority_guard(*, mode: str = "human_only") -> PolicyCallable:
                 if "merge" not in canonical:
                     return _ALLOW
             else:
-                invocations = list(_invocations(_command(tool, args)))
+                command = _command(tool, args)
+                invocations = list(_invocations(command))
                 if any(_is_fm_pr_merge_script(argv) for argv in invocations):
                     return _deny(
                         "bin/fm-pr-merge.sh mutates Bash Firstmate state and bypasses "
                         "Omnigent merge approval. Run ./bin/fm-pr-preflight.sh and "
                         "top-level gh pr merge instead."
                     )
-                if not any(_is_merge(argv) for argv in invocations):
+                endpoint_merge = bool(re.search(r"/(?:merge|merges)(?:\b|$)", command))
+                if not any(_is_merge(argv) for argv in invocations) and not endpoint_merge:
                     return _ALLOW
         except ValueError:
-            return _deny("Cannot determine merge authority for this shell command.")
+            if "fm-pr-merge.sh" in command:
+                return _deny("Merge scripts bypass interactive merge approval.")
+            if on_unparseable == "deny" or not command:
+                return _deny("Cannot determine merge authority for this shell command.")
+            if not _merge_text(command):
+                return _ALLOW
         if mode == "ask":
             return {
                 "result": "ASK",
@@ -599,7 +619,9 @@ def _classify_segment_tokens(tokens: list[str]) -> tuple[list[str], list[str]]:
             script_switches=switches,
             strict_long_switches=_STRICT_SCRIPT_LONG_SWITCHES.get(program),
         )
-        if program == "sed" and any(not _READ_ONLY_SED.fullmatch(script) for script in text):
+        if program == "sed" and any(
+            not _READ_ONLY_SED.fullmatch(part) for script in text for part in script.split(";")
+        ):
             raise ValueError("Cannot verify a read-only sed script")
         if program == "awk" and any(_EFFECTFUL_AWK.search(script) for script in text):
             raise ValueError("Potential awk file access or command execution")
@@ -703,7 +725,159 @@ def _targets_protected_station(words: list[str]) -> bool:
     return False
 
 
-def protected_scope_guard(event: PolicyEvent) -> PolicyResponse:
+def _read_only_command(command: str) -> bool:
+    """Prove a bounded command read-only; unknown syntax and options fail closed."""
+    if any(char in command for char in ("$", "`", ">", "<")):
+        return False
+    try:
+        segments = split_command_segments(command)
+        for segment in segments:
+            argv = shlex.split(segment)
+            if not argv:
+                continue
+            program, args = os.path.basename(argv[0]), argv[1:]
+            if "/" in argv[0] and os.path.dirname(argv[0]) not in {"/bin", "/usr/bin"}:
+                return False
+            if program == "file" and any(arg in {"-C", "--compile"} for arg in args):
+                return False
+            if program == "uniq":
+                # A second positional operand is an output file.
+                if sum(not arg.startswith("-") for arg in args) > 1:
+                    return False
+                continue
+            if program in {"ls", "cat", "head", "tail", "wc", "stat", "file", "cut", "tr"}:
+                continue
+            if program in {"grep", "rg"}:
+                if any(arg.startswith(("--pre", "--hostname-bin")) for arg in args):
+                    return False
+                continue
+            if program == "sort":
+                if any(
+                    arg.startswith("-") and not arg.startswith("--") and "o" in arg for arg in args
+                ):
+                    return False
+                if any(arg.startswith(("-o", "--output", "--compress-program")) for arg in args):
+                    return False
+                continue
+            if program == "find":
+                if any(
+                    arg.startswith(("-exec", "-delete", "-ok", "-fprint", "-fls")) for arg in args
+                ):
+                    return False
+                continue
+            if program == "git":
+                # Reject config overrides, external diff drivers and output files.
+                if not args or args[0].startswith("-"):
+                    return False
+                if any(
+                    arg.startswith(
+                        ("--output", "--ext-diff", "--textconv", "--exec", "--open-files", "-O")
+                    )
+                    for arg in args
+                ):
+                    return False
+                if args[0] in {
+                    "status",
+                    "log",
+                    "show",
+                    "diff",
+                    "grep",
+                    "ls-files",
+                    "rev-parse",
+                    "cat-file",
+                    "ls-remote",
+                }:
+                    continue
+                if args[:2] in (["branch", "--list"], ["worktree", "list"]):
+                    continue
+                return False
+            if program == "gh":
+                if args[:2] in (["pr", "view"], ["pr", "list"], ["pr", "checks"], ["pr", "diff"]):
+                    continue
+                if args[:1] == ["search"]:
+                    continue
+                if args[:1] == ["api"]:
+                    for index, arg in enumerate(args):
+                        if arg.startswith(("-f", "-F", "--field", "--raw-field", "--input")):
+                            return False
+                        if arg in {"-X", "--method"}:
+                            if args[index + 1 : index + 2] != ["GET"]:
+                                return False
+                        elif arg.startswith(("-X", "--method=")) and arg not in {
+                            "-XGET",
+                            "--method=GET",
+                        }:
+                            return False
+                    continue
+                return False
+            if program == "jq":
+                if any(arg.startswith(("-f", "--from-file", "-L")) for arg in args):
+                    return False
+                continue
+            if program in {"sed", "awk"}:
+                if program == "awk" and any(arg.startswith(("-f", "--file")) for arg in args):
+                    return False
+                _, scripts = _classify_segment_tokens(argv)
+                if not scripts:
+                    return False
+                if program == "sed":
+                    if "-n" not in args or any(
+                        arg.startswith(("-i", "-f", "--in-place", "--file")) for arg in args
+                    ):
+                        return False
+                    if any(
+                        not _READ_ONLY_SED.fullmatch(part)
+                        for script in scripts
+                        for part in script.split(";")
+                    ):
+                        return False
+                elif any(_EFFECTFUL_AWK.search(script) for script in scripts):
+                    return False
+                continue
+            return False
+        return bool(segments)
+    except ValueError:
+        return False
+
+
+def protected_scope_guard(
+    event: PolicyEvent | None = None,
+    *,
+    allow_read_only: bool = True,
+    on_unresolvable: str = "allow_reads",
+    protected_targets: list[str] | None = None,
+) -> PolicyResponse | PolicyCallable:
+    """Configure protected destinations while retaining direct-call consumers."""
+    if on_unresolvable not in {"allow_reads", "deny"}:
+        raise ValueError("Invalid on_unresolvable")
+    if not isinstance(allow_read_only, bool):
+        raise ValueError("allow_read_only must be boolean")
+    patterns = tuple(protected_targets or ())
+    if len(patterns) > _MAX_SCOPE_PATHS or any(not isinstance(p, str) or not p for p in patterns):
+        raise ValueError("Invalid protected_targets")
+
+    def evaluate(event: PolicyEvent) -> PolicyResponse:
+        call = _tool_call(event, _SHELL)
+        read_only = False
+        if call is not None:
+            try:
+                read_only = _read_only_command(_command(*call))
+            except ValueError:
+                read_only = False
+        result = _protected_scope_guard(event, patterns, on_unresolvable != "deny")
+        unresolved = (
+            result.get("reason") == "Cannot establish the target workspace for this operation."
+        )
+        if read_only and allow_read_only and (not unresolved or on_unresolvable == "allow_reads"):
+            return _ALLOW
+        return result
+
+    return evaluate(event) if event is not None else evaluate
+
+
+def _protected_scope_guard(
+    event: PolicyEvent, patterns: tuple[str, ...], resolve_globs: bool
+) -> PolicyResponse:
     """Reject protected file/command destinations and unidentified write targets."""
     try:
         call = _tool_call(
@@ -772,7 +946,12 @@ def protected_scope_guard(event: PolicyEvent) -> PolicyResponse:
             else:
                 cwd, bases = str(base), {base}
         else:
-            workspace = Path(os.environ.get("OMNIGENT_RUNNER_WORKSPACE", ".")).expanduser()
+            session_cwd = event.get("context", {}).get("working_directory")
+            workspace = Path(
+                session_cwd
+                if isinstance(session_cwd, str)
+                else os.environ.get("OMNIGENT_RUNNER_WORKSPACE", ".")
+            ).expanduser()
             cwd = args.get("cwd", args.get("workdir", args.get("Cwd", ".")))
             if not isinstance(cwd, str) or not cwd:
                 raise ValueError("Invalid working directory")
@@ -826,8 +1005,21 @@ def protected_scope_guard(event: PolicyEvent) -> PolicyResponse:
                 if "=" in value:
                     value = value.split("=", 1)[1]
                 value = value.replace("${HOME}/", "~/").replace("$HOME/", "~/")
-                if "$" in value or any(char in value for char in "*?["):
+                if "$" in value:
                     raise ValueError("Unresolved shell operand")
+                if any(char in value for char in "*?["):
+                    if not resolve_globs:
+                        raise ValueError("Unresolved shell operand")
+                    matched = False
+                    for directory in bases:
+                        for match in glob.iglob(str(directory / value)):
+                            targets.add(Path(match))
+                            matched = True
+                            if len(targets) > _MAX_SCOPE_PATHS:
+                                raise ValueError("Too many scope targets")
+                    if not matched:
+                        raise ValueError("Unresolved shell operand")
+                    continue
                 if not value or value.startswith("-") or value in _REDIR_OPS or "://" in value:
                     continue
             path = Path(value)
@@ -839,7 +1031,12 @@ def protected_scope_guard(event: PolicyEvent) -> PolicyResponse:
                 raise ValueError("A relative patch target requires the session working directory")
             else:
                 targets.update(directory / path for directory in bases)
-        if _protected_paths(targets):
+        if any(
+            fnmatch.fnmatch(str(target.resolve()), pattern)
+            or any(fnmatch.fnmatch(str(parent), pattern) for parent in target.resolve().parents)
+            for target in targets
+            for pattern in patterns
+        ) or _protected_paths(targets):
             return _deny("The target checkout or workspace is protected.")
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
         return _deny("Cannot establish the target workspace for this operation.")
@@ -959,14 +1156,31 @@ POLICY_REGISTRY = [
             "type": "object",
             "properties": {
                 "mode": {"type": "string", "enum": ["human_only", "ask"], "default": "human_only"},
+                "on_unparseable": {
+                    "type": "string",
+                    "enum": ["allow_non_merge", "deny"],
+                    "default": "allow_non_merge",
+                },
             },
         },
     },
     {
         "handler": f"{__name__}.protected_scope_guard",
-        "kind": "callable",
+        "kind": "factory",
         "name": "Firstmate Protected Workspaces",
         "description": "Block shell commands and file writes targeting protected checkouts.",
+        "params_schema": {
+            "type": "object",
+            "properties": {
+                "allow_read_only": {"type": "boolean", "default": True},
+                "on_unresolvable": {
+                    "type": "string",
+                    "enum": ["allow_reads", "deny"],
+                    "default": "allow_reads",
+                },
+                "protected_targets": {"type": "array", "items": {"type": "string"}, "default": []},
+            },
+        },
     },
     {
         "handler": f"{__name__}.admission_preflight_guard",

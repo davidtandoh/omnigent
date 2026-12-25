@@ -2,6 +2,9 @@
 # Seeded 2026-12-14 from Workers 1-3 sustainability audit (strict YAML 1.2 subset).
 # Schema aligns with agent-kit fork-sync fork_ledger.py (Path 3C PR 1 -> PR 2).
 
+# Sync 2026-12-20: upstream 3ef44b8561 into fork base 79230e0f6b.
+# Upstream addressable 2.10.0 supersedes the fork pin at 2.9.1.
+# Sync 2026-12-25: upstream 5d9b79866e and guard 237aa1ea63 into PR #81 head ca33e1d0d5.
 schema_version: 1
 fork: davidtandoh/omnigent
 upstream: omnigent-ai/omnigent
@@ -37,7 +40,7 @@ entries:
       - "uv run --no-sync pytest tests/inner/test_pi_executor.py"
 
   - id: dependency-residuals
-    title: Remaining JavaScript and iOS transitive dependency updates
+    title: Remaining JavaScript transitive dependency updates
     bucket: upstream-candidate
     fork_prs: [19, 33]
     seam_files: []
@@ -46,8 +49,6 @@ entries:
         max_hunks: 2
       - path: pnpm-lock.yaml
         max_hunks: 4
-      - path: web/ios/Gemfile.lock
-        max_hunks: 2
     upstream_issue: null
     upstream_pr: null
     upstream_status: not-started
@@ -55,7 +56,7 @@ entries:
       approved_by: captain
       reason: "Lockfile residuals awaiting advisory verification after 2026-12-13 upstream sync"
       expires_at: "2027-01-31T00:00:00Z"
-    retire_when: "Upstream updates remaining affected JS and Ruby packages or clears advisories"
+    retire_when: "Upstream updates remaining affected JS packages or clears advisories"
     verification_tests:
       - "uv run --no-sync pytest tests/scripts/test_dependency_ci.py"
 
@@ -66,6 +67,8 @@ entries:
     seam_files:
       - omnigent/db/migrations/versions/f023a5b6c7d8_merge_upstream_v023_and_fork_history.py
       - omnigent/db/migrations/versions/g026a6b7c8d9_merge_upstream_v026_and_fork_history.py
+      - omnigent/db/migrations/versions/h026b7c8d9e0_merge_upstream_and_fork_history.py
+      - omnigent/db/migrations/versions/i026c8d9e0f1_merge_upstream_and_fork_history.py
     upstream_touchpoints:
       - path: omnigent/policies/builtins/cost.py
         max_hunks: 3
@@ -85,6 +88,7 @@ entries:
     retire_when: "Upstream isolates week/month cost approvals by calendar window and preserves migration upgrades"
     verification_tests:
       - "uv run --no-sync pytest tests/db/test_migration_user_period_approvals.py"
+      - "uv run --no-sync pytest tests/db/test_migration_projects_owner_team.py"
 
   - id: native-launch-inputs
     title: Explicit native launch configuration and fixed-port / Origin transport fixes
@@ -181,6 +185,8 @@ entries:
         max_hunks: 4
       - path: omnigent/host/harness_startup.py
         max_hunks: 4
+      - path: omnigent/server/permissions.py
+        max_hunks: 3
       - path: omnigent/server/routes/_sessions/orchestration.py
         max_hunks: 4
       - path: omnigent/server/routes/sessions/routes_core.py
@@ -198,6 +204,7 @@ entries:
       expires_at: "2027-02-01T00:00:00Z"
     retire_when: "Upstream persists and enforces host-validated named Claude config dir across create, resume, and spawn"
     verification_tests:
+      - "uv run --no-sync pytest tests/server/test_permissions.py tests/server/routes/test_factory_identity_sessions.py"
       - "uv run --no-sync pytest tests/server/integration/test_session_host_launch.py"
 
   - id: native-quota
@@ -392,6 +399,14 @@ entries:
       - omnigent/server/voice_stt.py
       - omnigent/server/voice_tts.py
       - omnigent/server/routes/voice.py
+      - web/src/lib/speechSanitizer.ts
+      - web/src/lib/voicePreferences.test.ts
+      - web/src/pages/settings/SettingsVoiceSection.tsx
+      - web/src/pages/settings/SettingsVoiceSection.test.tsx
+      - web/src/pages/settings/search/catalog/voice.ts
+      - web/src/pages/settings/voice/PresetOrCustomSelect.tsx
+      - web/src/pages/settings/voice/VoiceProviderStatusGrid.tsx
+      - web/src/pages/settings/voice/VoiceReadAloudSection.tsx
       - web/src/pages/settings/voice/VoiceDictationSection.tsx
     upstream_touchpoints:
       - path: omnigent/server/app.py
@@ -423,6 +438,7 @@ entries:
       - omnigent/server/voice_live.py
       - omnigent/server/voice_live_delegate.py
       - web/src/components/VoiceConversationPanel.tsx
+      - web/src/pages/settings/voice/VoiceConversationSection.tsx
     upstream_touchpoints:
       - path: omnigent/server/app.py
         max_hunks: 3
