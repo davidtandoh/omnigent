@@ -404,6 +404,7 @@ entries:
       - web/src/pages/settings/SettingsVoiceSection.tsx
       - web/src/pages/settings/SettingsVoiceSection.test.tsx
       - web/src/pages/settings/search/catalog/voice.ts
+      - web/src/pages/settings/voice/PresetOrCustomSelect.tsx
       - web/src/pages/settings/voice/VoiceProviderStatusGrid.tsx
       - web/src/pages/settings/voice/VoiceReadAloudSection.tsx
       - web/src/pages/settings/voice/VoiceDictationSection.tsx
@@ -437,6 +438,7 @@ entries:
       - omnigent/server/voice_live.py
       - omnigent/server/voice_live_delegate.py
       - web/src/components/VoiceConversationPanel.tsx
+      - web/src/pages/settings/voice/VoiceConversationSection.tsx
     upstream_touchpoints:
       - path: omnigent/server/app.py
         max_hunks: 3

@@ -1,5 +1,9 @@
 "use client";
 
+import {
+  settingsOverlayProps,
+  settingsRuntimeChoiceProps,
+} from "@/pages/settings/search/settingsOwnership";
 import { useCallback, useEffect, useState } from "react";
 import { SettingsGroup } from "@/components/SettingsGroup";
 import { Button } from "@/components/ui/button";
@@ -22,11 +26,14 @@ import {
 import {
   VOICE_STT_KEYTERMS_ENTRY,
   VOICE_STT_LANGUAGE_ENTRY,
-  VOICE_STT_MODEL_ENTRY,
+  VOICE_PRESET_ENTRIES,
   VOICE_STT_PROVIDER_ENTRY,
 } from "@/pages/settings/search/catalog/voice";
 import { SettingsEntryLabel, SettingsItem } from "@/pages/settings/search/SettingsItem";
-import { settingsControlProps } from "@/pages/settings/search/settingsControl";
+import {
+  settingsControlProps,
+  settingsDescriptionId,
+} from "@/pages/settings/search/settingsControl";
 import { PresetOrCustomSelect } from "./PresetOrCustomSelect";
 
 export interface VoiceDictationSectionProps {
@@ -86,32 +93,34 @@ export function VoiceDictationSection({
 
   return (
     <SettingsGroup title="Dictation (Speech-to-Text)" testId="settings-group-voice-stt">
-      {prefs.stt_profile !== "custom" && (
-        <div className="mb-3 flex items-center justify-between gap-3">
-          <span className="text-sm">
-            Profile · {profiles.find((p) => p.id === prefs.stt_profile)?.label ?? prefs.stt_profile}
-          </span>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={disabled || !sttCustomAllowed}
-            onClick={() =>
-              void onPersistPrefs(
-                sttProfileSettings("custom", {
-                  provider: stt.provider,
-                  model: stt.model ?? undefined,
-                  language: stt.language ?? undefined,
-                  keyterms: stt.keyterms,
-                }),
-              )
-            }
-            data-testid="voice-stt-custom"
-          >
-            Customize dictation
-          </Button>
-        </div>
-      )}
       <SettingsItem entry={VOICE_STT_PROVIDER_ENTRY}>
+        {prefs.stt_profile !== "custom" && (
+          <div className="mb-3 flex items-center justify-between gap-3">
+            <span className="text-sm">
+              Profile ·{" "}
+              {profiles.find((p) => p.id === prefs.stt_profile)?.label ?? prefs.stt_profile}
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={disabled || !sttCustomAllowed}
+              onClick={() =>
+                void onPersistPrefs(
+                  sttProfileSettings("custom", {
+                    provider: stt.provider,
+                    model: stt.model ?? undefined,
+                    language: stt.language ?? undefined,
+                    keyterms: stt.keyterms,
+                  }),
+                )
+              }
+              {...settingsControlProps(VOICE_STT_PROVIDER_ENTRY, "customize")}
+              data-testid="voice-stt-custom"
+            >
+              Customize dictation
+            </Button>
+          </div>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <SettingsEntryLabel entry={VOICE_STT_PROVIDER_ENTRY} />
           <Select
@@ -127,16 +136,18 @@ export function VoiceDictationSection({
             }}
           >
             <SelectTrigger
-              {...settingsControlProps(VOICE_STT_PROVIDER_ENTRY)}
+              {...settingsControlProps(VOICE_STT_PROVIDER_ENTRY, "select")}
+              aria-describedby={settingsDescriptionId(VOICE_STT_PROVIDER_ENTRY)}
               className="w-60"
               data-testid="voice-stt-provider-select"
             >
               <SelectValue />
             </SelectTrigger>
-            <SelectContent>
+            <SelectContent {...settingsOverlayProps(VOICE_STT_PROVIDER_ENTRY, "select")}>
               <SelectItem value="auto">Auto (Browser speech service or server)</SelectItem>
               {sttProviders.map((provider) => (
                 <SelectItem
+                  {...settingsRuntimeChoiceProps(VOICE_STT_PROVIDER_ENTRY, "select")}
                   key={provider.id}
                   value={provider.id}
                   disabled={
@@ -169,19 +180,18 @@ export function VoiceDictationSection({
       {selectedSttDescriptor &&
         (selectedSttDescriptor.models.length > 0 || selectedSttDescriptor.allows_custom_models) && (
           <div className="mt-4 border-t border-border pt-4">
-            <SettingsItem entry={VOICE_STT_MODEL_ENTRY}>
+            <SettingsItem entry={VOICE_PRESET_ENTRIES.entry("voice-stt-model")}>
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <SettingsEntryLabel entry={VOICE_STT_MODEL_ENTRY} />
+                <SettingsEntryLabel entry={VOICE_PRESET_ENTRIES.entry("voice-stt-model")} />
                 <PresetOrCustomSelect
                   disabled={disabled || !canCustomizeStt}
                   value={stt.model ?? ""}
                   options={selectedSttDescriptor.models.map((m) => ({ id: m, label: m }))}
                   allowsCustom={selectedSttDescriptor.allows_custom_models === true}
                   placeholder="Enter provider model ID"
-                  customInputAriaLabel="Custom dictation model ID"
                   selectTestId="voice-stt-model-select"
                   customInputTestId="voice-stt-model-custom-input"
-                  controlProps={settingsControlProps(VOICE_STT_MODEL_ENTRY)}
+                  field="voice-stt-model"
                   onCommit={(value) => void onPersistPrefs({ stt_model: value })}
                 />
               </div>

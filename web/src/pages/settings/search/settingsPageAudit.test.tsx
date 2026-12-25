@@ -48,6 +48,7 @@ import { SECTION_CATALOGS, SETTINGS_ENTRIES } from "./catalog";
 import type { SettingsEntry } from "./catalog/types";
 import { UNOWNED_CONTROLS } from "./settingsUnownedBaseline";
 import {
+  CLAUDE_ACCOUNTS_ENTRY,
   HARNESS_CARD_ENTRIES,
   FIX_DIALOG_PARTS,
   HARNESS_CREDENTIAL_ENTRIES,
@@ -358,6 +359,7 @@ const ON_DETAIL_PAGE = "It's on the harness's own page.";
 // The grid shows none of the harness pages' rows.
 const HARNESS_PAGE_HIDES = Object.fromEntries(
   [
+    CLAUDE_ACCOUNTS_ENTRY.id,
     ...ALL_HARNESSES.flatMap((harness) => [
       HARNESS_DETAIL_ENTRIES.entry(harness).id,
       HARNESS_CREDENTIAL_ENTRIES.entry(harness).id,
@@ -517,6 +519,7 @@ const nestedPageIds = (harness: NativeHarnessId) => [
 const pageRowIds = (harness: NativeHarnessId) => [
   HARNESS_DETAIL_ENTRIES.entry(harness).id,
   HARNESS_CREDENTIAL_ENTRIES.entry(harness).id,
+  ...(harness === "claude-native" ? [CLAUDE_ACCOUNTS_ENTRY.id] : []),
   ...(isInventoryPageHarness(harness) ? [MCP_SERVER_LIST_ENTRIES.entry(harness).id] : []),
   ...nestedPageIds(harness),
 ];
@@ -564,6 +567,11 @@ const VOICE_PROVIDER: VoiceProviderCapability = {
   supports_language: true,
   supports_keyterms: true,
   supports_speed: true,
+  allows_custom_models: true,
+  allows_custom_voices: true,
+  can_manage_credentials: true,
+  credential_source: "keychain",
+  has_stored_credential: true,
 };
 const VOICE_CAPABILITIES: VoiceCapabilities = {
   enabled: true,
@@ -599,14 +607,69 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
           cloud_opt_in: true,
           stt_profile: "custom",
           stt_provider: "openai",
+          stt_model: "custom-model",
           tts_profile: "custom",
           tts_provider: "openai",
+          tts_model: "custom-model",
+          tts_voice: "custom-voice",
           conversation_profile: "custom",
           conversation_mode: "live",
+          conversation_model: "custom-model",
+          conversation_voice: "custom-voice",
         },
       },
     ],
-    ready: [{ row: "voice-conversation-instructions" }, { row: "voice-stt-keyterms" }],
+    states: {
+      "voice-stt-model": ["editing a custom ID"],
+      "voice-tts-model": ["editing a custom ID"],
+      "voice-tts-voice": ["editing a custom ID"],
+      "voice-conversation-model": ["editing a custom ID"],
+      "voice-conversation-voice": ["editing a custom ID"],
+    },
+    ready: [
+      { row: "voice-conversation-instructions" },
+      { row: "voice-stt-keyterms" },
+      { label: "Custom read-aloud voice ID" },
+    ],
+    actions: [
+      {
+        name: "read-aloud voice choices",
+        open: () => userEvent.click(screen.getByRole("combobox", { name: "Read-aloud voice" })),
+        witness: { option: "Example voice" },
+      },
+    ],
+    inlineActions: [
+      {
+        name: "editing a provider credential",
+        open: () => userEvent.click(screen.getByRole("button", { name: "Replace API key" })),
+        witness: { label: "OpenAI API key" },
+        close: () => userEvent.click(screen.getByRole("button", { name: "Cancel" })),
+      },
+    ],
+  },
+  {
+    section: "voice",
+    scenario: "local speech defaults when server settings fail to load",
+    setup: resetVoicePreferencesCache,
+    routes: [
+      { url: "/v1/voice/capabilities", body: VOICE_CAPABILITIES },
+      { url: "/v1/settings/voice", status: 503, body: { detail: "Unavailable" } },
+    ],
+    states: {
+      "voice-refresh-status": ["load failed"],
+      "voice-stt-provider": ["using a preset"],
+      "voice-tts-provider": ["using a preset"],
+    },
+    ready: [{ label: "Retry" }],
+    hides: Object.fromEntries(
+      [
+        "voice-stt-model",
+        "voice-stt-language",
+        "voice-stt-keyterms",
+        "voice-tts-model",
+        "voice-tts-voice",
+      ].map((id) => [id, "Local defaults have no server speech configuration."]),
+    ),
   },
   {
     section: "notifications",

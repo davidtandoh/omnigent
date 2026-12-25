@@ -488,8 +488,20 @@ export const MCP_SERVER_LIST_ENTRIES = settingsEntryFamily({
   },
 });
 
+export const CLAUDE_ACCOUNTS_ENTRY = settingsEntry({
+  id: "claude-accounts",
+  section: "harnesses",
+  harness: "claude-native",
+  page: harnessName("claude-native"),
+  label: "Claude accounts",
+  description: "See Claude account sign-in status and add an account on this machine.",
+  parts: { add: "Add account" },
+  focus: "add",
+});
+
 export const HARNESS_SETTINGS: readonly SettingsEntry[] = [
   HARNESSES_GRID_ENTRY,
+  CLAUDE_ACCOUNTS_ENTRY,
   ...HARNESS_CARD_ENTRIES.entries,
   ...HARNESS_DETAIL_ENTRIES.entries,
   ...HARNESS_CREDENTIAL_ENTRIES.entries,

@@ -198,67 +198,70 @@ function VoiceSettings({ scope }: { scope: string }) {
 
   return (
     <div className="py-8" data-testid="settings-voice-section">
-      <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-foreground">Voice</h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Configure speech-to-text dictation, read-aloud synthesis, and voice conversations.
-            Credentials remain on the server. OpenAI and ElevenLabs require opt-in. Browser
-            dictation may send audio to the browser’s speech service.
-          </p>
+      <SettingsItem entry={VOICE_REFRESH_STATUS_ENTRY}>
+        <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h1 className="text-xl font-semibold tracking-tight text-foreground">Voice</h1>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Configure speech-to-text dictation, read-aloud synthesis, and voice conversations.
+              Credentials remain on the server. OpenAI and ElevenLabs require opt-in. Browser
+              dictation may send audio to the browser’s speech service.
+            </p>
+          </div>
+          <div>
+            <SettingsEntryLabel entry={VOICE_REFRESH_STATUS_ENTRY} className="sr-only" />
+            <Button
+              {...settingsControlProps(VOICE_REFRESH_STATUS_ENTRY)}
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={refreshing}
+              onClick={() => void refreshCapabilities()}
+              data-testid="voice-refresh-capabilities"
+            >
+              <RefreshCwIcon className={cn("mr-1.5 size-3.5", refreshing && "animate-spin")} />
+              Refresh status
+            </Button>
+          </div>
         </div>
-        <SettingsItem entry={VOICE_REFRESH_STATUS_ENTRY}>
-          <SettingsEntryLabel entry={VOICE_REFRESH_STATUS_ENTRY} className="sr-only" />
-          <Button
-            {...settingsControlProps(VOICE_REFRESH_STATUS_ENTRY)}
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={refreshing}
-            onClick={() => void refreshCapabilities()}
-            data-testid="voice-refresh-capabilities"
-          >
-            <RefreshCwIcon className={cn("mr-1.5 size-3.5", refreshing && "animate-spin")} />
-            Refresh status
-          </Button>
-        </SettingsItem>
-      </div>
 
-      {configStatus === "unsupported" && (
-        <div
-          className="mb-6 flex items-start gap-2.5 rounded-lg border border-border bg-muted/30 px-4 py-3 text-sm text-muted-foreground"
-          data-testid="voice-config-unsupported"
-        >
-          <InfoIcon className="mt-0.5 size-4 shrink-0" />
-          <p>
-            This server does not support server-managed voice settings or providers. Local browser
-            dictation and read-aloud remain available where supported by your browser.
-          </p>
-        </div>
-      )}
-
-      {configStatus === "error" && (
-        <div
-          role="alert"
-          className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive"
-          data-testid="voice-config-error"
-        >
-          <span className="flex items-center gap-2">
-            <AlertCircleIcon className="size-4 shrink-0" />
-            Could not load voice settings from the server. Check your connection and try again.
-          </span>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={refreshing}
-            onClick={() => void refreshCapabilities()}
-            data-testid="voice-config-retry"
+        {configStatus === "unsupported" && (
+          <div
+            className="mb-6 flex items-start gap-2.5 rounded-lg border border-border bg-muted/30 px-4 py-3 text-sm text-muted-foreground"
+            data-testid="voice-config-unsupported"
           >
-            Retry
-          </Button>
-        </div>
-      )}
+            <InfoIcon className="mt-0.5 size-4 shrink-0" />
+            <p>
+              This server does not support server-managed voice settings or providers. Local browser
+              dictation and read-aloud remain available where supported by your browser.
+            </p>
+          </div>
+        )}
+
+        {configStatus === "error" && (
+          <div
+            role="alert"
+            className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-sm text-destructive"
+            data-testid="voice-config-error"
+          >
+            <span className="flex items-center gap-2">
+              <AlertCircleIcon className="size-4 shrink-0" />
+              Could not load voice settings from the server. Check your connection and try again.
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={refreshing}
+              onClick={() => void refreshCapabilities()}
+              {...settingsControlProps(VOICE_REFRESH_STATUS_ENTRY, "retry")}
+              data-testid="voice-config-retry"
+            >
+              Retry
+            </Button>
+          </div>
+        )}
+      </SettingsItem>
 
       <VoiceProviderStatusGrid
         sttProviders={sttProviders}

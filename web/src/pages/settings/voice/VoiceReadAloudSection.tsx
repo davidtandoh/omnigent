@@ -1,5 +1,9 @@
 "use client";
 
+import {
+  settingsOverlayProps,
+  settingsRuntimeChoiceProps,
+} from "@/pages/settings/search/settingsOwnership";
 import { useCallback, useEffect } from "react";
 import { toast } from "sonner";
 import { Loader2Icon, SquareIcon, Volume2Icon } from "lucide-react";
@@ -29,13 +33,15 @@ import {
 } from "@/lib/voicePreferences";
 import {
   VOICE_READ_ALOUD_TEST_ENTRY,
-  VOICE_TTS_MODEL_ENTRY,
+  VOICE_PRESET_ENTRIES,
   VOICE_TTS_PROVIDER_ENTRY,
   VOICE_TTS_SPEED_ENTRY,
-  VOICE_TTS_VOICE_ENTRY,
 } from "@/pages/settings/search/catalog/voice";
 import { SettingsEntryLabel, SettingsItem } from "@/pages/settings/search/SettingsItem";
-import { settingsControlProps } from "@/pages/settings/search/settingsControl";
+import {
+  settingsControlProps,
+  settingsDescriptionId,
+} from "@/pages/settings/search/settingsControl";
 import { PresetOrCustomSelect } from "./PresetOrCustomSelect";
 
 const SPEED_OPTIONS = [
@@ -115,32 +121,34 @@ export function VoiceReadAloudSection({
 
   return (
     <SettingsGroup title="Read Aloud (Text-to-Speech)" testId="settings-group-voice-tts">
-      {prefs.tts_profile !== "custom" && (
-        <div className="mb-3 flex items-center justify-between gap-3">
-          <span className="text-sm">
-            Profile · {profiles.find((p) => p.id === prefs.tts_profile)?.label ?? prefs.tts_profile}
-          </span>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={disabled || !ttsCustomAllowed}
-            onClick={() =>
-              void onPersistPrefs(
-                ttsProfileSettings("custom", {
-                  provider: tts.provider,
-                  model: tts.model ?? undefined,
-                  voice: tts.voice ?? undefined,
-                  speed: tts.speed,
-                }),
-              )
-            }
-            data-testid="voice-tts-custom"
-          >
-            Customize read aloud
-          </Button>
-        </div>
-      )}
       <SettingsItem entry={VOICE_TTS_PROVIDER_ENTRY}>
+        {prefs.tts_profile !== "custom" && (
+          <div className="mb-3 flex items-center justify-between gap-3">
+            <span className="text-sm">
+              Profile ·{" "}
+              {profiles.find((p) => p.id === prefs.tts_profile)?.label ?? prefs.tts_profile}
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={disabled || !ttsCustomAllowed}
+              onClick={() =>
+                void onPersistPrefs(
+                  ttsProfileSettings("custom", {
+                    provider: tts.provider,
+                    model: tts.model ?? undefined,
+                    voice: tts.voice ?? undefined,
+                    speed: tts.speed,
+                  }),
+                )
+              }
+              {...settingsControlProps(VOICE_TTS_PROVIDER_ENTRY, "customize")}
+              data-testid="voice-tts-custom"
+            >
+              Customize read aloud
+            </Button>
+          </div>
+        )}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <SettingsEntryLabel entry={VOICE_TTS_PROVIDER_ENTRY} />
           <Select
@@ -157,16 +165,18 @@ export function VoiceReadAloudSection({
             }}
           >
             <SelectTrigger
-              {...settingsControlProps(VOICE_TTS_PROVIDER_ENTRY)}
+              {...settingsControlProps(VOICE_TTS_PROVIDER_ENTRY, "select")}
+              aria-describedby={settingsDescriptionId(VOICE_TTS_PROVIDER_ENTRY)}
               className="w-60"
               data-testid="voice-tts-provider-select"
             >
               <SelectValue />
             </SelectTrigger>
-            <SelectContent>
+            <SelectContent {...settingsOverlayProps(VOICE_TTS_PROVIDER_ENTRY, "select")}>
               {ttsProviders.length > 0 ? (
                 ttsProviders.map((provider) => (
                   <SelectItem
+                    {...settingsRuntimeChoiceProps(VOICE_TTS_PROVIDER_ENTRY, "select")}
                     key={provider.id}
                     value={provider.id}
                     disabled={
@@ -189,19 +199,18 @@ export function VoiceReadAloudSection({
       {selectedTtsDescriptor &&
         (selectedTtsDescriptor.models.length > 0 || selectedTtsDescriptor.allows_custom_models) && (
           <div className="mt-4 border-t border-border pt-4">
-            <SettingsItem entry={VOICE_TTS_MODEL_ENTRY}>
+            <SettingsItem entry={VOICE_PRESET_ENTRIES.entry("voice-tts-model")}>
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <SettingsEntryLabel entry={VOICE_TTS_MODEL_ENTRY} />
+                <SettingsEntryLabel entry={VOICE_PRESET_ENTRIES.entry("voice-tts-model")} />
                 <PresetOrCustomSelect
                   disabled={disabled || !canCustomizeTts}
                   value={tts.model ?? ""}
                   options={selectedTtsDescriptor.models.map((m) => ({ id: m, label: m }))}
                   allowsCustom={selectedTtsDescriptor.allows_custom_models === true}
                   placeholder="Enter provider model ID"
-                  customInputAriaLabel="Custom read-aloud model ID"
                   selectTestId="voice-tts-model-select"
                   customInputTestId="voice-tts-model-custom-input"
-                  controlProps={settingsControlProps(VOICE_TTS_MODEL_ENTRY)}
+                  field="voice-tts-model"
                   onCommit={(value) => void onPersistPrefs({ tts_model: value })}
                 />
               </div>
@@ -212,19 +221,18 @@ export function VoiceReadAloudSection({
       {selectedTtsDescriptor &&
         (selectedTtsDescriptor.voices.length > 0 || selectedTtsDescriptor.allows_custom_voices) && (
           <div className="mt-4 border-t border-border pt-4">
-            <SettingsItem entry={VOICE_TTS_VOICE_ENTRY}>
+            <SettingsItem entry={VOICE_PRESET_ENTRIES.entry("voice-tts-voice")}>
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <SettingsEntryLabel entry={VOICE_TTS_VOICE_ENTRY} />
+                <SettingsEntryLabel entry={VOICE_PRESET_ENTRIES.entry("voice-tts-voice")} />
                 <PresetOrCustomSelect
                   disabled={disabled || !canCustomizeTts}
                   value={tts.voice ?? ""}
                   options={selectedTtsDescriptor.voices}
                   allowsCustom={selectedTtsDescriptor.allows_custom_voices === true}
                   placeholder="Enter provider voice ID"
-                  customInputAriaLabel="Custom read-aloud voice ID"
                   selectTestId="voice-tts-voice-select"
                   customInputTestId="voice-tts-voice-custom-input"
-                  controlProps={settingsControlProps(VOICE_TTS_VOICE_ENTRY)}
+                  field="voice-tts-voice"
                   onCommit={(value) => void onPersistPrefs({ tts_voice: value })}
                 />
               </div>
@@ -247,18 +255,28 @@ export function VoiceReadAloudSection({
               }}
             >
               <SelectTrigger
-                {...settingsControlProps(VOICE_TTS_SPEED_ENTRY)}
+                {...settingsControlProps(VOICE_TTS_SPEED_ENTRY, "select")}
+                aria-describedby={settingsDescriptionId(VOICE_TTS_SPEED_ENTRY)}
                 className="w-60"
                 data-testid="voice-tts-speed-select"
               >
                 <SelectValue />
               </SelectTrigger>
-              <SelectContent>
+              <SelectContent {...settingsOverlayProps(VOICE_TTS_SPEED_ENTRY, "select")}>
                 {!selectableSpeeds.some((opt) => Number(opt.value) === speed) && (
-                  <SelectItem value={String(speed)}>{speed}×</SelectItem>
+                  <SelectItem
+                    {...settingsRuntimeChoiceProps(VOICE_TTS_SPEED_ENTRY, "select")}
+                    value={String(speed)}
+                  >
+                    {speed}×
+                  </SelectItem>
                 )}
                 {selectableSpeeds.map((opt) => (
-                  <SelectItem key={opt.value} value={opt.value}>
+                  <SelectItem
+                    {...settingsRuntimeChoiceProps(VOICE_TTS_SPEED_ENTRY, "select")}
+                    key={opt.value}
+                    value={opt.value}
+                  >
                     {opt.label}
                   </SelectItem>
                 ))}
